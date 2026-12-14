@@ -266,6 +266,10 @@ func (f *Folder) EnableMassProtection() error {
 			next.Status.State = "awaiting_decision"
 			next.Status.Token = token
 			next.RequestID, next.Decision, next.Result = "", "", ""
+			if next.Source == "interrupted_apply" {
+				next.Status.ReasonCode = "interrupted_apply"
+				next.Status.Reason = "An earlier inbound apply was interrupted; the remaining candidate must be reviewed again."
+			}
 			changed = true
 		}
 		if next.Status.State != "interrupted_apply" && next.Source != "root_rebind" &&
@@ -339,7 +343,14 @@ func (f *Folder) assessMassChange(a MassChangeAssessment) (MassChangeAdmission, 
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
+	return f.assessMassChangeLocked(prepared)
+}
 
+// assessMassChangeLocked runs the durable gate transition while scanMu then
+// saveMu are held. It takes neither lock itself so commitScan can assess its
+// already-planned candidate at the serialized publication boundary; callers
+// prepare the bounded evidence before entering this helper and must not hold mu.
+func (f *Folder) assessMassChangeLocked(prepared preparedMassAssessment) (MassChangeAdmission, error) {
 	current, err := f.ensureMassReadyLocked()
 	if err != nil {
 		return MassChangeAdmission{}, err
@@ -359,7 +370,7 @@ func (f *Folder) assessMassChange(a MassChangeAssessment) (MassChangeAdmission, 
 	if prepared.evidence.baselineGeneration != generation {
 		return MassChangeAdmission{}, massChangeError(MassChangeCodeStale)
 	}
-	if a.Source == MassChangeSourceRoot {
+	if prepared.evidence.source == MassChangeSourceRoot {
 		if !blocked {
 			return MassChangeAdmission{}, massChangeError(MassChangeCodeRootBlocked)
 		}
@@ -383,7 +394,7 @@ func (f *Folder) assessMassChange(a MassChangeAssessment) (MassChangeAdmission, 
 		if !prepared.evidence.counts.exceeded() {
 			return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
 		}
-		return f.createMassProposalLocked(prepared.evidence, string(a.Source), nil)
+		return f.createMassProposalLocked(prepared.evidence, string(prepared.evidence.source), nil)
 	}
 	if !sameMassOwner(current, prepared.evidence) {
 		return MassChangeAdmission{}, massChangeError(MassChangeCodeBusy)
@@ -415,14 +426,21 @@ func (f *Folder) assessMassChange(a MassChangeAssessment) (MassChangeAdmission, 
 		current = interrupted
 	}
 
-	if current.Source == "interrupted_apply" && current.Status.State == "interrupted_apply" && sameInterruptedCandidate(current, prepared.evidence) {
+	// Only interrupted inbound evidence takes this path. Root rebind remains
+	// owned by its separate root token; exact history-wait resumes use the
+	// ordinary same-evidence transition below.
+	if current.Source == "interrupted_apply" {
 		if prepared.selectedCount == 0 {
 			if err := f.persistMassRecordLocked(nil); err != nil {
 				return MassChangeAdmission{}, err
 			}
+			f.invalidatePendingMassRequest(current, MassChangeCodeStale)
 			return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
 		}
-		return f.createMassProposalLocked(prepared.evidence, "interrupted_apply", current)
+		if current.Status.State == "interrupted_apply" || current.Status.State == "stale" ||
+			!sameMassEvidence(current, prepared.evidence) {
+			return f.createMassProposalLocked(prepared.evidence, "interrupted_apply", current)
+		}
 	}
 
 	if sameMassEvidence(current, prepared.evidence) {
@@ -517,10 +535,13 @@ func (f *Folder) assessMassChange(a MassChangeAssessment) (MassChangeAdmission, 
 		f.invalidatePendingMassRequest(old, MassChangeCodeStale)
 		return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
 	}
-	return f.createMassProposalLocked(prepared.evidence, string(a.Source), old)
+	return f.createMassProposalLocked(prepared.evidence, string(prepared.evidence.source), old)
 }
 
 func (f *Folder) createMassProposalLocked(e massEvidence, source string, old *massRecord) (MassChangeAdmission, error) {
+	if old != nil && old.Source == "interrupted_apply" {
+		source = "interrupted_apply"
+	}
 	token, err := newMassToken()
 	if err != nil {
 		return MassChangeAdmission{}, massChangeError(MassChangeCodePersistence)
@@ -752,14 +773,6 @@ func sameCounts(status MassChangeStatus, counts massCounts) bool {
 		equalStrings(status.ReplaceExamples, counts.ReplaceExamples)
 }
 
-func sameInterruptedCandidate(r *massRecord, e massEvidence) bool {
-	return r != nil && r.Source == "interrupted_apply" && r.Status.State == "interrupted_apply" &&
-		e.direction == MassChangeInbound && e.source == MassChangeSourcePeer &&
-		r.Status.Direction == string(e.direction) && r.Status.PeerID == e.peerID &&
-		r.RemoteEpoch == e.remoteEpoch && r.RemoteCursor == e.remoteCursor &&
-		r.CandidateDigest == e.candidateDigest
-}
-
 // RequestMassChangeDecision implements POST idempotency. It records only
 // revalidation intent; no call here grants mutation or ACK authority.
 func (f *Folder) RequestMassChangeDecision(direction MassChangeDirection, peerID, token string, decision MassChangeDecision) (MassChangeRequest, error) {
@@ -781,8 +794,9 @@ func (f *Folder) RequestMassChangeDecision(direction MassChangeDirection, peerID
 		return MassChangeRequest{}, massChangeError(MassChangeCodeInvalid)
 	}
 	if previous, ok := f.massTokens[tokenHash]; ok {
+		result, resultOK := f.massResults[previous.requestID]
 		f.mu.Unlock()
-		if previous.direction != direction || previous.peerID != peerID {
+		if previous.direction != direction || previous.peerID != peerID || !resultOK || result.State == "stale" {
 			return MassChangeRequest{}, massChangeError(MassChangeCodeStale)
 		}
 		if previous.decision != decision {
@@ -1337,6 +1351,10 @@ func recoverUntrustedMassRecord(record *massRecord) (*massRecord, error) {
 		next.Status.State = "awaiting_decision"
 		next.Status.Token = token
 		next.RequestID, next.Decision, next.Result = "", "", ""
+		if next.Source == "interrupted_apply" {
+			next.Status.ReasonCode = "interrupted_apply"
+			next.Status.Reason = "An earlier inbound apply was interrupted; the remaining candidate must be reviewed again."
+		}
 	}
 	return next, next.validate()
 }

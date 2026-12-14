@@ -66,6 +66,42 @@ func massGateInboundAssessment(f *Folder, peerID string, generation uint64, base
 	}
 }
 
+func addMassGateTestFile(t *testing.T, f *Folder, name string) FileInfo {
+	t.Helper()
+	path := filepath.Join(f.Root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("body:"+name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := f.Snapshot()
+	for _, fi := range snapshot {
+		if fi.Name == name && !fi.Deleted {
+			fi.Version = fi.Version.Copy()
+			return fi
+		}
+	}
+	t.Fatalf("new file %q missing from folder snapshot", name)
+	return FileInfo{}
+}
+
+func appendMassGateCandidate(records []FileInfo, additions ...FileInfo) []FileInfo {
+	result := make([]FileInfo, 0, len(records)+len(additions))
+	for _, fi := range records {
+		fi.Version = fi.Version.Copy()
+		result = append(result, fi)
+	}
+	for _, fi := range additions {
+		fi.Version = fi.Version.Copy()
+		result = append(result, fi)
+	}
+	return result
+}
+
 func massGateOutboundAssessment(generation uint64, baseline, candidate, selected []FileInfo) MassChangeAssessment {
 	return MassChangeAssessment{
 		Direction:          MassChangeOutbound,
@@ -257,25 +293,206 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 		t.Fatalf("reopened applying status = %+v", status)
 	}
 
+	extra1 := addMassGateTestFile(t, f, "docs/benign-1")
 	remaining, _ := f.Snapshot()
 	remaining = liveMassRecords(remaining)
 	_, generation = f.DurableCursor()
-	remainingAssessment := massGateInboundAssessment(f, peer, generation, remaining, candidate, []FileInfo{candidate[1]})
+	candidate1 := appendMassGateCandidate(candidate, extra1)
+	remainingAssessment := massGateInboundAssessment(f, peer, generation, remaining, candidate1, []FileInfo{candidate[1]})
+	remainingAssessment.RemoteCursor++
 	admission, err = f.AssessRemoteSnapshot(remainingAssessment)
 	if err != nil || admission.State != MassChangeDecisionRequired {
-		t.Fatalf("subthreshold interrupted remainder = %+v, %v", admission, err)
+		t.Fatalf("changed-cursor interrupted remainder = %+v, %v", admission, err)
 	}
 	status = f.MassChangeStatus()
-	if status == nil || status.Token == "" || status.Token == firstToken || status.DeleteCount != 1 || status.BaselineFiles != 5 {
+	if status == nil || status.Token == "" || status.Token == firstToken || status.DeleteCount != 1 {
 		t.Fatalf("fresh remainder proposal = %+v", status)
 	}
+	record, err := f.readMassRecord()
+	if err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("interrupted provenance after re-proposal = %+v, %v", record, err)
+	}
+	firstFreshToken := status.Token
+
+	// Another benign addition changes the full candidate while the proposal is
+	// still awaiting a decision; it must replace the token, not clear the gate.
+	extra2 := addMassGateTestFile(t, f, "docs/benign-2")
+	remaining, _ = f.Snapshot()
+	remaining = liveMassRecords(remaining)
+	_, generation = f.DurableCursor()
+	candidate2 := appendMassGateCandidate(candidate1, extra2)
+	assessment2 := massGateInboundAssessment(f, peer, generation, remaining, candidate2, []FileInfo{candidate[1]})
+	assessment2.RemoteCursor++
+	assessment2.RemoteCursor++
+	admission, err = f.AssessRemoteSnapshot(assessment2)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("second awaiting-decision change = %+v, %v", admission, err)
+	}
+	status = f.MassChangeStatus()
+	if status == nil || status.Token == "" || status.Token == firstFreshToken {
+		t.Fatalf("second change did not rotate token: %+v", status)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("provenance after second proposal = %+v, %v", record, err)
+	}
+
+	// A further index change makes the awaiting record stale at restart, but
+	// interrupted provenance must survive and force another decision.
+	extra3 := addMassGateTestFile(t, f, "docs/benign-3")
+	remaining, _ = f.Snapshot()
+	remaining = liveMassRecords(remaining)
+	_, generation = f.DurableCursor()
+	candidate3 := appendMassGateCandidate(candidate2, extra3)
+	assessment3 := massGateInboundAssessment(f, peer, generation, remaining, candidate3, []FileInfo{candidate[1]})
+	assessment3.RemoteCursor += 3
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = newMassGateTestFolder(t, home)
+	status = f.MassChangeStatus()
+	if status == nil || status.State != "stale" || status.Token != "" {
+		t.Fatalf("reopened changed interrupted proposal = %+v", status)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("stale restart lost interrupted provenance = %+v, %v", record, err)
+	}
+	admission, err = f.AssessRemoteSnapshot(assessment3)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("stale interrupted revalidation = %+v, %v", admission, err)
+	}
+	status = f.MassChangeStatus()
+	if status == nil || status.Token == "" || status.Token == firstFreshToken {
+		t.Fatalf("stale interrupted re-proposal = %+v", status)
+	}
+
+	if _, err := f.RequestMassChangeDecision(MassChangeInbound, peer, firstFreshToken, MassChangeApprove); err == nil {
+		t.Fatal("superseded proposal token was accepted")
+	} else {
+		requireMassChangeCode(t, err, MassChangeCodeStale)
+	}
+
+	// A request for this exact proposal becomes stale when another full snapshot
+	// changes; the still-destructive remainder must get a third fresh token.
 	request, err = f.RequestMassChangeDecision(MassChangeInbound, peer, status.Token, MassChangeApprove)
 	if err != nil {
 		t.Fatal(err)
 	}
-	admission, err = f.AssessRemoteSnapshot(remainingAssessment)
+	extra4 := addMassGateTestFile(t, f, "docs/benign-4")
+	remaining, _ = f.Snapshot()
+	remaining = liveMassRecords(remaining)
+	_, generation = f.DurableCursor()
+	candidate4 := appendMassGateCandidate(candidate3, extra4)
+	assessment4 := massGateInboundAssessment(f, peer, generation, remaining, candidate4, []FileInfo{candidate[1]})
+	assessment4.RemoteCursor += 4
+	admission, err = f.AssessRemoteSnapshot(assessment4)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("changed requested interrupted candidate = %+v, %v", admission, err)
+	}
+	if result, err := f.MassChangeDecisionResult(request.RequestID); err != nil || result.State != "stale" {
+		t.Fatalf("changed request result = %+v, %v", result, err)
+	}
+	if _, err := f.RequestMassChangeDecision(MassChangeInbound, peer, status.Token, MassChangeApprove); err == nil {
+		t.Fatal("stale request token was accepted again")
+	} else {
+		requireMassChangeCode(t, err, MassChangeCodeStale)
+	}
+	status = f.MassChangeStatus()
+	declinedToken := status.Token
+	declinedRequest, err := f.RequestMassChangeDecision(MassChangeInbound, peer, declinedToken, MassChangeDecline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.AssessRemoteSnapshot(assessment4); err == nil {
+		t.Fatal("fresh decline was not enforced")
+	} else {
+		requireMassChangeCode(t, err, MassChangeCodeDeclined)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" || record.Status.State != "declined" {
+		t.Fatalf("declined interrupted provenance = %+v, %v", record, err)
+	}
+	if result, err := f.MassChangeDecisionResult(declinedRequest.RequestID); err != nil || result.State != "declined" {
+		t.Fatalf("declined interrupted request = %+v, %v", result, err)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = newMassGateTestFolder(t, home)
+	status = f.MassChangeStatus()
+	if status == nil || status.State != "declined" || status.Token != "" {
+		t.Fatalf("reopened interrupted decline = %+v", status)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("declined restart lost interrupted provenance = %+v, %v", record, err)
+	}
+	if _, err := f.AssessRemoteSnapshot(assessment4); err == nil {
+		t.Fatal("reopened interrupted decline was not enforced")
+	} else {
+		requireMassChangeCode(t, err, MassChangeCodeDeclined)
+	}
+
+	// Drift after a durable decline still requires a decision below threshold.
+	extra5 := addMassGateTestFile(t, f, "docs/benign-5")
+	remaining, _ = f.Snapshot()
+	remaining = liveMassRecords(remaining)
+	_, generation = f.DurableCursor()
+	candidate5 := appendMassGateCandidate(candidate4, extra5)
+	assessment5 := massGateInboundAssessment(f, peer, generation, remaining, candidate5, []FileInfo{candidate[1]})
+	assessment5.RemoteCursor += 5
+	admission, err = f.AssessRemoteSnapshot(assessment5)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("post-decline interrupted remainder = %+v, %v", admission, err)
+	}
+	status = f.MassChangeStatus()
+	if status == nil || status.Token == "" || status.Token == declinedToken {
+		t.Fatalf("post-decline proposal = %+v", status)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("post-decline provenance = %+v, %v", record, err)
+	}
+	historyDecisionToken := status.Token
+	request, err = f.RequestMassChangeDecision(MassChangeInbound, peer, historyDecisionToken, MassChangeApprove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err = f.AssessRemoteSnapshot(assessment5)
 	if err != nil || admission.State != MassChangePermitGranted || admission.Permit == nil {
-		t.Fatalf("remainder approval = %+v, %v", admission, err)
+		t.Fatalf("fresh interrupted approval = %+v, %v", admission, err)
+	}
+	if err := f.MarkMassChangeWaitingForHistory(admission.Permit); err != nil {
+		t.Fatal(err)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" || record.Status.State != "waiting_for_history" {
+		t.Fatalf("history wait lost interrupted provenance = %+v, %v", record, err)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = newMassGateTestFolder(t, home)
+	status = f.MassChangeStatus()
+	if status == nil || status.State != "awaiting_decision" || status.Token == "" || status.Token == historyDecisionToken {
+		t.Fatalf("reopened history wait = %+v", status)
+	}
+	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
+		t.Fatalf("reopened history provenance = %+v, %v", record, err)
+	}
+	admission, err = f.AssessRemoteSnapshot(assessment5)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("reopened interrupted assessment = %+v, %v", admission, err)
+	}
+	status = f.MassChangeStatus()
+	freshToken := status.Token
+	if freshToken == "" {
+		t.Fatal("reopened assessment lost fresh token")
+	}
+	freshRequest, err := f.RequestMassChangeDecision(MassChangeInbound, peer, freshToken, MassChangeApprove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err = f.AssessRemoteSnapshot(assessment5)
+	if err != nil || admission.State != MassChangePermitGranted || admission.Permit == nil {
+		t.Fatalf("revalidated history-wait approval = %+v, %v", admission, err)
 	}
 
 	secondPath := filepath.Join(root, filepath.FromSlash(candidate[1].Name))
@@ -288,12 +505,13 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	completedBaseline, _ := f.Snapshot()
 	completedBaseline = liveMassRecords(completedBaseline)
 	_, completedGeneration := f.DurableCursor()
-	completed := massGateInboundAssessment(f, peer, completedGeneration, completedBaseline, candidate, nil)
+	completed := massGateInboundAssessment(f, peer, completedGeneration, completedBaseline, candidate5, nil)
+	completed.RemoteCursor = assessment5.RemoteCursor
 	if err := f.CompleteMassChange(admission.Permit, completed); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := f.MassChangeDecisionResult(request.RequestID); err != nil || result.State != "approved" {
-		t.Fatalf("completed request GET = %+v, %v", result, err)
+	if result, err := f.MassChangeDecisionResult(freshRequest.RequestID); err != nil || result.State != "approved" {
+		t.Fatalf("completed interrupted request GET = %+v, %v", result, err)
 	}
 	if f.MassChangeStatus() != nil {
 		t.Fatal("completed exact candidate left sidecar status")
@@ -306,10 +524,83 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	completedBaseline, _ = f.Snapshot()
 	completedBaseline = liveMassRecords(completedBaseline)
 	_, completedGeneration = f.DurableCursor()
-	completed = massGateInboundAssessment(f, peer, completedGeneration, completedBaseline, candidate, nil)
+	completed = massGateInboundAssessment(f, peer, completedGeneration, completedBaseline, candidate5, nil)
+	completed.RemoteCursor = assessment5.RemoteCursor
 	admission, err = f.AssessRemoteSnapshot(completed)
 	if err != nil || admission.State != MassChangeAllowed {
 		t.Fatalf("completed candidate repeated decision: %+v, %v", admission, err)
+	}
+}
+
+func TestMassGateInterruptedNoWorkReopen(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "root")
+	f := newMassGateTestFolder(t, home)
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	for i := range 6 {
+		name := filepath.Join(root, fmt.Sprintf("item-%02d", i))
+		if err := os.WriteFile(name, []byte(fmt.Sprintf("body-%d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	baseline, _ := f.Snapshot()
+	baseline = liveMassRecords(baseline)
+	_, generation := f.DurableCursor()
+	candidate, selected := massGateDeleteCandidate(baseline, 2)
+	peer := testMassPeerID()
+	assessment := massGateInboundAssessment(f, peer, generation, baseline, candidate, selected)
+	admission, err := f.AssessRemoteSnapshot(assessment)
+	if err != nil || admission.State != MassChangeDecisionRequired {
+		t.Fatalf("initial no-work proposal = %+v, %v", admission, err)
+	}
+	status := f.MassChangeStatus()
+	request, err := f.RequestMassChangeDecision(MassChangeInbound, peer, status.Token, MassChangeApprove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err = f.AssessRemoteSnapshot(assessment)
+	if err != nil || admission.State != MassChangePermitGranted || admission.Permit == nil {
+		t.Fatalf("initial no-work approval = %+v, %v", admission, err)
+	}
+	for _, selectedFile := range selected {
+		if err := os.Remove(filepath.Join(root, filepath.FromSlash(selectedFile.Name))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	extra := addMassGateTestFile(t, f, "docs/benign-after-apply")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = newMassGateTestFolder(t, home)
+	status = f.MassChangeStatus()
+	if status == nil || status.State != "interrupted_apply" || status.Token != "" {
+		t.Fatalf("reopened fully-applied status = %+v", status)
+	}
+	current, _ := f.Snapshot()
+	current = liveMassRecords(current)
+	_, generation = f.DurableCursor()
+	fullCandidate := appendMassGateCandidate(candidate, extra)
+	reconciled := massGateInboundAssessment(f, peer, generation, current, fullCandidate, nil)
+	reconciled.RemoteCursor++
+	admission, err = f.AssessRemoteSnapshot(reconciled)
+	if err != nil || admission.State != MassChangeAllowed {
+		t.Fatalf("full no-work reconciliation = %+v, %v", admission, err)
+	}
+	if f.MassChangeStatus() != nil {
+		t.Fatal("no-work reconciliation did not clear interrupted evidence")
+	}
+	if result, err := f.MassChangeDecisionResult(request.RequestID); err == nil && result.State == "approved" {
+		t.Fatal("interrupted request was reported approved without completion")
 	}
 }
 
