@@ -68,12 +68,13 @@
 | 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | done | task_6b919892ac98 | ctx_be6dd5180d40 |
 | 07-08SF | Защита при встречных изменениях и проверка отложенных путей | 07-08S | `internal/folder/` — сканы | L3 / luna | done | task_29c4ddfa25be | ctx_23c75aaae6a6 |
 | 07-08SF2 | Не блокировать безопасные добавления при отказе от входящих изменений | 07-08SF | `internal/folder/` — сканы | L3 / luna | done | task_bc897a291d15 | ctx_ce1113c5a0fa |
-| 07-08W | Планировщик отложенной отправки и решений | 07-08SF2, 07-08QF2 | `internal/app/` — демон и диспетчер | L3 / luna | todo | — | — |
+| 07-08W | Планировщик отложенной отправки и решений | 07-08SF2, 07-08QF2 | `internal/app/` — демон и диспетчер | L3 / luna | in_progress | task_877853e420b4 | ctx_6350b5131026 |
+| 07-08G | Проверка допуска перед записью журнала | 07-06, 07-08QF2 | `internal/folder/` — применение группы, `internal/app/peer_pipeline.go` | L3 / luna | todo | — | — |
 | 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | done | task_da0787040f02 | ctx_9525fb80d11e |
 | 07-08IF | Проверка векторов удалений до принятия входящего набора | 07-08I | `internal/folder/mass_inbound.go`, тесты | L3 / luna | done | task_74917cd9df5a | ctx_b83a57f60976 |
-| 07-08Q | Допуск до очереди, загрузки и подтверждения приёма | 07-08IF | `internal/app/` — runPeer, очередь и передача, `internal/folder/mass_session.go` | L3 / luna | review | task_839e6f37942f | ctx_a95adbb3523d |
-| 07-08QF | Возобновление второго пира, доставка решения и остановка устаревшей загрузки | 07-08Q | `internal/app/` — очередь и передача, `internal/folder/mass_session.go` | L3 / luna | review | task_714c95695937 | ctx_1cd8c90675f6 |
-| 07-08QF2 | Сохранение параллельности при обычном приёме и проверка исходных версий | 07-08QF | `internal/app/peer_pipeline.go`, `internal/folder/mass_inbound.go` | L3 / luna | in_progress | task_5fd255902b0f | ctx_6b771d36403d |
+| 07-08Q | Допуск до очереди, загрузки и подтверждения приёма | 07-08IF | `internal/app/` — runPeer, очередь и передача, `internal/folder/mass_session.go` | L3 / luna | done | task_839e6f37942f | ctx_a95adbb3523d |
+| 07-08QF | Возобновление второго пира, доставка решения и остановка устаревшей загрузки | 07-08Q | `internal/app/` — очередь и передача, `internal/folder/mass_session.go` | L3 / luna | done | task_714c95695937 | ctx_1cd8c90675f6 |
+| 07-08QF2 | Сохранение параллельности при обычном приёме и проверка исходных версий | 07-08QF | `internal/app/peer_pipeline.go`, `internal/folder/mass_inbound.go` | L3 / luna | done | task_5fd255902b0f | ctx_6b771d36403d |
 | 07-08V | Отличать пустой индекс от неполного ответа | 07-08IF | `internal/transport/transport.go`, тесты | L3 / luna | done | task_9b88cd931768 | ctx_494525e68591 |
 | 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
