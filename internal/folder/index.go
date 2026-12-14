@@ -247,10 +247,19 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		f.files[fi.Name] = fi
 	}
 	f.wireStore()
-	if err = f.initRoot(nil); err == nil {
+	if err = f.initRoot(nil); err == nil && f.Blocked() == nil {
+		if historyErr := f.validateHistoryRoot(); historyErr != nil {
+			err = f.latchHistoryCollision(historyErr)
+			var collision *RootError
+			if errors.As(err, &collision) && collision.Code == "history_collision" {
+				err = nil
+			}
+		}
+	}
+	if err == nil && !f.historyBlocked() {
 		err = f.recoverApplyIntent()
 	}
-	if err == nil && f.root != nil {
+	if err == nil && f.root != nil && !f.historyBlocked() {
 		// Восстановление интентов закончено: оставшиеся после краха
 		// временные файлы — мусор, убираем до первого скана.
 		f.removeOrphanTmp()
@@ -337,7 +346,19 @@ func openLegacy(root, statePath, me string, logger *log.Logger) (*Folder, error)
 	if err := f.initRoot(data); err != nil {
 		return nil, err
 	}
-	err = f.recoverIntent()
+	err = nil
+	if f.Blocked() == nil {
+		if historyErr := f.validateHistoryRoot(); historyErr != nil {
+			err = f.latchHistoryCollision(historyErr)
+			var collision *RootError
+			if errors.As(err, &collision) && collision.Code == "history_collision" {
+				err = nil
+			}
+		}
+	}
+	if err == nil && !f.historyBlocked() {
+		err = f.recoverIntent()
+	}
 	if err != nil {
 		f.Close()
 		return nil, err

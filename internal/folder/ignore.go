@@ -32,6 +32,9 @@ func ignoredWith(user []string, name string) bool {
 }
 
 func matchBuiltinIgnore(name string) bool {
+	if historyRootPath(name) {
+		return true
+	}
 	for p := strings.TrimPrefix(path.Clean(name), "./"); p != "." && p != "" && p != "/"; p = path.Dir(p) {
 		base := path.Base(p)
 		switch base {
