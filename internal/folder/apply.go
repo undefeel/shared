@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"golang.org/x/sys/unix"
 	"io"
-	"math"
 	"os"
 	"path"
 	"strings"
@@ -73,9 +72,11 @@ type Progress interface {
 }
 
 type step struct {
-	l   *FileInfo
-	r   FileInfo
-	act action
+	l           *FileInfo
+	r           FileInfo
+	act         action
+	sourceIndex int
+	history     *historyReservationReceipt
 }
 
 // needsDownload — придётся ли тянуть содержимое с пира.
@@ -117,81 +118,44 @@ func (f *Folder) ApplyRemote(ctx context.Context, peer string, remote []FileInfo
 // ApplyRemoteResults is ApplyRemote with a serialized per-record durable
 // outcome callback. A nil error includes records already equal to local state.
 func (f *Folder) ApplyRemoteResults(ctx context.Context, peer string, remote []FileInfo, fetch Fetcher, progress Progress, outcome func(FileInfo, error)) (applied, failed int) {
-	return f.applyRemoteResults(ctx, peer, remote, fetch, progress, outcome, false)
+	return f.applyRemoteResults(ctx, peer, remote, fetch, progress, outcome, false, nil)
 }
 
-func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []FileInfo, fetch Fetcher, progress Progress, outcome func(FileInfo, error), stagingReserved bool) (applied, failed int) {
+func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []FileInfo, fetch Fetcher, progress Progress, outcome func(FileInfo, error), stagingReserved bool, batchReceipts map[int]*historyReservationReceipt) (applied, failed int) {
 	generation := f.ConfirmedGeneration()
-
-	var steps []step
-	var files int
-	var bytes int64
-	for i := range remote {
-		r := remote[i]
-		r.Disk = ""
-		r.StoreDeletedAt = 0
-		if !r.Deleted && (r.Size < 0 || !validSHA256(r.Hash)) {
-			f.log.Printf("%s: пропущена некорректная запись %q (размер или SHA-256)", peer, r.Name)
-			failed++
-			if outcome != nil {
-				outcome(r, errors.New("invalid remote size or hash"))
-			}
-			continue
-		}
-		if !validName(r.Name) {
-			f.log.Printf("%s: пропущен недопустимый путь %q", peer, r.Name)
-			failed++
-			if outcome != nil {
-				outcome(r, errors.New("invalid remote path"))
-			}
-			continue
-		}
-		if f.retiredCovers(r) {
-			if outcome != nil {
-				outcome(r, nil)
-			}
-			continue
-		}
-		if f.Ignored(r.Name) {
-			if outcome != nil {
-				outcome(r, nil)
-			}
-			continue
-		}
-		f.mu.Lock()
-		var l *FileInfo
-		if cur, ok := f.files[r.Name]; ok {
-			c := *cur
-			c.Version = cur.Version.Copy()
-			l = &c
-		}
-		f.mu.Unlock()
-		act := f.decide(l, &r, peer)
-		if act == skip && !(l != nil && r.Deleted && !l.Deleted && r.Version.Compare(l.Version) == Concurrent) {
-			if outcome != nil {
-				outcome(r, nil)
-			}
-			continue
-		}
-		st := step{l, r, act}
-		if st.needsDownload() && r.Size > math.MaxInt64-bytes {
-			f.log.Printf("%s: переполнение размера плана для %q", peer, r.Name)
-			failed++
-			if outcome != nil {
-				outcome(r, errors.New("remote plan size overflow"))
-			}
-			continue
-		}
-		steps = append(steps, st)
-		if act != mergeOnly {
-			files++
-		}
-		if st.needsDownload() {
-			bytes += r.Size
+	plan := f.planRemoteRecords(peer, remote)
+	failed = plan.failed
+	for _, item := range plan.outcomes {
+		if outcome != nil {
+			outcome(item.fi, item.err)
 		}
 	}
-	if progress != nil && files > 0 {
-		progress.Plan(files, bytes)
+	steps := plan.steps
+	if batchReceipts != nil {
+		selected := steps[:0]
+		for _, st := range steps {
+			st.history = batchReceipts[st.sourceIndex]
+			_, _, needsAdmission, admissionErr := stepNeedsHistoryAdmission(ctx, st)
+			if admissionErr != nil {
+				failed++
+				if outcome != nil {
+					outcome(st.r, admissionErr)
+				}
+				continue
+			}
+			if st.history == nil && needsAdmission {
+				failed++
+				if outcome != nil {
+					outcome(st.r, historyAdmissionErrorForChangedEligibility())
+				}
+				continue
+			}
+			selected = append(selected, st)
+		}
+		steps = selected
+	}
+	if progress != nil && plan.files > 0 {
+		progress.Plan(plan.files, plan.bytes)
 	}
 
 	// A fixed worker set bounds both goroutines and commit waiters. Pool permits
@@ -211,19 +175,34 @@ func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []F
 			for st := range jobs {
 				var release func()
 				var err error
-				if !stagingReserved {
-					release, err = f.reserveStaging(ctx, func() int64 {
-						if st.needsDownload() {
-							return st.r.Size
+				footprint, estimateErr := applyMaterializationEstimate(ctx, st)
+				if estimateErr != nil {
+					err = estimateErr
+				}
+				if err == nil && !stagingReserved {
+					poolBytes := int64(0)
+					if !st.r.Deleted {
+						poolBytes = st.r.Size
+					}
+					release, err = f.reserveStaging(ctx, poolBytes)
+				}
+				if err == nil && !stagingReserved {
+					demand, hasDemand := historyDemandForStep(st)
+					if hasDemand || st.needsDownload() || footprint != 0 {
+						var demands []historyDemand
+						if hasDemand {
+							demands = []historyDemand{demand}
 						}
-						return 0
-					}())
+						st.history, err = f.reserveHistory(ctx, demands, footprint)
+					}
 				}
 				if err == nil {
-					st, err = f.applyOne(ctx, peer, generation, st, fetch, stagingReserved)
-					if release != nil {
-						release()
-					}
+					st, err = f.applyOne(ctx, peer, generation, st, fetch, stagingReserved, st.history)
+				} else if st.history != nil {
+					f.releaseHistoryReservation(st.history)
+				}
+				if release != nil {
+					release()
 				}
 				results <- result{st, err}
 			}
@@ -243,7 +222,9 @@ func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []F
 	for res := range results {
 		st := res.st
 		if res.err != nil {
-			f.log.Printf("%s: %s: %v", peer, st.r.Name, res.err)
+			if f.log != nil {
+				f.log.Printf("%s: %s: %v", peer, st.r.Name, res.err)
+			}
 			failed++
 			if outcome != nil {
 				outcome(st.r, res.err)
@@ -276,8 +257,9 @@ func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []F
 var errLocalChanged = errors.New("файл изменён локально, повторим после сканирования")
 
 // applyOne treats step as a forecast only. Network I/O never holds scanMu.
-func (f *Folder) applyOne(ctx context.Context, peer string, generation uint64, st step, fetch Fetcher, streamReserved bool) (step, error) {
+func (f *Folder) applyOne(ctx context.Context, peer string, generation uint64, st step, fetch Fetcher, streamReserved bool, receipt *historyReservationReceipt) (step, error) {
 	if e := f.Blocked(); e != nil {
+		f.releaseHistoryReservation(receipt)
 		return st, e
 	}
 	limited := fetch
@@ -306,9 +288,19 @@ func (f *Folder) applyOne(ctx context.Context, peer string, generation uint64, s
 	}
 	prepared, err := f.stageApply(ctx, st, limited)
 	if err != nil {
+		f.releaseHistoryReservation(receipt)
 		return st, err
 	}
+	prepared.reservation = receipt
 	defer prepared.close(f)
+	if receipt != nil && prepared.tmp != "" {
+		if err = f.shrinkHistoryReservationDownload(receipt, uint64(st.r.Size)*2); err != nil {
+			return st, err
+		}
+		if err = f.markHistoryReservationMaterialized(receipt, uint64(st.r.Size)); err != nil {
+			return st, err
+		}
+	}
 	return f.submitApply(ctx, peer, generation, st, prepared)
 }
 
@@ -390,6 +382,19 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 	if disk != prepared.disk || (l != nil && !l.Deleted) != (local != nil) {
 		return st, errLocalChanged
 	}
+	if local == nil {
+		current, openErr := f.root.openRead(disk)
+		if openErr == nil {
+			closeErr := current.Close()
+			if closeErr != nil {
+				return st, closeErr
+			}
+			return st, historyAdmissionErrorForChangedEligibility()
+		}
+		if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, unix.ENOENT) {
+			return st, openErr
+		}
+	}
 	if local != nil {
 		// Only stat under scanMu; the bytes were verified during staging.
 		current, err := f.root.openRead(disk)
@@ -405,7 +410,8 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 			return st, errLocalChanged
 		}
 		hash := prepared.hash
-		if hash != l.Hash || (actual.Mode().Perm()&0100 != 0) != l.Exec {
+		if hash != l.Hash || actual.Size() != l.Size || actual.ModTime().UnixNano() != l.ModTime ||
+			(actual.Mode().Perm()&0100 != 0) != l.Exec {
 			c := *l
 			c.Hash = hash
 			c.Size = actual.Size()
@@ -426,7 +432,10 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		}
 	}
 	act := f.decide(l, &r, peer)
-	st = step{l, r, act}
+	st = step{l: l, r: r, act: act, sourceIndex: st.sourceIndex, history: st.history}
+	if demand, required := historyDemandForStep(st); required && !historyReceiptMatchesDemand(prepared.reservation, demand) {
+		return st, historyAdmissionErrorForChangedEligibility()
+	}
 	if act == skip {
 		// Concurrent edit/delete converges by remembering both vectors.
 		if l != nil && r.Deleted && !l.Deleted && r.Version.Compare(l.Version) == Concurrent {
@@ -502,6 +511,14 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		r.ModTime = actual.ModTime().UnixNano()
 		r.Size = actual.Size()
 		tmp = staged
+		if receipt := prepared.reservation; receipt != nil {
+			if receipt.reservation == nil {
+				return st, historyErrorf(HistoryInvalid, "history reservation owner is invalid")
+			}
+			if err = f.markHistoryReservationMaterialized(receipt, receipt.reservation.downloadBytes); err != nil {
+				return st, err
+			}
+		}
 	}
 	tree := &commitTree{incoming: incoming, dirs: []*os.File{parent}, intent: journalIntent{TxID: captureToken(), Target: disk, Tmp: tmp, Binding: f.binding, Before: l, After: &r}}
 	for dir := path.Dir(disk); dir != "."; dir = path.Dir(dir) {
@@ -564,13 +581,13 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 					}
 					c.Version = c.Version.Merge(r.Version)
 					*next[r.Name] = c
-					st = step{&c, c, skip}
+					st = step{l: &c, r: c, act: skip, sourceIndex: st.sourceIndex, history: st.history}
 					tree.discard = func() error { return nil }
 					return nil
 				}
 				l = &c
 				r.Version = r.Version.Merge(c.Version)
-				st = step{l, r, act}
+				st = step{l: l, r: r, act: act, sourceIndex: st.sourceIndex, history: st.history}
 			}
 			if act == takeWithConflict {
 				if batch != nil {

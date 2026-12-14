@@ -155,9 +155,9 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 				batch.conflicts[name] = entry.Conflict
 			}
 			if historyEligible(entry) {
-				if req.apply.staged == nil || req.apply.staged.history == nil ||
+				if req.History == nil || req.apply.staged == nil || req.apply.staged.history == nil ||
 					req.apply.staged.history.origin != entry.Identity {
-					return errLocalChanged
+					return historyAdmissionErrorForChangedEligibility()
 				}
 				entry.History = req.apply.staged.history
 			}
@@ -180,9 +180,23 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 				return errLocalChanged
 			}
 		}
-		return f.guardRootWithSaveLock(true)
+		if err := f.guardRootWithSaveLock(true); err != nil {
+			return err
+		}
+		return f.revalidateHistoryGroupLocked(context.Background(), g, requests)
 	}); err != nil {
 		return err
+	}
+	receipts, historyIDs := historySettlementIDs(g, requests)
+	if cleanupComplete {
+		if err := f.settleHistoryReservationsLocked(context.Background(), receipts, historyIDs); err != nil {
+			f.retainPendingHistorySettlement(g, receipts, historyIDs)
+			if f.log != nil {
+				f.log.Printf("history reservation settlement (will retry): %v", err)
+			}
+		}
+	} else {
+		f.retainPendingHistorySettlement(g, receipts, historyIDs)
 	}
 	// G4 publication is final, but its cleanup marker may still need parent
 	// directories for a retry. Prune only after cleanup completed durably.

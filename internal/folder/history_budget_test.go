@@ -210,8 +210,25 @@ func TestHistoryReservationRevalidationChecksAllOutstandingObligations(t *testin
 				t.Fatalf("concurrent revalidation error = %v", err)
 			}
 		}
-		if succeeded != 1 || failed != 1 {
-			t.Fatalf("concurrent outcomes success=%d failure=%d, want one each", succeeded, failed)
+		if succeeded != 0 || failed != 2 {
+			t.Fatalf("concurrent outcomes success=%d failure=%d, want both denied while the sibling obligation remains", succeeded, failed)
+		}
+		first.release()
+		second.release()
+	})
+
+	t.Run("coherent group materialization releases every staged obligation", func(t *testing.T) {
+		budget := &historyBudget{}
+		first, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "first.txt"}}, 10, 120, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "second.txt"}}, 10, 120, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidateMany([]*historyReservation{first, second}, []uint64{10, 10}, historyUsage{}, 100, 1000); err != nil {
+			t.Fatalf("coherent staged group at exact floor rejected: %v", err)
 		}
 		first.release()
 		second.release()

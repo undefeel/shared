@@ -74,8 +74,9 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 		before.Version = st.l.Version.Copy()
 	}
 	var stage *os.File
+	var stageIdentity captureIdentity
 	if st.r.Deleted || hash != st.r.Hash {
-		stage, err = cloneHistorySnapshot(local, dir, id.stageLeaf(), before)
+		stage, stageIdentity, err = f.cloneTrackedHistorySnapshot(local, dir, id, before)
 		if err != nil {
 			return nil, err
 		}
@@ -88,12 +89,7 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 		ticket.Event = "deleted"
 	}
 	if stage != nil {
-		ticket.Snapshot, err = historyFileIdentity(stage)
-		if err != nil {
-			ticket.close(f)
-			closeDir = false
-			return nil, err
-		}
+		ticket.Snapshot = stageIdentity
 		if ticket.Snapshot.Device != binding.Device || ticket.Snapshot.Inode == 0 || ticket.Snapshot == ticket.origin {
 			ticket.close(f)
 			closeDir = false
@@ -162,12 +158,17 @@ func (t *historyTicket) close(f *Folder) {
 	}
 	if t.stage != nil {
 		if t.dir != nil {
+			f.historyStageMu.Lock()
 			referenced, err := f.historyTicketReferenced(t.ID)
 			if err == nil && !referenced {
 				if err = removeHistoryClone(t.dir, t.ID.stageLeaf(), t.stage); err == nil {
 					_ = f.syncHistoryDirectory(t.dir)
 				}
 			}
+			if f.historyStages[t.ID] == t.Snapshot {
+				delete(f.historyStages, t.ID)
+			}
+			f.historyStageMu.Unlock()
 		}
 		_ = t.stage.Close()
 		t.stage = nil
@@ -176,6 +177,35 @@ func (t *historyTicket) close(f *Folder) {
 		_ = t.dir.Close()
 		t.dir = nil
 	}
+}
+func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, before FileInfo) (*os.File, captureIdentity, error) {
+	f.historyStageMu.Lock()
+	defer f.historyStageMu.Unlock()
+	if f.historyStages != nil {
+		if _, exists := f.historyStages[id]; exists {
+			return nil, captureIdentity{}, unix.EEXIST
+		}
+	}
+	stage, err := cloneHistorySnapshot(src, dir, id.stageLeaf(), before)
+	if err != nil || stage == nil {
+		return stage, captureIdentity{}, err
+	}
+	identity, err := historyFileIdentity(stage)
+	if err != nil {
+		cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)
+		closeErr := stage.Close()
+		return nil, captureIdentity{}, errors.Join(err, cleanupErr, closeErr)
+	}
+	if identity.Device != f.binding.Device || identity.Inode == 0 {
+		cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)
+		closeErr := stage.Close()
+		return nil, captureIdentity{}, errors.Join(errCloneChanged, cleanupErr, closeErr)
+	}
+	if f.historyStages == nil {
+		f.historyStages = make(map[historyID]captureIdentity)
+	}
+	f.historyStages[id] = identity
+	return stage, identity, nil
 }
 
 // historyTicketReferenced fails closed: an unreadable or malformed marker is
@@ -568,7 +598,8 @@ func (f *Folder) verifyHistorySourceBeforeG2(g groupIntent, e groupIntentEntry, 
 	if err != nil {
 		return err
 	}
-	if e.Before == nil || e.Before.Deleted || hash != e.Before.Hash || info.Size() != e.Before.Size || (info.Mode().Perm()&0o100 != 0) != e.Before.Exec {
+	if e.Before == nil || e.Before.Deleted || hash != e.Before.Hash || info.Size() != e.Before.Size ||
+		info.ModTime().UnixNano() != e.Before.ModTime || (info.Mode().Perm()&0o100 != 0) != e.Before.Exec {
 		return errLocalChanged
 	}
 	return nil

@@ -13,6 +13,7 @@ type stagedApply struct {
 	local           *os.File
 	info            os.FileInfo
 	history         *historyTicket
+	reservation     *historyReservationReceipt
 }
 
 func (s *stagedApply) close(f *Folder) {
@@ -22,6 +23,7 @@ func (s *stagedApply) close(f *Folder) {
 	if s.history != nil {
 		s.history.close(f)
 	}
+	f.releaseHistoryReservation(s.reservation)
 	if s.tmp != "" {
 		_ = f.root.unlink(s.tmp, false)
 	}

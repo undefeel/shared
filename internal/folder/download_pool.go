@@ -33,30 +33,93 @@ type downloadPool struct {
 // counted as another ordinary Fetcher payload.
 type batchPayloadAccountingKey struct{}
 
-// ApplyRemoteBatch reserves the batch's staging footprint before invoking
-// fetchBatch. fetchBatch must return verified plain bodies keyed by canonical
-// name; reservations remain held through durable apply and cleanup.
+// ApplyRemoteBatch atomically admits the selected operations before fetchBatch.
+// The aggregate receipt is split into per-operation owners before any network
+// call and remains held through each durable group result.
 func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []FileInfo, fetchBatch func(context.Context) (map[string][]byte, error), progress Progress, outcome func(FileInfo, error)) (int, int, error) {
-	var total int64
-	for _, fi := range records {
-		if !fi.Deleted {
-			if fi.Size < 0 || total > int64(^uint64(0)>>1)-fi.Size {
-				return 0, len(records), errors.New("invalid batch size")
+	plan := f.planRemoteRecords(peer, records)
+	parts := make([]historyReservationPart, 0, len(plan.steps))
+	demands := make([]historyDemand, 0, len(plan.steps))
+	var total, stagingBytes int64
+	for _, st := range plan.steps {
+		_, footprint, needsAdmission, err := stepNeedsHistoryAdmission(ctx, st)
+		if err != nil {
+			failure := f.historyAdmissionFailure(err)
+			a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, failure)
+			return a, b, failure
+		}
+		if !needsAdmission {
+			continue
+		}
+		if footprint < 0 || footprint > int64(^uint64(0)>>1)-total {
+			failure := historyErrorf(HistoryCapacity, "batch staging footprint overflows")
+			a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, failure)
+			return a, b, failure
+		}
+		part := historyReservationPart{index: st.sourceIndex, downloadBytes: footprint}
+		if d, ok := historyDemandForStep(st); ok {
+			part.demand = []historyDemand{d}
+			demands = append(demands, d)
+		}
+		parts = append(parts, part)
+		total += footprint
+		if !st.r.Deleted {
+			if st.r.Size < 0 || st.r.Size > int64(^uint64(0)>>1)-stagingBytes {
+				failure := historyErrorf(HistoryCapacity, "batch staging-pool footprint overflows")
+				a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, failure)
+				return a, b, failure
 			}
-			total += fi.Size
+			stagingBytes += st.r.Size
 		}
 	}
-	releaseStage, err := f.reserveStagingCount(ctx, total, len(records))
+	releaseStage, err := f.reserveStagingCount(ctx, stagingBytes, len(plan.steps))
 	if err != nil {
-		return 0, len(records), err
+		a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, err)
+		return a, b, err
 	}
 	defer releaseStage()
-	releaseStream, err := f.acquireDownload(ctx)
-	if err != nil {
-		return 0, len(records), err
+
+	receipts := make(map[int]*historyReservationReceipt, len(parts))
+	if len(parts) != 0 {
+		aggregate, reserveErr := f.reserveHistory(ctx, demands, total)
+		if reserveErr != nil {
+			failure := f.historyAdmissionFailure(reserveErr)
+			a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, failure)
+			return a, b, failure
+		}
+		receipts, err = splitHistoryReservation(aggregate, parts)
+		if err != nil {
+			f.releaseHistoryReservation(aggregate)
+			failure := f.historyAdmissionFailure(err)
+			a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, failure)
+			return a, b, failure
+		}
+		defer func() {
+			for _, receipt := range receipts {
+				f.releaseHistoryReservation(receipt)
+			}
+		}()
 	}
-	bodies, fetchErr := fetchBatch(ctx)
-	releaseStream()
+
+	needsFetch := false
+	for _, st := range plan.steps {
+		needsFetch = needsFetch || st.needsDownload()
+	}
+	bodies := map[string][]byte(nil)
+	var fetchErr error
+	if needsFetch {
+		if fetchBatch == nil {
+			fetchErr = errors.New("no batch fetcher configured")
+		} else {
+			releaseStream, acquireErr := f.acquireDownload(ctx)
+			if acquireErr != nil {
+				fetchErr = acquireErr
+			} else {
+				bodies, fetchErr = fetchBatch(ctx)
+				releaseStream()
+			}
+		}
+	}
 	var payload uint64
 	for _, body := range bodies {
 		payload += uint64(len(body))
@@ -74,7 +137,7 @@ func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []Fi
 		return err
 	}
 	ctx = context.WithValue(ctx, batchPayloadAccountingKey{}, true)
-	applied, failed := f.applyRemoteResults(ctx, peer, records, fetch, progress, outcome, true)
+	applied, failed := f.applyRemoteResults(ctx, peer, records, fetch, progress, outcome, true, receipts)
 	return applied, failed, fetchErr
 }
 
