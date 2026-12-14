@@ -10,8 +10,9 @@ Run: run_438020aaedf8 (этап 07). Архив: run_8e7366dcb679 (05), run_af61
 
 ## Реализация
 07 «Сохранность данных и запись на SSD» — [план утверждён](07-data-safety.md). Хранить удалённые и заменённые версии; подтверждать массовые изменения на обеих сторонах. 07-04 интегрировать после 07-03. Перед 07-02 принять 07-01 и проект 07-06D.
-Активные: 07-01 ctx_e7134d67f3e6; 07-03 ctx_a8f9ea265df3; 07-04 ctx_fe0b5c6590dd; 07-05 ctx_07ecbd0cf15b; 07-06D ctx_10309e3c4116.
-Все пять стартовали от локальной main `07e6cee` в отдельных `sharedir-<ID>`. Принимать по сообщениям Orca, без polling. Не публиковать базу 06 без разрешения.
+Активные: 07-03 ctx_a8f9ea265df3; 07-04 ctx_fe0b5c6590dd; 07-06D ctx_10309e3c4116; 07-08D ctx_7daf371e9008; 07-11A ctx_9ac96ea954f9.
+07-01 и 07-05: отчёты Orca failed из-за отсутствия Git identity. Координатор проверил и зафиксировал патчи в дочерних ветках (`d27b7f2`, `3fb4151`), интегрировал в локальную main. Совместная проверка `go test -race -count=1 -run 'GroupCommit|GroupRecovery|GroupCrash|Cleanup|Prune|ControlAppend|ApplyGroup|Watch|RelativeWatchEventScopesRootAndOutsidePaths' ./internal/folder` прошла. Linux только кросс-компиляция. Оба dispatch released, worktree и ветки удалены.
+На время Run локально заданы ранее отсутствовавшие user.name и user.email по `git var GIT_COMMITTER_IDENT`; при завершении убрать только эти временные значения, если не изменены. Принимать по сообщениям Orca, без polling. Не публиковать базу 06 без разрешения.
 
 ## Восстановление после обрыва
 1. Прочитай этот файл и `plan/PLAN.md`.
