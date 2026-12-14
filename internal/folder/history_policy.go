@@ -267,7 +267,7 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 		return nil, f.historyPolicyFailure(policy, err)
 	}
 	for _, item := range demand {
-		if err = validateHistoryDemand(key, item); err != nil {
+		if err = validateHistoryDemand(item); err != nil {
 			return nil, historyError(HistoryInvalid, "history demand does not bind a valid original file identity", err)
 		}
 	}
@@ -329,17 +329,11 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 		downloadBytes: downloadBytes, reservation: reservation}, nil
 }
 
-func validateHistoryDemand(key historyPolicyKey, demand historyDemand) error {
-	if demand.Name != demand.Before.Name || demand.Bytes < 0 {
+func validateHistoryDemand(demand historyDemand) error {
+	if demand.Name != demand.Before.Name || demand.Bytes < demand.Before.Size {
 		return errInvalidHistoryBudget
 	}
-	manifest := historyManifest{
-		Schema: historyManifestSchema, ID: historyID{1}, StoreID: key.storeID,
-		TxID: [16]byte{1}, Binding: key.binding, ConfirmedGeneration: key.generation,
-		Before: demand.Before, Event: "replaced", CreatedAt: 1,
-		Carrier: captureIdentity{Device: key.binding.Device, Inode: 1}, State: "retained",
-	}
-	return manifest.validate()
+	return validateHistoryOriginal(demand.Before)
 }
 
 // revalidateHistoryReservationLocked must run immediately before G2 with scanMu

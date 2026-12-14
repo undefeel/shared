@@ -161,13 +161,8 @@ func (m historyManifest) validate() error {
 	if m.Binding.Path == "" || !filepath.IsAbs(m.Binding.Path) || filepath.Clean(m.Binding.Path) != m.Binding.Path || strings.ContainsRune(m.Binding.Path, '\x00') || m.Binding.Device == 0 || m.Binding.Inode == 0 {
 		return fmt.Errorf("invalid history manifest root binding")
 	}
-	if !validDisk(m.Before.Name, m.Before.Disk) || m.Before.Deleted || m.Before.Size < 0 || !validSHA256(m.Before.Hash) || strings.ToLower(m.Before.Hash) != m.Before.Hash || m.Before.StoreDeletedAt < 0 {
-		return fmt.Errorf("invalid history manifest source record")
-	}
-	for peer, counter := range m.Before.Version {
-		if peer == "" || !utf8.ValidString(peer) || strings.ContainsRune(peer, '\x00') || counter == 0 {
-			return fmt.Errorf("invalid history manifest version vector")
-		}
+	if err := validateHistoryOriginal(m.Before); err != nil {
+		return err
 	}
 	if m.Carrier.Device != m.Binding.Device || m.Carrier.Inode == 0 {
 		return fmt.Errorf("invalid history manifest carrier identity")
@@ -180,6 +175,18 @@ func (m historyManifest) validate() error {
 	}
 	if m.State != "retained" && m.State != "protected-conflict" && m.State != "deleting" {
 		return fmt.Errorf("invalid history manifest state")
+	}
+	return nil
+}
+
+func validateHistoryOriginal(before FileInfo) error {
+	if !validDisk(before.Name, before.Disk) || before.Deleted || before.Size < 0 || !validSHA256(before.Hash) || strings.ToLower(before.Hash) != before.Hash || before.StoreDeletedAt < 0 {
+		return fmt.Errorf("invalid history manifest source record")
+	}
+	for peer, counter := range before.Version {
+		if peer == "" || !utf8.ValidString(peer) || strings.ContainsRune(peer, '\x00') || counter == 0 {
+			return fmt.Errorf("invalid history manifest version vector")
+		}
 	}
 	return nil
 }

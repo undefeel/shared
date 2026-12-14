@@ -64,6 +64,14 @@ func TestHistoryPolicyFirstDemandCreatesVerifiedDirectoryAfterOpen(t *testing.T)
 		t.Fatalf("empty startup created history storage: %v", err)
 	}
 
+	undercharged := historyPolicyTestDemand("docs/first.txt", 1)
+	undercharged.Bytes = 0
+	if _, err := folder.reserveHistory(context.Background(), []historyDemand{undercharged}, 6); err == nil {
+		t.Fatal("accepted a reservation smaller than the original")
+	}
+	if _, err := os.Lstat(historyDirPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected demand created history storage: %v", err)
+	}
 	first, err := folder.reserveHistory(context.Background(), []historyDemand{historyPolicyTestDemand("docs/first.txt", 1)}, 6)
 	if err != nil {
 		t.Fatalf("first destructive admission failed: %v", err)
