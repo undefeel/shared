@@ -183,12 +183,14 @@ type Folder struct {
 }
 
 type persistHooks struct {
-	probe    PersistenceProbe
-	counters PersistenceCounters
-	marshal  func(any) ([]byte, error)
-	rename   func(string, string) error
-	syncFile func(*os.File) error
-	syncDir  func(*os.File) error
+	probe           PersistenceProbe
+	counters        PersistenceCounters // standalone hook fallback; Folder lifetimes use sharedCounters
+	sharedCounters  *PersistenceCounters
+	writeAccounting *folderWriteAccounting
+	marshal         func(any) ([]byte, error)
+	rename          func(string, string) error
+	syncFile        func(*os.File) error
+	syncDir         func(*os.File) error
 }
 
 type persisted struct {
@@ -202,7 +204,7 @@ type persisted struct {
 }
 
 func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
-	f := &Folder{statePath: statePath}
+	f := &Folder{statePath: statePath, persistHooks: newPersistHooks()}
 	if err := f.completeReset(); err != nil {
 		return nil, err
 	}
@@ -210,7 +212,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(statePath), "index.snapshot")); os.IsNotExist(err) {
 		// Bootstrap still uses the legacy root policy, but never bypass validation.
 		if _, e := os.Stat(statePath); os.IsNotExist(e) {
-			legacy, e = openLegacy(root, statePath, me, logger)
+			legacy, e = openLegacy(root, statePath, me, logger, f.persistHooks)
 			if e != nil {
 				return nil, e
 			}
@@ -221,7 +223,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 			return nil
 		}
 		var e error
-		legacy, e = openLegacy(root, statePath, me, logger)
+		legacy, e = openLegacy(root, statePath, me, logger, f.persistHooks)
 		return e
 	}, func(file *os.File) error { return f.persistHooks.durableFile(file, "migration") },
 		func(dir *os.File) error { return f.persistHooks.fsyncOnly(dir, "migration") }, &f.persistHooks)
@@ -292,25 +294,23 @@ func storePersisted(s storeSnapshot) persisted {
 func (f *Folder) wireStore() {
 	f.store.write = func(b []byte) (int, error) { return f.persistHooks.write("log", f.store.log.Name(), f.store.log, b) }
 	f.store.flush = func(file *os.File) error {
-		if f.persistHooks.syncFile != nil {
-			return f.persistHooks.syncFile(file)
-		}
-		return f.persistHooks.durableFile(file, "G4")
+		return f.persistHooks.durableFileWithOverride(file, "G4")
 	}
 }
 
-func openLegacy(root, statePath, me string, logger *log.Logger) (*Folder, error) {
+func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHooks) (*Folder, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
 	f := &Folder{
-		Root:      root,
-		statePath: statePath,
-		me:        me,
-		log:       logger,
-		files:     map[string]*FileInfo{},
-		hashCache: map[string]scanHashCache{},
+		Root:         root,
+		statePath:    statePath,
+		me:           me,
+		log:          logger,
+		files:        map[string]*FileInfo{},
+		hashCache:    map[string]scanHashCache{},
+		persistHooks: hooks,
 		// seq стартует со времени запуска: клиент, помнящий seq прошлого
 		// процесса, сразу получит свежий индекс.
 		seq:     uint64(time.Now().UnixNano()),
@@ -437,16 +437,12 @@ func (f *Folder) persistLocked(p persisted) error {
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	if n, err := tmp.Write(data); err != nil {
+	if n, err := f.persistHooks.write("index", tmp.Name(), tmp, data); err != nil {
 		return err
 	} else if n != len(data) {
 		return io.ErrShortWrite
 	}
-	flush := f.persistHooks.syncFile
-	if flush == nil {
-		flush = syncFile
-	}
-	if err := flush(tmp); err != nil {
+	if err := f.persistHooks.durableFileWithOverride(tmp, "index"); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -459,11 +455,7 @@ func (f *Folder) persistLocked(p persisted) error {
 	if err := rename(tmp.Name(), f.statePath); err != nil {
 		return err
 	}
-	flush = f.persistHooks.syncDir
-	if flush == nil {
-		flush = syncDir
-	}
-	if err := flush(dir); err != nil {
+	if err := f.persistHooks.syncDirWithOverride(dir, "index-dir"); err != nil {
 		return err
 	}
 	f.durableGeneration = p.Generation
@@ -619,14 +611,17 @@ type PersistenceCounters struct{ Bytes, Fsync, Fullfsync, Barrierfsync uint64 }
 
 func (f *Folder) SetPersistenceProbe(p PersistenceProbe) { f.persistHooks.probe = p }
 func (f *Folder) PersistenceStats() PersistenceCounters {
-	c := &f.persistHooks.counters
+	c := f.persistHooks.counterPointer()
 	return PersistenceCounters{atomic.LoadUint64(&c.Bytes), atomic.LoadUint64(&c.Fsync), atomic.LoadUint64(&c.Fullfsync), atomic.LoadUint64(&c.Barrierfsync)}
 }
 
 func (h *persistHooks) write(kind, path string, w io.Writer, data []byte) (int, error) {
 	n, err := w.Write(data)
 	if n > 0 {
-		atomic.AddUint64(&h.counters.Bytes, uint64(n))
+		atomic.AddUint64(&h.counterPointer().Bytes, uint64(n))
+		if h.writeAccounting != nil {
+			h.writeAccounting.addBytes(kind, n)
+		}
 	}
 	if h.probe.Write != nil {
 		h.probe.Write(kind, path, n, err)
@@ -634,6 +629,9 @@ func (h *persistHooks) write(kind, path string, w io.Writer, data []byte) (int, 
 	return n, err
 }
 func (h *persistHooks) phase(txID, phase string) {
+	if phase == "G5" && h.writeAccounting != nil {
+		h.writeAccounting.durableGroups.Add(1)
+	}
 	if h.probe.Phase != nil {
 		h.probe.Phase(txID, phase)
 	}
@@ -656,23 +654,34 @@ func (h *persistHooks) flush(file *os.File, phase, kind string, call func() erro
 	if err != nil {
 		return err
 	}
+	counters := h.counterPointer()
 	switch kind {
 	case "fsync":
-		atomic.AddUint64(&h.counters.Fsync, 1)
+		atomic.AddUint64(&counters.Fsync, 1)
 	case "FULLFSYNC":
-		atomic.AddUint64(&h.counters.Fullfsync, 1)
+		atomic.AddUint64(&counters.Fullfsync, 1)
 	case "BARRIERFSYNC":
-		atomic.AddUint64(&h.counters.Barrierfsync, 1)
+		atomic.AddUint64(&counters.Barrierfsync, 1)
+	}
+	if h.writeAccounting != nil {
+		h.writeAccounting.flushAttempt(kind)
 	}
 	if h.probe.Flush != nil {
 		h.probe.Flush(kind, phase, dev, inode)
 	}
 	if h.probe.Fault != nil {
 		if err := h.probe.Fault(kind, phase, dev, inode); err != nil {
+			if h.writeAccounting != nil {
+				h.writeAccounting.flushFailures.Add(1)
+			}
 			return err
 		}
 	}
-	return call()
+	err = call()
+	if err != nil && h.writeAccounting != nil {
+		h.writeAccounting.flushFailures.Add(1)
+	}
+	return err
 }
 
 // fsyncOnly is used for every prepared inode and directory before device flush.

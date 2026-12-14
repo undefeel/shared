@@ -374,10 +374,7 @@ func (f *Folder) writeHistoryManifestTemp(dir *os.File, m historyManifest) (stri
 }
 
 func (f *Folder) syncHistoryDirectory(dir *os.File) error {
-	if f.persistHooks.syncDir != nil {
-		return f.persistHooks.syncDir(dir)
-	}
-	return f.persistHooks.fsyncOnly(dir, "history-manifest")
+	return f.persistHooks.syncDirWithOverride(dir, "history-manifest")
 }
 
 func validateHistoryDir(dir *os.File) error {

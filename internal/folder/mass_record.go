@@ -181,11 +181,7 @@ func (f *Folder) writeMassRecord(record *massRecord) error {
 	if err := f.writeMassRecordData(tmpName, tmp, data); err != nil {
 		return fmt.Errorf("write mass-change temporary file: %w", err)
 	}
-	flush := f.persistHooks.syncFile
-	if flush == nil {
-		flush = func(file *os.File) error { return f.persistHooks.durableFile(file, "mass-change") }
-	}
-	if err := flush(tmp); err != nil {
+	if err := f.persistHooks.durableFileWithOverride(tmp, "mass-change"); err != nil {
 		return fmt.Errorf("flush mass-change temporary file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -221,10 +217,7 @@ func (f *Folder) syncMassRecordDir() error {
 		return err
 	}
 	defer dir.Close()
-	if f.persistHooks.syncDir != nil {
-		return f.persistHooks.syncDir(dir)
-	}
-	return f.persistHooks.fsyncOnly(dir, "mass-change-dir")
+	return f.persistHooks.syncDirWithOverride(dir, "mass-change-dir")
 }
 
 func decodeMassRecord(data []byte) (*massRecord, error) {
