@@ -238,6 +238,9 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "folder unavailable", 503)
 		return
 	}
+	if out.Files == nil {
+		out.Files = []folder.FileInfo{}
+	}
 	if !s.prepareAckBaseline(w, r, &out) {
 		return
 	}
@@ -507,6 +510,10 @@ func (c *Client) Index(ctx context.Context, addr string, since uint64) (*IndexRe
 }
 
 // IndexSince preserves the peer epoch/cursor; name requests refresh only that record.
+// For unnamed calls, a successful response with Reset set has a unique, complete
+// v2 envelope. Callers may treat it as a full snapshot only when Protocol is
+// ProtocolVersion, StoreEpoch is nonempty, and Files is nonnil; named refreshes
+// never constitute full-snapshot evidence.
 func (c *Client) IndexSince(ctx context.Context, addr, epoch string, since uint64, name string) (*IndexResponse, error) {
 	// Дедлайн покрывает только ожидание заголовков. Отменённый ctx рвёт и тело
 	// ответа, поэтому таймер снимается сразу после c.get: дальше чтение тела
@@ -570,6 +577,12 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 	if tok != json.Delim('{') {
 		return errors.New("invalid index: expected object")
 	}
+
+	var (
+		seenProtocol, seenStoreEpoch, seenCursor, seenReset, seenFiles bool
+		duplicateEnvelope                                              bool
+		nullProtocol, nullStoreEpoch, nullCursor, nullReset, nullFiles bool
+	)
 	for d.More() {
 		key, err := d.Token()
 		if err != nil {
@@ -581,22 +594,61 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		}
 		switch strings.ToLower(name) {
 		case "protocol":
-			err = d.Decode(&out.Protocol)
+			duplicateEnvelope = duplicateEnvelope || seenProtocol
+			seenProtocol = true
+			var value *int
+			err = d.Decode(&value)
+			if err == nil {
+				nullProtocol = nullProtocol || value == nil
+				if value != nil {
+					out.Protocol = *value
+				}
+			}
 		case "storeepoch":
-			err = d.Decode(&out.StoreEpoch)
+			duplicateEnvelope = duplicateEnvelope || seenStoreEpoch
+			seenStoreEpoch = true
+			var value *string
+			err = d.Decode(&value)
+			if err == nil {
+				nullStoreEpoch = nullStoreEpoch || value == nil
+				if value != nil {
+					out.StoreEpoch = *value
+				}
+			}
 		case "reset":
-			err = d.Decode(&out.Reset)
+			duplicateEnvelope = duplicateEnvelope || seenReset
+			seenReset = true
+			var value *bool
+			err = d.Decode(&value)
+			if err == nil {
+				nullReset = nullReset || value == nil
+				if value != nil {
+					out.Reset = *value
+				}
+			}
 		case "membershipepoch":
 			err = d.Decode(&out.MembershipEpoch)
 		case "baselinechallenge":
 			err = d.Decode(&out.BaselineChallenge)
 		case "cursor":
-			err = d.Decode(&out.Cursor)
-			out.Seq = out.Cursor
+			duplicateEnvelope = duplicateEnvelope || seenCursor
+			seenCursor = true
+			var value *uint64
+			err = d.Decode(&value)
+			if err == nil {
+				nullCursor = nullCursor || value == nil
+				if value != nil {
+					out.Cursor = *value
+				}
+				out.Seq = out.Cursor
+			}
 		case "seq":
 			err = d.Decode(&out.Seq)
 		case "files":
+			duplicateEnvelope = duplicateEnvelope || seenFiles
+			seenFiles = true
 			out.Files, err = decodeFiles(d)
+			nullFiles = err == nil && out.Files == nil
 		default:
 			var ignored json.RawMessage
 			err = d.Decode(&ignored)
@@ -605,9 +657,36 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 			return err
 		}
 	}
-	if _, err := d.Token(); err != nil {
+	tok, err = d.Token()
+	if err != nil {
 		return err
 	}
+	if tok != json.Delim('}') {
+		return errors.New("invalid index: expected object end")
+	}
+
+	// A null reset scalar is invalid even when it would otherwise look like an
+	// idle response; it cannot safely express either v2 state.
+	if nullReset {
+		return errors.New("invalid index: null reset field")
+	}
+
+	// A reset is destructive: accept it only when each v2 envelope field is
+	// present once, non-null, and internally consistent. Legacy v2 servers
+	// encoded nil Files as null; that is empty only under this same envelope.
+	completeV2Envelope := seenProtocol && seenStoreEpoch && seenCursor && seenReset && seenFiles &&
+		!duplicateEnvelope && !nullProtocol && !nullStoreEpoch && !nullCursor && !nullReset &&
+		out.Protocol == ProtocolVersion && out.StoreEpoch != ""
+	if out.Reset && !completeV2Envelope {
+		return errors.New("invalid index: incomplete reset envelope")
+	}
+	if nullFiles {
+		if !completeV2Envelope {
+			return errors.New("invalid index: ambiguous null files")
+		}
+		out.Files = []folder.FileInfo{}
+	}
+
 	// Consume trailing whitespace and reject trailing values, also forcing the
 	// size-limited reader to probe for an oversized body.
 	var extra json.RawMessage
@@ -624,6 +703,9 @@ func decodeFiles(d *json.Decoder) ([]folder.FileInfo, error) {
 	tok, err := d.Token()
 	if err != nil {
 		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
 	}
 	if tok != json.Delim('[') {
 		return nil, errors.New("invalid index: files must be an array")
