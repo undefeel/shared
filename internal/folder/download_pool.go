@@ -29,14 +29,13 @@ type downloadPool struct {
 	stageWaiters         []*poolWaiter
 }
 
+// batchPayloadAccountingKey prevents the per-file staging copy from being
+// counted as another ordinary Fetcher payload.
+type batchPayloadAccountingKey struct{}
+
 // ApplyRemoteBatch reserves the batch's staging footprint before invoking
 // fetchBatch. fetchBatch must return verified plain bodies keyed by canonical
 // name; reservations remain held through durable apply and cleanup.
-// batchPayloadAccountingKey prevents the per-file staging copy from being
-// counted as another ordinary Fetcher payload; ApplyRemoteBatch counts the
-// decoded result bodies once when fetchBatch returns.
-type batchPayloadAccountingKey struct{}
-
 func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []FileInfo, fetchBatch func(context.Context) (map[string][]byte, error), progress Progress, outcome func(FileInfo, error)) (int, int, error) {
 	var total int64
 	for _, fi := range records {
@@ -57,10 +56,12 @@ func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []Fi
 		return 0, len(records), err
 	}
 	bodies, fetchErr := fetchBatch(ctx)
-	for _, body := range bodies {
-		f.persistHooks.writeAccounting.addBatchPayloadBytes(len(body))
-	}
 	releaseStream()
+	var payload uint64
+	for _, body := range bodies {
+		payload += uint64(len(body))
+	}
+	f.persistHooks.writeAccounting.addBatchPayloadBytes(payload)
 	fetch := func(_ context.Context, fi FileInfo, w io.Writer) error {
 		body, ok := bodies[fi.Name]
 		if !ok {

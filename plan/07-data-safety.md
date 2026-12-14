@@ -62,7 +62,8 @@
 | 07-08C | Проверка и применение решений | 07-08A/B | `internal/folder/mass_gate.go`, `index.go` | L3 / luna | done | task_ecf032a4b104 | ctx_80bc7612c4fb |
 | 07-08CF | Повторное решение после прерывания и смены курсора | 07-08C | `internal/folder/mass_gate.go`, тесты | L3 / luna | done | task_6ef8f6ec491b | ctx_001bf47e3083 |
 | 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | in_progress | task_6b919892ac98 | ctx_be6dd5180d40 |
-| 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | in_progress | task_da0787040f02 | ctx_9525fb80d11e |
+| 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | review | task_da0787040f02 | ctx_9525fb80d11e |
+| 07-08IF | Проверка векторов удалений до принятия входящего набора | 07-08I | `internal/folder/mass_inbound.go`, тесты | L3 / luna | in_progress | task_74917cd9df5a | ctx_b83a57f60976 |
 | 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | done | task_de0acfb1a589 | ctx_08834ffb66ec |
@@ -76,7 +77,7 @@
 | 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | done | task_4ea7cf325450 | ctx_32842e43dda8 |
 | 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | done | task_5ef40b3a8f00 | ctx_0074e49459ca |
 | 07-11CF | Защита при подмене файла перед передачей дельты и повторном использовании | 07-11C | `internal/folder/{clone,delta,reuse}.go`, тесты | L2 / luna | done | task_8a6a3a8aa38d | ctx_6c2b67810828 |
-| 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | in_progress | task_6f830516c540 | ctx_ed1dde77b073 |
+| 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | done | task_6f830516c540 | ctx_ed1dde77b073 |
 | 07-11 | Счётчики записи и исходные замеры | 07-11A/B/C/D, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
 | 07-13 | Настройка служебных записей по замерам | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |

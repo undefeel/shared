@@ -121,9 +121,9 @@ func (a *folderWriteAccounting) addSingleFetchPayloadBytes(n uint64) {
 	}
 }
 
-func (a *folderWriteAccounting) addBatchPayloadBytes(n int) {
+func (a *folderWriteAccounting) addBatchPayloadBytes(n uint64) {
 	if a != nil && n > 0 {
-		a.batchPayloadBytes.Add(uint64(n))
+		a.batchPayloadBytes.Add(n)
 	}
 }
 
