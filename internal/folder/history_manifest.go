@@ -251,12 +251,21 @@ func (f *Folder) writeHistoryManifest(dir *os.File, m historyManifest) error {
 		return err
 	}
 
-	tempLeaf, err := f.writeHistoryManifestTemp(dir, m)
+	tempLeaf, tempIdentity, err := f.writeHistoryManifestTemp(dir, m)
 	if err != nil {
 		return err
 	}
-	defer unix.Unlinkat(int(dir.Fd()), tempLeaf, 0)
+	defer func() { _ = unlinkHistoryLeafIfIdentity(dir, tempLeaf, tempIdentity) }()
+	tempFile, err := openHistoryTempByIdentity(dir, tempLeaf, tempIdentity)
+	if err != nil {
+		return err
+	}
+	defer tempFile.Close()
+
 	leaf := m.ID.manifestLeaf()
+	if err := verifyHistoryLeaf(dir, tempLeaf, tempFile); err != nil {
+		return err
+	}
 	if err := renameNoReplace(dir, tempLeaf, dir, leaf); err != nil {
 		if errors.Is(err, unix.EEXIST) {
 			existing, readErr := f.readHistoryManifest(dir, m.ID)
@@ -301,11 +310,12 @@ func (f *Folder) replaceHistoryManifest(dir *os.File, old, next historyManifest)
 		return fmt.Errorf("stale history manifest state")
 	}
 
-	tempLeaf, err := f.writeHistoryManifestTemp(dir, next)
+	tempLeaf, tempIdentity, err := f.writeHistoryManifestTemp(dir, next)
 	if err != nil {
 		return err
 	}
-	defer unix.Unlinkat(int(dir.Fd()), tempLeaf, 0)
+	defer func() { _ = unlinkHistoryLeafIfIdentity(dir, tempLeaf, tempIdentity) }()
+
 	current, err = f.readHistoryManifest(dir, old.ID)
 	if err != nil {
 		return err
@@ -316,29 +326,144 @@ func (f *Folder) replaceHistoryManifest(dir *os.File, old, next historyManifest)
 	if !reflect.DeepEqual(current, old) {
 		return fmt.Errorf("stale history manifest state")
 	}
+	tempFile, err := openHistoryTempByIdentity(dir, tempLeaf, tempIdentity)
+	if err != nil {
+		return err
+	}
+	defer tempFile.Close()
+	if err = verifyHistoryLeaf(dir, tempLeaf, tempFile); err != nil {
+		return err
+	}
 	if err = unix.Renameat(int(dir.Fd()), tempLeaf, int(dir.Fd()), old.ID.manifestLeaf()); err != nil {
 		return err
 	}
 	return f.syncHistoryDirectory(dir)
 }
 
-func (f *Folder) writeHistoryManifestTemp(dir *os.File, m historyManifest) (string, error) {
+// replaceHistoryManifestAfterSnapshotRemoval is the sole history metadata
+// transition allowed during deletion. Its authorization is a committed,
+// ordered deletion marker proving that the exact snapshot is absent after a
+// directory sync and that the original carrier inode still survives. Ordinary
+// manifest replacement remains state-only.
+func (f *Folder) replaceHistoryManifestAfterSnapshotRemoval(dir *os.File, old, next historyManifest, marker historyDeleteMarker) error {
+	if err := old.validate(); err != nil {
+		return err
+	}
+	if err := next.validate(); err != nil {
+		return err
+	}
+	original, err := historyManifestFromJSON(marker.Original)
+	if err != nil {
+		return err
+	}
+	if err = marker.validate(); err != nil {
+		return err
+	}
+	deleting := original
+	deleting.State = "deleting"
+	if !marker.Committed || !marker.SnapshotRemoved || !marker.CarrierChanged || marker.ID != old.ID.String() ||
+		original.Snapshot == (captureIdentity{}) || old.Snapshot != original.Snapshot ||
+		!reflect.DeepEqual(old, deleting) {
+		return fmt.Errorf("history snapshot removal lacks matching committed authority")
+	}
+	oldComparable, nextComparable := old, next
+	oldComparable.State, nextComparable.State = "", ""
+	oldComparable.Snapshot, nextComparable.Snapshot = captureIdentity{}, captureIdentity{}
+	if next.State != "protected-conflict" || next.Snapshot != (captureIdentity{}) ||
+		!reflect.DeepEqual(oldComparable, nextComparable) {
+		return fmt.Errorf("protected history transition changes unauthorized metadata")
+	}
+	snapshot, err := historyDeleteObjectFor(marker, old.ID.snapshotLeaf())
+	if err != nil || snapshot.Identity != old.Snapshot {
+		return errors.Join(fmt.Errorf("history deletion marker does not authorize the snapshot"), err)
+	}
+	carrier, err := historyDeleteObjectFor(marker, old.ID.carrierLeaf())
+	if err != nil || carrier.Identity != old.Carrier {
+		return errors.Join(fmt.Errorf("history deletion marker does not authorize the carrier"), err)
+	}
+	if err := requireAbsentHistoryObject(dir, old.ID.snapshotLeaf()); err != nil {
+		return err
+	}
+	if err := syncHistoryGCDirectory(f, dir); err != nil {
+		return err
+	}
+	if _, err := inspectHistoryDeleteObject(dir, old.ID.carrierLeaf(), old.Carrier); err != nil {
+		return err
+	}
+	current, err := f.readHistoryManifest(dir, old.ID)
+	if err != nil {
+		return err
+	}
+	if reflect.DeepEqual(current, next) {
+		return f.syncHistoryDirectory(dir)
+	}
+	if !reflect.DeepEqual(current, old) {
+		return fmt.Errorf("history carrier or manifest no longer matches protected transition")
+	}
+	manifestIdentity, err := historyManifestFileIdentity(dir, old.ID)
+	if err != nil {
+		return err
+	}
+	if manifestIdentity != marker.ManifestIdentity {
+		return fmt.Errorf("deleting history manifest inode changed")
+	}
+
+	tempLeaf, tempIdentity, err := f.writeHistoryManifestTemp(dir, next)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unlinkHistoryLeafIfIdentity(dir, tempLeaf, tempIdentity) }()
+	temp, err := openHistoryTempByIdentity(dir, tempLeaf, tempIdentity)
+	if err != nil {
+		return err
+	}
+	defer temp.Close()
+	current, err = f.readHistoryManifest(dir, old.ID)
+	if err != nil || !reflect.DeepEqual(current, old) {
+		return errors.Join(fmt.Errorf("stale history manifest during protected transition"), err)
+	}
+	oldFile, err := openRegularAt(dir, old.ID.manifestLeaf(), unix.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer oldFile.Close()
+	if err = verifyHistoryLeaf(dir, old.ID.manifestLeaf(), oldFile); err != nil {
+		return err
+	}
+	if identity, identityErr := identityOfHistoryFile(oldFile); identityErr != nil || identity != marker.ManifestIdentity {
+		return errors.Join(fmt.Errorf("deleting history manifest inode changed"), identityErr)
+	}
+	if err = verifyHistoryLeaf(dir, tempLeaf, temp); err != nil {
+		return err
+	}
+	if err = unix.Renameat(int(dir.Fd()), tempLeaf, int(dir.Fd()), old.ID.manifestLeaf()); err != nil {
+		return err
+	}
+	return f.syncHistoryDirectory(dir)
+}
+
+func (f *Folder) writeHistoryManifestTemp(dir *os.File, m historyManifest) (string, captureIdentity, error) {
 	tempID, err := newHistoryID()
 	if err != nil {
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	tempLeaf := ".history-manifest-" + m.ID.String() + "-" + tempID.String() + ".tmp"
 	file, err := openRegularAt(dir, tempLeaf, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if err != nil {
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	closed, installed := false, false
+	tempIdentity, identityErr := identityOfHistoryFile(file)
+	if identityErr != nil {
+		_ = file.Close()
+		return "", captureIdentity{}, identityErr
+	}
 	defer func() {
+		if !installed {
+			_ = unlinkHistoryLeafIfIdentity(dir, tempLeaf, tempIdentity)
+		}
 		if !closed {
 			_ = file.Close()
-		}
-		if !installed {
-			_ = unix.Unlinkat(int(dir.Fd()), tempLeaf, 0)
 		}
 	}()
 
@@ -349,28 +474,43 @@ func (f *Folder) writeHistoryManifestTemp(dir *os.File, m historyManifest) (stri
 	}
 	data, err := marshal(dto)
 	if err != nil {
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	if len(data) > maxHistoryManifestSize {
-		return "", fmt.Errorf("history manifest is too large")
+		return "", captureIdentity{}, fmt.Errorf("history manifest is too large")
 	}
 	n, err := f.persistHooks.write("history-manifest", tempLeaf, file, data)
 	if err != nil {
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	if n != len(data) {
-		return "", io.ErrShortWrite
+		return "", captureIdentity{}, io.ErrShortWrite
 	}
 	if err = f.persistHooks.durableFile(file, "history-manifest"); err != nil {
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	if err = file.Close(); err != nil {
 		closed = true
-		return "", err
+		return "", captureIdentity{}, err
 	}
 	closed = true
 	installed = true
-	return tempLeaf, nil
+	return tempLeaf, tempIdentity, nil
+}
+
+func openHistoryTempByIdentity(dir *os.File, leaf string, expected captureIdentity) (*os.File, error) {
+	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	identity, err := identityOfHistoryFile(file)
+	if err != nil || identity != expected {
+		return nil, errors.Join(fmt.Errorf("history temporary leaf %q identity changed", leaf), err, file.Close())
+	}
+	if err := verifyHistoryLeaf(dir, leaf, file); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
 }
 
 func (f *Folder) syncHistoryDirectory(dir *os.File) error {
