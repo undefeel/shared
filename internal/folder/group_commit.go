@@ -16,8 +16,10 @@ import (
 // commitGroupLocked consumes already checked, pinned preparations. The caller
 // holds scanMu -> saveMu, rechecks decisions/binding/cancellation before entry,
 // and does all hashing outside these locks. No cancellation is checked after G2.
-// preparedDirs is leaf-first and includes all directories created in staging.
-func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedDirs []*os.File, publish func(), beforeIntent ...func() error) (err error) {
+// preparedDirs is leaf-first and includes all directories created in staging;
+// cleanupComplete is true only after G5 cleanup and its directory flushes succeed.
+func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedDirs []*os.File, publish func(), cleanupComplete *bool, beforeIntent ...func() error) (err error) {
+	*cleanupComplete = false
 	if err = g.validate(f.binding, f.confirmedGeneration); err != nil {
 		return err
 	}
@@ -181,8 +183,10 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	f.mu.Unlock()
 	f.registerOwnEvents(g)
 	f.persistHooks.phase(tx, "G5")
-	if e := f.cleanupGroup(&g); e != nil && f.log != nil {
-		f.log.Printf("group cleanup (will retry): %v", e)
+	cleanupErr := f.cleanupGroup(&g)
+	*cleanupComplete = cleanupErr == nil
+	if cleanupErr != nil && f.log != nil {
+		f.log.Printf("group cleanup (will retry): %v", cleanupErr)
 	}
 	return nil
 }

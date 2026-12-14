@@ -51,7 +51,8 @@ func runGroupCommit(f *Folder, g groupIntent, trees []*commitTree, dirs []*os.Fi
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
-	return f.commitGroupLocked(g, trees, dirs, publish)
+	cleanupComplete := false
+	return f.commitGroupLocked(g, trees, dirs, publish, &cleanupComplete)
 }
 
 func TestGroupCommitTraceAndEveryFlush(t *testing.T) {
