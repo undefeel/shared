@@ -1,0 +1,203 @@
+package folder
+
+import (
+	"errors"
+	"math"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestHistoryBudgetAdmissionBoundaries(t *testing.T) {
+	t.Run("duplicate paths count as separate versions", func(t *testing.T) {
+		b := &historyBudget{}
+		used := historyUsage{Counts: map[string]int{"file.txt": 3}}
+		tooMany := []historyDemand{
+			{Name: "file.txt"}, {Name: "file.txt"}, {Name: "file.txt"},
+		}
+		if _, err := b.reserve(used, tooMany, 0, 100, 1000); !errors.Is(err, errHistoryPathLimit) {
+			t.Fatalf("sixth path version error = %v, want errHistoryPathLimit", err)
+		}
+		atLimit := []historyDemand{{Name: "file.txt"}, {Name: "file.txt"}}
+		r, err := b.reserve(used, atLimit, 0, 100, 1000)
+		if err != nil {
+			t.Fatalf("five path versions rejected: %v", err)
+		}
+		r.release()
+	})
+
+	t.Run("logical quota exact and one over", func(t *testing.T) {
+		b := &historyBudget{}
+		used := historyUsage{Bytes: int64(historyMaxLogicalBytes - 10)}
+		r, err := b.reserve(used, []historyDemand{{Name: "file.txt", Bytes: 10}}, 0, 100, 1000)
+		if err != nil {
+			t.Fatalf("exact 10 GiB rejected: %v", err)
+		}
+		r.release()
+		if _, err := b.reserve(used, []historyDemand{{Name: "file.txt", Bytes: 11}}, 0, 100, 1000); !errors.Is(err, errHistoryTotalLimit) {
+			t.Fatalf("one byte over quota error = %v, want errHistoryTotalLimit", err)
+		}
+	})
+
+	t.Run("free floor exact and one byte short", func(t *testing.T) {
+		b := &historyBudget{}
+		demand := []historyDemand{{Name: "file.txt", Bytes: 1}}
+		r, err := b.reserve(historyUsage{}, demand, 10, 110, 1000)
+		if err != nil {
+			t.Fatalf("reservation leaving exact 10%% free rejected: %v", err)
+		}
+		r.release()
+		if _, err := b.reserve(historyUsage{}, demand, 0, 99, 1000); !errors.Is(err, errHistoryFreeFloor) {
+			t.Fatalf("sample below free floor error = %v, want errHistoryFreeFloor", err)
+		}
+		if _, err := b.reserve(historyUsage{}, demand, 10, 109, 1000); !errors.Is(err, errHistoryFreeFloor) {
+			t.Fatalf("reservation one byte below free floor error = %v, want errHistoryFreeFloor", err)
+		}
+	})
+
+	t.Run("invalid and overflowing inputs", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			used      historyUsage
+			demand    []historyDemand
+			download  int64
+			available uint64
+			total     uint64
+			want      error
+		}{
+			{name: "negative usage", used: historyUsage{Bytes: -1}, available: 100, total: 100, want: errInvalidHistoryBudget},
+			{name: "negative count", used: historyUsage{Counts: map[string]int{"file.txt": -1}}, available: 100, total: 100, want: errInvalidHistoryBudget},
+			{name: "invalid path", demand: []historyDemand{{Name: "../file"}}, available: 100, total: 100, want: errInvalidHistoryBudget},
+			{name: "negative history bytes", demand: []historyDemand{{Name: "file.txt", Bytes: -1}}, available: 100, total: 100, want: errInvalidHistoryBudget},
+			{name: "negative download bytes", download: -1, available: 100, total: 100, want: errInvalidHistoryBudget},
+			{name: "zero volume", available: 0, total: 0, want: errInvalidHistoryBudget},
+			{name: "available exceeds total", available: 101, total: 100, want: errInvalidHistoryBudget},
+			{name: "logical usage above quota", used: historyUsage{Bytes: math.MaxInt64}, available: 100, total: 100, want: errHistoryTotalLimit},
+			{name: "demand above quota", demand: []historyDemand{{Name: "file.txt", Bytes: math.MaxInt64}}, available: 100, total: 100, want: errHistoryTotalLimit},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := (&historyBudget{}).reserve(tc.used, tc.demand, tc.download, tc.available, tc.total)
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("reserve error = %v, want errors.Is(_, %v)", err, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestHistoryReservationConcurrentAndRelease(t *testing.T) {
+	b := &historyBudget{}
+	used := historyUsage{Bytes: int64(historyMaxLogicalBytes - 10)}
+	demands := [2][]historyDemand{
+		{{Name: "first.txt", Bytes: 10}},
+		{{Name: "second.txt", Bytes: 10}},
+	}
+	type result struct {
+		reservation *historyReservation
+		err         error
+	}
+	results := [2]result{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i].reservation, results[i].err = b.reserve(used, demands[i], 10, 110, 1000)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	admitted := -1
+	for i, result := range results {
+		if result.err == nil {
+			if admitted != -1 {
+				t.Fatal("both competing reservations were admitted")
+			}
+			admitted = i
+		} else if !errors.Is(result.err, errHistoryTotalLimit) && !errors.Is(result.err, errHistoryFreeFloor) {
+			t.Fatalf("competing reservation error = %v, want total or free-floor limit", result.err)
+		}
+	}
+	if admitted == -1 {
+		t.Fatal("neither competing reservation was admitted")
+	}
+	reservation := results[admitted].reservation
+	reservation.release()
+	reservation.release()
+
+	retry, err := b.reserve(used, demands[admitted], 10, 110, 1000)
+	if err != nil {
+		t.Fatalf("reservation after idempotent release failed: %v", err)
+	}
+	retry.release()
+}
+
+func TestHistoryLogicalBytes(t *testing.T) {
+	cases := []struct {
+		name        string
+		original    int64
+		snapshot    int64
+		hasSnapshot bool
+		identical   bool
+		want        int64
+		wantErr     error
+	}{
+		{name: "original only", original: 8, want: 8},
+		{name: "identical CoW snapshot counts once", original: 8, snapshot: 8, hasSnapshot: true, identical: true, want: 8},
+		{name: "divergent variants sum", original: 8, snapshot: 5, hasSnapshot: true, want: 13},
+		{name: "negative original", original: -1, wantErr: errInvalidHistoryBudget},
+		{name: "negative snapshot", original: 8, snapshot: -1, hasSnapshot: true, wantErr: errInvalidHistoryBudget},
+		{name: "identical size mismatch", original: 8, snapshot: 7, hasSnapshot: true, identical: true, wantErr: errInvalidHistoryBudget},
+		{name: "identical without snapshot", original: 8, identical: true, wantErr: errInvalidHistoryBudget},
+		{name: "divergent overflow", original: math.MaxInt64, snapshot: 1, hasSnapshot: true, wantErr: errInvalidHistoryBudget},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := historyLogicalBytes(tc.original, tc.snapshot, tc.hasSnapshot, tc.identical)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("historyLogicalBytes error = %v, want errors.Is(_, %v)", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("historyLogicalBytes error = %v, want nil", err)
+			}
+			if got != tc.want {
+				t.Fatalf("historyLogicalBytes = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHistoryExpired(t *testing.T) {
+	created := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		event     string
+		createdAt int64
+		now       time.Time
+		want      bool
+	}{
+		{name: "replacement before boundary", event: "replaced", createdAt: created.Unix(), now: created.Add(7*24*time.Hour - time.Nanosecond), want: false},
+		{name: "replacement at boundary", event: "replaced", createdAt: created.Unix(), now: created.Add(7 * 24 * time.Hour), want: true},
+		{name: "deletion before boundary", event: "deleted", createdAt: created.Unix(), now: created.Add(30*24*time.Hour - time.Nanosecond), want: false},
+		{name: "deletion at boundary", event: "deleted", createdAt: created.Unix(), now: created.Add(30 * 24 * time.Hour), want: true},
+		{name: "clock rollback", event: "deleted", createdAt: created.Unix(), now: created.Add(-time.Hour), want: false},
+		{name: "future event", event: "replaced", createdAt: created.Add(time.Hour).Unix(), now: created, want: false},
+		{name: "invalid timestamp", event: "deleted", createdAt: 0, now: created.Add(365 * 24 * time.Hour), want: false},
+		{name: "unknown event", event: "created", createdAt: created.Unix(), now: created.Add(365 * 24 * time.Hour), want: false},
+		{name: "zero clock", event: "replaced", createdAt: created.Unix(), now: time.Time{}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := historyExpired(tc.event, tc.createdAt, tc.now); got != tc.want {
+				t.Fatalf("historyExpired(%q, %d, %s) = %t, want %t", tc.event, tc.createdAt, tc.now, got, tc.want)
+			}
+		})
+	}
+}
