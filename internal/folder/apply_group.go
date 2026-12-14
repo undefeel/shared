@@ -163,7 +163,8 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		f.compactIdleLocked(0, 0)
 		return nil
 	}
-	if err := f.commitGroupLocked(g, trees, dirs, func() { f.files = batch.next; f.clock = batch.clock; f.notify() }, func() error {
+	cleanupComplete := false
+	if err := f.commitGroupLocked(g, trees, dirs, func() { f.files = batch.next; f.clock = batch.clock; f.notify() }, &cleanupComplete, func() error {
 		for _, req := range requests {
 			if err := req.Context.Err(); err != nil {
 				return err
@@ -176,32 +177,32 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 	}); err != nil {
 		return err
 	}
-	// Prune empty parents only after captures and the durable group are settled.
-	// Группа уже опубликована: ошибки зачистки пустых каталогов минорны —
-	// логируем и не ретраим группу (каталог безвреден, его уберёт следующая
-	// уборка при повторном удалении в нём).
-	for _, e := range g.Entries {
-		if e.After == nil || !e.After.Deleted {
-			continue
-		}
-		for dir := path.Dir(e.Target); dir != "."; dir = path.Dir(dir) {
-			if err := f.root.unlink(dir, true); err != nil {
-				break
+	// G4 publication is final, but its cleanup marker may still need parent
+	// directories for a retry. Prune only after cleanup completed durably.
+	if cleanupComplete {
+		for _, e := range g.Entries {
+			if e.After == nil || !e.After.Deleted {
+				continue
 			}
-			parent, _, err := f.root.parent(dir, false)
-			if err != nil {
-				if f.log != nil {
-					f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+			for dir := path.Dir(e.Target); dir != "."; dir = path.Dir(dir) {
+				if err := f.root.unlink(dir, true); err != nil {
+					break
 				}
-				break
-			}
-			err = f.persistHooks.fsyncOnly(parent, "prune")
-			parent.Close()
-			if err != nil {
-				if f.log != nil {
-					f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+				parent, _, err := f.root.parent(dir, false)
+				if err != nil {
+					if f.log != nil {
+						f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+					}
+					break
 				}
-				break
+				err = f.persistHooks.fsyncOnly(parent, "prune")
+				parent.Close()
+				if err != nil {
+					if f.log != nil {
+						f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+					}
+					break
+				}
 			}
 		}
 	}

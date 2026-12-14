@@ -273,6 +273,109 @@ func TestApplyGroupPruneFailureIsMinor(t *testing.T) {
 	}
 }
 
+func TestApplyGroupCleanupFailureKeepsPruneParentsRetryable(t *testing.T) {
+	for _, retry := range []string{"operation", "reopen"} {
+		t.Run(retry, func(t *testing.T) {
+			n := newNode(t, "A")
+			t.Cleanup(func() { _ = n.f.Close() })
+			n.write(t, "nested/last", "old", time.Unix(100, 0))
+			n.write(t, "sibling/keep", "sibling-data", time.Unix(100, 0))
+			if err := n.f.Scan(); err != nil {
+				t.Fatal(err)
+			}
+			beforeGeneration := n.f.store.state.Generation
+			local, _, ok := n.f.Lookup("nested/last")
+			if !ok {
+				t.Fatal("missing nested file from index")
+			}
+			del := FileInfo{Name: "nested/last", Deleted: true, Version: local.Version.Copy()}
+			del.Version["B"]++
+			fault := errors.New("post-publication G5 fsync fault")
+			var injected atomic.Bool
+			var captureRemoved atomic.Bool
+			n.f.SetPersistenceProbe(PersistenceProbe{Fault: func(_, phase string, _, _ uint64) error {
+				if phase != "G5" || !injected.CompareAndSwap(false, true) {
+					return nil
+				}
+				entries, err := os.ReadDir(filepath.Join(n.f.Root, "nested"))
+				if err == nil && len(entries) == 0 {
+					captureRemoved.Store(true)
+				}
+				return fault
+			}})
+			applied, failed := n.f.ApplyRemote(context.Background(), "B", []FileInfo{del}, nil, nil)
+			if applied != 1 || failed != 0 {
+				t.Fatalf("apply %d/%d", applied, failed)
+			}
+			if !injected.Load() || !captureRemoved.Load() {
+				t.Fatal("did not fail G5 after capture removal")
+			}
+			if n.f.Blocked() != nil {
+				t.Fatalf("cleanup failure latched the folder: %v", n.f.Blocked())
+			}
+			publishedGeneration := beforeGeneration + 1
+			if n.f.store.state.Generation != publishedGeneration {
+				t.Fatalf("delete generation = %d, want %d", n.f.store.state.Generation, publishedGeneration)
+			}
+			if fi, _, ok := n.f.Lookup("nested/last"); !ok || !fi.Deleted || fi.Version.Compare(del.Version) != Equal {
+				t.Fatalf("delete not published exactly once: %+v", fi)
+			}
+			if _, err := os.Stat(filepath.Join(n.f.Root, "nested", "last")); !os.IsNotExist(err) {
+				t.Fatalf("deleted file remains: %v", err)
+			}
+			if _, err := os.Stat(n.f.intentPath()); err != nil {
+				t.Fatalf("cleanup retry marker missing: %v", err)
+			}
+			if info, err := os.Stat(filepath.Join(n.f.Root, "nested")); err != nil || !info.IsDir() {
+				t.Fatalf("retry parent was pruned: %v", err)
+			}
+			assertSibling := func() {
+				t.Helper()
+				body, err := os.ReadFile(filepath.Join(n.f.Root, "sibling", "keep"))
+				if err != nil || string(body) != "sibling-data" {
+					t.Fatalf("unrelated sibling = %q, %v", body, err)
+				}
+			}
+			assertSibling()
+
+			n.f.SetPersistenceProbe(PersistenceProbe{})
+			if retry == "reopen" {
+				old := n.f
+				if err := old.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := Open(old.Root, old.statePath, "A", old.log)
+				if err != nil {
+					t.Fatal("reopen after cleanup failure:", err)
+				}
+				n.f = reopened
+				if n.f.store.state.Generation != publishedGeneration {
+					t.Fatalf("recovery republished delete: generation %d, want %d", n.f.store.state.Generation, publishedGeneration)
+				}
+				if _, err := os.Stat(n.f.intentPath()); !os.IsNotExist(err) {
+					t.Fatalf("startup recovery left marker: %v", err)
+				}
+				if n.f.Blocked() != nil {
+					t.Fatalf("startup recovery latched folder: %v", n.f.Blocked())
+				}
+			}
+			if err := n.f.SetPeers([]string{"P"}); err != nil {
+				t.Fatalf("next durable operation: %v", err)
+			}
+			if n.f.store.state.Generation != publishedGeneration+1 {
+				t.Fatalf("next operation generation = %d, want %d", n.f.store.state.Generation, publishedGeneration+1)
+			}
+			if _, err := os.Stat(n.f.intentPath()); !os.IsNotExist(err) {
+				t.Fatalf("cleanup marker remains after retry: %v", err)
+			}
+			if fi, _, ok := n.f.Lookup("nested/last"); !ok || !fi.Deleted || fi.Version.Compare(del.Version) != Equal {
+				t.Fatalf("retry changed published delete: %+v", fi)
+			}
+			assertSibling()
+		})
+	}
+}
+
 func TestApplyGroupRepeatsForecastIntoConflict(t *testing.T) {
 	n := applySeed(t)
 	r := incoming("new", Vector{"A": 1, "B": 1}, 200e9)
