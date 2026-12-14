@@ -164,6 +164,9 @@ func TestDeltaStaging(t *testing.T) {
 				if stats.DeltaPatchBytes != DeltaBlockSize || stats.DeltaPayloadBytes != DeltaBlockSize || stats.DeltaNetworkBytesAvoided != 0 {
 					t.Fatalf("rejected delta stats=%+v", stats)
 				}
+				if stats.FullBodyStagingBytes != uint64(len(target)) || stats.SingleFetchPayloadBytes != uint64(len(target)) {
+					t.Fatalf("failed delta fallback stats=%+v, want separate full-body counts of %d", stats, len(target))
+				}
 			}
 			if mode == "overfetch" {
 				wantBytes := uint64(9 * DeltaBlockSize)

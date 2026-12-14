@@ -661,13 +661,36 @@ func (f *Folder) download(ctx context.Context, r FileInfo, fetch Fetcher) (strin
 		return "", errors.New("некорректный размер или SHA-256")
 	}
 	name := tmpPrefix + captureToken()
-	tmp, err := f.root.create(name)
+	parent, leaf, err := f.root.parent(name, false)
 	if err != nil {
 		return "", err
 	}
+	tmp, err := f.root.create(name)
+	if err != nil {
+		_ = parent.Close()
+		return "", err
+	}
+	identity, err := duplicateCloseOnExec(tmp)
+	if err != nil {
+		if cleanupErr := removeHistoryClone(parent, leaf, tmp); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		if closeErr := closeDownloadedFile(tmp); closeErr != nil {
+			err = errors.Join(err, closeErr)
+			_ = tmp.Close()
+		}
+		_ = parent.Close()
+		return "", err
+	}
+
 	h := sha256.New()
 	count := &countingWriter{w: io.MultiWriter(tmp, h), limit: r.Size}
+	_, batchFetch := ctx.Value(batchPayloadAccountingKey{}).(bool)
 	err = fetch(ctx, r, count)
+	f.persistHooks.writeAccounting.addFullBodyStagingBytes(count.n)
+	if !batchFetch {
+		f.persistHooks.writeAccounting.addSingleFetchPayloadBytes(count.payload)
+	}
 	if err == nil && count.overflow {
 		err = errors.New("получено больше объявленного размера")
 	}
@@ -677,13 +700,27 @@ func (f *Folder) download(ctx context.Context, r FileInfo, fetch Fetcher) (strin
 	if err == nil && hex.EncodeToString(h.Sum(nil)) != strings.ToLower(r.Hash) {
 		err = fmt.Errorf("хеш не совпал (файл менялся во время передачи)")
 	}
-	if cerr := closeDownloadedFile(tmp); err == nil {
-		err = cerr
+	if closeErr := closeDownloadedFile(tmp); closeErr != nil {
+		if err == nil {
+			err = closeErr
+		} else {
+			err = errors.Join(err, closeErr)
+		}
+		_ = tmp.Close()
+	}
+	if err == nil {
+		err = verifyCloneLeaf(parent, leaf, identity)
 	}
 	if err != nil {
-		_ = f.root.unlink(name, false)
+		if cleanupErr := removeHistoryClone(parent, leaf, identity); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		_ = identity.Close()
+		_ = parent.Close()
 		return "", err
 	}
+	_ = identity.Close()
+	_ = parent.Close()
 	return name, nil
 }
 
@@ -694,10 +731,12 @@ type countingWriter struct {
 	w        io.Writer
 	limit    int64
 	n        int64
+	payload  uint64
 	overflow bool
 }
 
 func (w *countingWriter) Write(p []byte) (int, error) {
+	w.payload += uint64(len(p))
 	remaining := w.limit - w.n
 	if remaining < 0 {
 		return 0, errors.New("получено больше объявленного размера")
