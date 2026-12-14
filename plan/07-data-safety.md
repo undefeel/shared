@@ -48,7 +48,8 @@
 | 07-06D | Дизайн передачи захвата в историю | 06 | `plan/specs/07-06.plan.md` | L4 / luna | done | task_b68e8bfebb07 | ctx_10309e3c4116 |
 | 07-06A | Резервирование квот и сроки | 07-06D | `internal/folder/history_budget.go` | L3 / luna | done | task_56978909d718 | ctx_02cbc9b563f9 |
 | 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | done | task_5af15bd7e18d | ctx_d50e24d6d218 |
-| 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | in_progress | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
+| 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | review | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
+| 07-06CF | Запрет повтора удаления после смены корня, хранилища или поколения | 07-06C | `internal/folder/history_gc.go`, тесты | L2 / luna | in_progress | task_eb7fd13ff56a | ctx_b61d0f0bc724 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
 | 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | review | task_9cb28d069161 | ctx_62e4e3875d3d |
 | 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | in_progress | task_0f4b16d3dcac | ctx_f38fc5b8594e |
