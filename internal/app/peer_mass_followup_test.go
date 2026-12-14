@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -255,6 +257,189 @@ func TestRunPeerReassessesBusyPeerAfterOtherGateClearsAndWakesApproval(t *testin
 	}
 }
 
+func TestRunPeerOrdinarySnapshotGroupsConcurrentSinglesAndRejectsPreimageDrift(t *testing.T) {
+	base := t.TempDir()
+	clientID := testIdentity(t, filepath.Join(base, "client-id"))
+	serverID := testIdentity(t, filepath.Join(base, "server-id"))
+	destination := testOpenFolder(t, filepath.Join(base, "destination", "root"), filepath.Join(base, "destination", "state", "index.json"), clientID.Short())
+	source := testOpenFolder(t, filepath.Join(base, "source", "root"), filepath.Join(base, "source", "state", "index.json"), serverID.Short())
+	for i := range 3 {
+		writeTestFile(t, filepath.Join(destination.Root, fmt.Sprintf("base-%d", i)), []byte(fmt.Sprintf("baseline-%d", i)), 0600)
+	}
+	mustScan(t, destination)
+	requireNoError(t, destination.SetPeers([]string{serverID.ID}))
+	requireNoError(t, source.SetPeers([]string{clientID.ID}))
+	initial, _ := destination.Snapshot()
+	copied, failed := source.ApplyRemoteResults(context.Background(), clientID.Short(), initial, func(_ context.Context, fi folder.FileInfo, w io.Writer) error {
+		body, err := os.ReadFile(filepath.Join(destination.Root, fi.Name))
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(body)
+		return err
+	}, nil, nil)
+	if copied != len(initial) || failed != 0 {
+		t.Fatalf("seeded source: applied=%d failed=%d records=%d", copied, failed, len(initial))
+	}
+	smallBodyA := bytes.Repeat([]byte("a"), 2048)
+	smallBodyB := bytes.Repeat([]byte("b"), 3072)
+	largeBodies := map[string][]byte{
+		"large-a": bytes.Repeat([]byte("A"), 257<<10),
+		"large-b": bytes.Repeat([]byte("B"), 257<<10),
+		"large-c": bytes.Repeat([]byte("C"), 257<<10),
+	}
+	for name, body := range map[string][]byte{
+		"small-a": smallBodyA, "small-b": smallBodyB,
+		"large-a": largeBodies["large-a"], "large-b": largeBodies["large-b"], "large-c": largeBodies["large-c"],
+	} {
+		writeTestFile(t, filepath.Join(source.Root, name), body, 0600)
+	}
+	mustScan(t, source)
+	requireNoError(t, destination.EnableMassProtection())
+	destination.SetDownloadConcurrency(2)
+
+	var fullIndexes, batchRequests, singleRequests atomic.Int32
+	var largeCounts [3]atomic.Int32
+	var active, maximum atomic.Int32
+	twoSingles := make(chan struct{})
+	var twoOnce sync.Once
+	releaseSingles := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSingles) }) }
+	api := (&transport.Server{Folder: source, State: folderPeerState{source}, Allowed: func(id string) bool { return id == clientID.ID }}).Handler()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index":
+			if r.URL.Query().Get("epoch") == "" {
+				fullIndexes.Add(1)
+			}
+		case "/files":
+			batchRequests.Add(1)
+		case "/file":
+			singleRequests.Add(1)
+			switch r.URL.Query().Get("name") {
+			case "large-a":
+				largeCounts[0].Add(1)
+			case "large-b":
+				largeCounts[1].Add(1)
+			case "large-c":
+				largeCounts[2].Add(1)
+			}
+			n := active.Add(1)
+			for old := maximum.Load(); n > old && !maximum.CompareAndSwap(old, n); old = maximum.Load() {
+			}
+			if n >= 2 {
+				twoOnce.Do(func() { close(twoSingles) })
+			}
+			defer active.Add(-1)
+			select {
+			case <-releaseSingles:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		api.ServeHTTP(w, r)
+	})
+	server := testTLSServer(t, handler, serverID)
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "https://")
+	pr := &peerRunner{lan: make(chan struct{}, 1), massWake: make(chan struct{}, 1), st: PeerStatus{ID: serverID.ID, Name: "remote", State: StateSearching}}
+	d := &Daemon{
+		Home:   base,
+		ID:     clientID,
+		cfg:    &config.Config{Folder: destination.Root, Port: 0, Peers: []config.Peer{{ID: serverID.ID, Name: "remote", Addrs: []string{addr}}}},
+		folder: destination,
+		Log:    log.New(io.Discard, "", 0),
+		act:    loadActivity(filepath.Join(base, "activity.json")),
+		peers:  map[string]*peerRunner{serverID.ID: pr},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); d.runPeer(ctx, pr) }()
+	defer func() {
+		cancel()
+		release()
+		<-done
+	}()
+	select {
+	case <-twoSingles:
+		if maximum.Load() != 2 {
+			cancel()
+			release()
+			<-done
+			t.Fatalf("maximum concurrent singles=%d, want 2", maximum.Load())
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		release()
+		<-done
+		t.Fatalf("singles did not overlap: requests=%d", singleRequests.Load())
+	}
+	release()
+	waitPeerCondition(t, func() bool {
+		if protectedRunnerState(d, serverID.ID) != StateSynced {
+			return false
+		}
+		for _, name := range []string{"small-a", "small-b", "large-a", "large-b", "large-c"} {
+			if _, err := os.Stat(filepath.Join(destination.Root, name)); err != nil {
+				return false
+			}
+		}
+		return true
+	})
+	if fullIndexes.Load() != 1 || batchRequests.Load() != 1 || maximum.Load() != 2 {
+		t.Fatalf("ordinary sync requests: resets=%d batches=%d singles=%d max-concurrent=%d", fullIndexes.Load(), batchRequests.Load(), singleRequests.Load(), maximum.Load())
+	}
+	for i, count := range [3]int32{largeCounts[0].Load(), largeCounts[1].Load(), largeCounts[2].Load()} {
+		if count == 0 {
+			t.Fatalf("large single %d was never fetched; counts=%v", i, [3]int32{largeCounts[0].Load(), largeCounts[1].Load(), largeCounts[2].Load()})
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runPeer did not stop after ordinary completion")
+	}
+
+	var drift folder.FileInfo
+	writeTestFile(t, filepath.Join(source.Root, "drift"), []byte("remote addition"), 0600)
+	mustScan(t, source)
+	remoteFiles, remoteEpoch, remoteCursor := source.DurableState()
+	admission, evidence, err := destination.AssessInboundSnapshot(
+		serverID.ID, "remote", identity.ShortID(serverID.ID), remoteEpoch, remoteCursor, true, true, false, remoteFiles,
+	)
+	if err != nil || admission.State != folder.MassChangeAllowed {
+		t.Fatalf("drift candidate assessment = %+v, %v", admission, err)
+	}
+	for _, fi := range remoteFiles {
+		if fi.Name == "drift" {
+			drift = fi
+			break
+		}
+	}
+	if drift.Name == "" {
+		t.Fatal("drift candidate missing")
+	}
+	writeTestFile(t, filepath.Join(destination.Root, "drift"), []byte("external local edit"), 0600)
+	mustScan(t, destination)
+	client := transport.NewClient(clientID, serverID.ID, 0, nil)
+	defer client.Close()
+	client.LocalHello = func() transport.Hello { return folderPeerState{destination}.Hello() }
+	beforeBatches, beforeSingles, beforeIndexes := batchRequests.Load(), singleRequests.Load(), fullIndexes.Load()
+	applied, failed, invalidated := d.applyPeerDueWithEvidence(
+		context.Background(), client, addr, serverID.ID, clientID.Short(), remoteEpoch, remoteCursor,
+		[]folder.FileInfo{drift}, newPeerQueue(), nil, evidence,
+	)
+	if applied != 0 || failed != 0 || !invalidated {
+		t.Fatalf("drifted preimage result = %d/%d invalidated=%v", applied, failed, invalidated)
+	}
+	if batchRequests.Load() != beforeBatches || singleRequests.Load() != beforeSingles || fullIndexes.Load() != beforeIndexes {
+		t.Fatalf("drifted preimage caused network work: batches=%d singles=%d resets=%d", batchRequests.Load()-beforeBatches, singleRequests.Load()-beforeSingles, fullIndexes.Load()-beforeIndexes)
+	}
+	requireFileContents(t, filepath.Join(destination.Root, "drift"), []byte("external local edit"), "external preimage was overwritten")
+}
+
 func TestRunPeerStaleBatchDiscardsBodiesAndSkipsSinglesAndACK(t *testing.T) {
 	fx := newProtectedPeerFixture(t)
 	var fullIndexes, batchRequests, singleRequests, ackRequests atomic.Int32
@@ -325,6 +510,7 @@ func TestRunPeerStaleBatchDiscardsBodiesAndSkipsSinglesAndACK(t *testing.T) {
 		return status != nil && status.State == "awaiting_decision" && status.PeerID == fx.peerID.ID
 	})
 	pending := fx.destination.MassChangeStatus()
+	beforeWrites := fx.destination.WriteStats()
 	if _, err := fx.destination.RequestMassChangeDecision(folder.MassChangeInbound, fx.peerID.ID, pending.Token, folder.MassChangeApprove); err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +528,13 @@ func TestRunPeerStaleBatchDiscardsBodiesAndSkipsSinglesAndACK(t *testing.T) {
 	}
 	if batchRequests.Load() != 1 || singleRequests.Load() != 0 || ackRequests.Load() != 0 {
 		t.Fatalf("stale batch escaped its pinned set: batches=%d singles=%d ACKs=%d", batchRequests.Load(), singleRequests.Load(), ackRequests.Load())
+	}
+	afterWrites := fx.destination.WriteStats()
+	if got := afterWrites.BatchPayloadBytes - beforeWrites.BatchPayloadBytes; got != 2048 {
+		t.Fatalf("discarded batch payload bytes=%d, want 2048 decoded bytes counted once", got)
+	}
+	if afterWrites.FullBodyStagingBytes != beforeWrites.FullBodyStagingBytes {
+		t.Fatalf("stale batch staged a discarded body: before=%d after=%d", beforeWrites.FullBodyStagingBytes, afterWrites.FullBodyStagingBytes)
 	}
 	for _, name := range []string{"new-a", "new-b", "large"} {
 		if _, err := os.Stat(filepath.Join(fx.destination.Root, name)); !os.IsNotExist(err) {
