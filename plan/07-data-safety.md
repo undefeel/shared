@@ -63,7 +63,7 @@
 | 07-08CF | Повторное решение после прерывания и смены курсора | 07-08C | `internal/folder/mass_gate.go`, тесты | L3 / luna | done | task_6ef8f6ec491b | ctx_001bf47e3083 |
 | 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | in_progress | task_6b919892ac98 | ctx_be6dd5180d40 |
 | 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | in_progress | task_da0787040f02 | ctx_9525fb80d11e |
-| 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | in_progress | task_b29a96ab4c36 | ctx_609e96697336 |
+| 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | done | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-09F | Актуальность статуса перед действием и сверка ответов | 07-09 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L2 / luna | done | task_6de9c7a9879e | ctx_df724ec2ba99 |

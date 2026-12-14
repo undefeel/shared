@@ -967,16 +967,12 @@ func (d *Daemon) Status() Status {
 			st.Kinds = fs.Kinds
 		}
 		if mass := folderRef.MassChangeStatus(); mass != nil {
-			projected := *mass
-			projected.DeleteExamples = append([]string{}, mass.DeleteExamples...)
-			projected.ReplaceExamples = append([]string{}, mass.ReplaceExamples...)
-			if projected.State == "awaiting_decision" && projected.Token == "" {
-				projected.State = "stale"
-				projected.Token = ""
-				projected.ReasonCode = folder.MassChangeCodePersistence
-				projected.Reason = "Mass-change persistence is uncertain; refresh status before deciding."
+			if mass.State == "awaiting_decision" && mass.Token == "" {
+				mass.State = "stale"
+				mass.ReasonCode = folder.MassChangeCodePersistence
+				mass.Reason = "Mass-change persistence is uncertain; refresh status before deciding."
 			}
-			st.MassChange = &projected
+			st.MassChange = mass
 		}
 	}
 	st.Days, st.Recent = d.act.snapshot(7, 20)
