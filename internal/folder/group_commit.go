@@ -11,6 +11,8 @@ import (
 	"path"
 	"reflect"
 	"sort"
+
+	"golang.org/x/sys/unix"
 )
 
 // commitGroupLocked consumes already checked, pinned preparations. The caller
@@ -119,10 +121,26 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 			devices = append(devices, t.incoming)
 		}
 	}
-	if err = f.flushGroupDirs(preparedDirs, "G1"); err != nil {
+	g1Dirs := append([]*os.File(nil), preparedDirs...)
+	for _, e := range g.Entries {
+		if e.History == nil {
+			continue
+		}
+		if e.History.dir == nil {
+			return historyEvidenceError("history directory was not pinned before G1")
+		}
+		g1Dirs = append(g1Dirs, e.History.dir)
+		if e.History.stage != nil {
+			if err = f.persistHooks.fsyncOnly(e.History.stage, "G1"); err != nil {
+				return err
+			}
+			devices = append(devices, e.History.stage)
+		}
+	}
+	if err = f.flushGroupDirs(g1Dirs, "G1"); err != nil {
 		return err
 	}
-	devices = append(devices, preparedDirs...)
+	devices = append(devices, g1Dirs...)
 	if err = f.persistHooks.fullSyncDevices(devices, "G1"); err != nil {
 		return err
 	}
@@ -130,6 +148,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 		if err = check(); err != nil {
 			return err
 		}
+	}
+	if err = f.validateGroupHistoryStages(g); err != nil {
+		return err
 	}
 	intentStarted = true
 	f.persistHooks.phase(tx, "G2")
@@ -244,7 +265,7 @@ func (f *Folder) cleanupGroup(g *groupIntent) error {
 	var parents []*os.File
 	defer func() {
 		for _, p := range parents {
-			p.Close()
+			_ = p.Close()
 		}
 	}()
 	for i := range g.Entries {
@@ -257,37 +278,41 @@ func (f *Folder) cleanupGroup(g *groupIntent) error {
 			return err
 		}
 		parents = append(parents, c.parent)
-		err = c.discard()
-		if errors.Is(err, errCaptureIdentity) {
-			// Reserve the destination durably before promotion, including collisions.
-			for {
-				if e.Conflict == "" {
-					e.Conflict = path.Join(path.Dir(e.Target), conflictLeaf(e.Target, "recovery", "", captureToken()))
-					if err = f.writeGroupIntent(*g); err != nil {
-						return err
-					}
-				}
-				err = c.ops.renameNoReplace(c.parent, path.Base(e.Capture), c.parent, path.Base(e.Conflict))
-				if errors.Is(err, os.ErrExist) {
-					e.Conflict = ""
-					continue
-				}
-				break
+		switch {
+		case e.History != nil:
+			err = f.handoffHistoryCapture(*g, i, *e, c, e.History, false)
+		case e.Conflict != "":
+			err = f.handoffVisibleHistoryConflict(c, *e)
+		case historyEligible(*e) && g.Schema == storeSchema:
+			// Old intents predate tickets. Preserve any surviving captured inode
+			// under a deterministic protected manifest; absence remains valid
+			// evidence that an older binary already completed cleanup.
+			ticket := deterministicLegacyHistoryTicket(*g, i, *e)
+			err = f.handoffHistoryCapture(*g, i, *e, c, ticket, true)
+		default:
+			source, sourceErr := openRegularAt(c.parent, path.Base(e.Capture), unix.O_RDONLY, 0)
+			if sourceErr == nil {
+				_ = source.Close()
+				err = historyEvidenceError("committed capture lacks eligible history metadata")
+			} else if errors.Is(sourceErr, os.ErrNotExist) || errors.Is(sourceErr, unix.ENOENT) {
+				err = nil
+			} else {
+				err = sourceErr
 			}
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
 			return err
 		}
+	}
+	if err := f.flushGroupDirs(parents, "G5"); err != nil {
+		return err
 	}
 	if err := os.Remove(f.intentPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	err := f.flushGroupDirs(parents, "G5")
-	if err == nil {
-		err = f.syncIntentDir()
-	}
-	if err != nil {
+	if err := f.syncIntentDir(); err != nil {
 		_ = f.writeGroupIntent(*g)
+		return err
 	}
-	return err
+	return nil
 }

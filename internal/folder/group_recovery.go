@@ -118,9 +118,39 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 		}
 		err = func() error {
 			defer c.Close()
+			if committed {
+				switch {
+				case e.History != nil && e.Conflict != "":
+					return historyEvidenceError("committed rollback conflict unexpectedly has a history ticket")
+				case e.History != nil:
+					return f.handoffHistoryCapture(g, i, *e, c, e.History, false)
+				case e.Conflict != "":
+					return f.handoffVisibleHistoryConflict(c, *e)
+				case g.Schema == storeSchema && historyEligible(*e):
+					ticket := deterministicLegacyHistoryTicket(g, i, *e)
+					return f.handoffHistoryCapture(g, i, *e, c, ticket, true)
+				default:
+					captured, captureErr := openRegularAt(c.parent, path.Base(e.Capture), unix.O_RDONLY, 0)
+					if errors.Is(captureErr, os.ErrNotExist) || errors.Is(captureErr, unix.ENOENT) {
+						return flush(c.parent)
+					}
+					if captureErr != nil {
+						return captureErr
+					}
+					captured.Close()
+					return historyEvidenceError("committed capture lacks eligible history metadata")
+				}
+			}
 			file, err := f.root.openRead(e.Capture)
 			if errors.Is(err, os.ErrNotExist) {
-				if committed {
+				if e.History != nil {
+					protected := e.Target
+					if e.Conflict != "" {
+						protected = e.Conflict
+					}
+					if err = f.checkRecoveryIdentity(protected, e.Identity); err != nil {
+						return err
+					}
 					return flush(c.parent)
 				}
 				if err = f.checkRecoveryFile(e.Target, e.Before, &e.Identity); err != nil {
@@ -140,42 +170,30 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 			if err != nil {
 				return err
 			}
-			if !committed {
-				// An open local writer may have changed the captured bytes after G2.
-				// The pinned identity still proves provenance: restore/preserve those
-				// latest bytes rather than requiring the old indexed hash.
-				dev, ino, statErr := fileDevice(file)
-				if statErr != nil {
-					file.Close()
-					return statErr
-				}
-				if e.Identity != (captureIdentity{dev, ino}) {
-					file.Close()
-					return ambiguous()
-				}
+			// An open local writer may have changed the captured bytes after G2.
+			// The pinned identity proves provenance; preserve its latest bytes.
+			dev, ino, statErr := fileDevice(file)
+			if statErr != nil {
+				file.Close()
+				return statErr
+			}
+			if e.Identity != (captureIdentity{dev, ino}) {
+				file.Close()
+				return ambiguous()
 			}
 			file.Close()
-			if committed {
-				err = c.discard()
-				if err == nil {
-					return flush(c.parent)
-				}
-				if !errors.Is(err, errCaptureIdentity) {
-					return err
-				}
+			err = c.ops.renameNoReplace(c.parent, path.Base(e.Capture), c.parent, path.Base(e.Target))
+			if err == nil {
+				return flush(c.parent)
 			}
-			if !committed {
-				err = c.ops.renameNoReplace(c.parent, path.Base(e.Capture), c.parent, path.Base(e.Target))
-				if err == nil {
-					return flush(c.parent)
-				}
-				if !errors.Is(err, unix.EEXIST) {
-					return err
-				}
+			if !errors.Is(err, unix.EEXIST) {
+				return err
 			}
 			for {
 				if e.Conflict == "" {
 					e.Conflict = path.Join(path.Dir(e.Target), conflictLeaf(e.Target, "recovery", "", captureToken()))
+					// Keep the ticket durable until the protected original and
+					// its unused private stage are both accounted for.
 					if err = f.writeGroupRecovery(g); err != nil {
 						return err
 					}
@@ -195,14 +213,36 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 			return err
 		}
 	}
-	// Flushes above precede marker removal, making rollback repeatable even after
-	// an interrupted directory flush. Keep the marker on cleanup durability error.
+	if committed {
+		return f.cleanupGroup(&g)
+	}
+	for _, e := range g.Entries {
+		if err := f.discardRolledBackHistory(g, e); err != nil {
+			return err
+		}
+	}
 	if err := os.Remove(f.intentPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := f.syncIntentDir(); err != nil {
 		_ = f.writeGroupRecovery(g)
 		return err
+	}
+	return nil
+}
+
+func (f *Folder) checkRecoveryIdentity(name string, identity captureIdentity) error {
+	file, err := f.root.openRead(name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	actual, err := historyFileIdentity(file)
+	if err != nil {
+		return err
+	}
+	if identity.Inode == 0 || actual != identity {
+		return &RootError{Code: "recovery_ambiguous", Message: "recovery inode differs", Token: captureToken()}
 	}
 	return nil
 }

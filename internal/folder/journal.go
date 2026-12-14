@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func (f *Folder) syncIntentDir() error {
 func (f *Folder) recoverIntent() error {
 	data, err := os.ReadFile(f.intentPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return f.recoverOrphanHistoryStages()
 	}
 	if err != nil {
 		return err
@@ -200,10 +201,8 @@ func (f *Folder) recoverIntent() error {
 			if e != nil {
 				return e
 			}
-			if committed && j.Identity == (captureIdentity{uint64(st.Dev), uint64(st.Ino)}) {
-				e = c.discard()
-			} else if committed {
-				_, e = c.promote("recovery", "")
+			if committed {
+				e = f.preserveLegacyCapture(j, c)
 			} else {
 				_, e = c.restore("recovery", "")
 			}
@@ -212,7 +211,11 @@ func (f *Folder) recoverIntent() error {
 			}
 		} else if !errors.Is(e, os.ErrNotExist) {
 			return e
-		} else if !committed {
+		} else if committed {
+			if e = f.preserveLegacyCapture(j, c); e != nil {
+				return e
+			}
+		} else {
 			file, e = f.root.openRead(j.Target)
 			if e != nil {
 				if !errors.Is(e, os.ErrNotExist) {
@@ -236,8 +239,72 @@ func (f *Folder) recoverIntent() error {
 	if err = os.Remove(f.intentPath()); err != nil {
 		return err
 	}
-	return f.syncIntentDir()
+	if err = f.syncIntentDir(); err != nil {
+		return err
+	}
+	return f.recoverOrphanHistoryStages()
 }
+
+func (f *Folder) preserveLegacyCapture(j journalIntent, c *capture) error {
+	expected := j.Identity
+	txid := legacyHistoryTxID(j.TxID, j.Generation, expected)
+	token := hex.EncodeToString(txid[:])
+	hash := ""
+	if j.Before != nil {
+		hash = j.Before.Hash
+	}
+	conflict := path.Join(path.Dir(j.Target), conflictLeaf(j.Target, "recovery", hash, token))
+	source, sourceErr := openRegularAt(c.parent, path.Base(j.Capture), unix.O_RDONLY, 0)
+	sourceExists := sourceErr == nil
+	if sourceErr != nil && !errors.Is(sourceErr, os.ErrNotExist) && !errors.Is(sourceErr, unix.ENOENT) {
+		return sourceErr
+	}
+	if sourceExists {
+		defer source.Close()
+		identity, err := historyFileIdentity(source)
+		if err != nil {
+			return err
+		}
+		if identity != expected {
+			return historyEvidenceError("legacy captured identity differs")
+		}
+	}
+	destination, destinationErr := openRegularAt(c.parent, path.Base(conflict), unix.O_RDONLY, 0)
+	destinationExists := destinationErr == nil
+	if destinationErr != nil && !errors.Is(destinationErr, os.ErrNotExist) && !errors.Is(destinationErr, unix.ENOENT) {
+		return destinationErr
+	}
+	if destinationExists {
+		defer destination.Close()
+		identity, err := historyFileIdentity(destination)
+		if err != nil {
+			return err
+		}
+		if identity != expected {
+			return historyEvidenceError("legacy visible conflict identity differs")
+		}
+	}
+	if !sourceExists && !destinationExists {
+		// Earlier schema-zero cleanup could already have discarded the capture.
+		return nil
+	}
+	if sourceExists && !destinationExists {
+		if err := c.ops.renameNoReplace(c.parent, path.Base(j.Capture), c.parent, path.Base(conflict)); err != nil {
+			return err
+		}
+	}
+	if err := f.persistHooks.fsyncOnly(c.parent, "G5"); err != nil {
+		return err
+	}
+	if sourceExists && destinationExists {
+		if err := c.discard(); err != nil {
+			return err
+		}
+		return f.persistHooks.fsyncOnly(c.parent, "G5")
+	}
+	return nil
+}
+
 func recordName(j journalIntent) string {
 	if j.After != nil {
 		return j.After.Name

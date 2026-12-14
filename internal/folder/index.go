@@ -271,7 +271,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		}
 	}
 	if err == nil && !f.historyBlocked() {
-		err = f.recoverApplyIntent()
+		err = f.latchHistoryStageAmbiguous(f.recoverApplyIntent())
 	}
 	if err == nil && f.root != nil && !f.historyBlocked() {
 		// Восстановление интентов закончено: оставшиеся после краха
@@ -369,7 +369,7 @@ func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHoo
 		}
 	}
 	if err == nil && !f.historyBlocked() {
-		err = f.recoverIntent()
+		err = f.latchHistoryStageAmbiguous(f.recoverIntent())
 	}
 	if err != nil {
 		f.Close()

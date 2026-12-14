@@ -111,6 +111,9 @@ func TestJournalCrashRecovery(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(f.Root, j.Capture)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("capture remains: %v", err)
 				}
+				txid := legacyHistoryTxID(j.TxID, j.Generation, j.Identity)
+				leaf := conflictLeaf(j.Target, "recovery", j.Before.Hash, hex.EncodeToString(txid[:]))
+				journalBytes(t, f, leaf, "old")
 			}
 		})
 	}
@@ -159,7 +162,7 @@ func TestJournalMaliciousPaths(t *testing.T) {
 		}
 	}
 }
-func TestJournalReplacedCaptureBecomesConflict(t *testing.T) {
+func TestJournalReplacedCaptureFailsClosed(t *testing.T) {
 	f, j := journalFixture(t, 3)
 	held, e := f.root.openRead(j.Capture)
 	if e != nil {
@@ -172,24 +175,17 @@ func TestJournalReplacedCaptureBecomesConflict(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(f.Root, j.Capture), []byte("external"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	recoverJournal(t, f)
-	if f.Blocked() != nil {
-		t.Fatal("replacement blocked folder")
+	f.scanMu.Lock()
+	e = f.recoverIntent()
+	f.scanMu.Unlock()
+	if e == nil {
+		t.Fatal("accepted a replacement capture identity")
 	}
-	entries, e := os.ReadDir(f.Root)
-	if e != nil {
-		t.Fatal(e)
+	if _, e = os.Stat(f.intentPath()); e != nil {
+		t.Fatalf("ambiguous intent was removed: %v", e)
 	}
-	found := false
-	for _, ent := range entries {
-		if ent.Name() != "a" {
-			journalBytes(t, f, ent.Name(), "external")
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("replacement lost")
-	}
+	journalBytes(t, f, j.Capture, "external")
+	journalBytes(t, f, "a", "new")
 }
 
 func newFileRecovery(t *testing.T, content string, exists, wantCommit bool) {

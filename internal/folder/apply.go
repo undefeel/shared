@@ -525,6 +525,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		tree.intent.Capture = c.Recovery
 		meta := scanStatFromInfo(info)
 		tree.intent.Identity = captureIdentity{meta.dev, meta.ino}
+		c.savedIdentity = &tree.intent.Identity
 	}
 	tree.mutate = func() error {
 		if batch == nil {

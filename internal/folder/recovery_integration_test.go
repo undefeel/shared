@@ -110,10 +110,82 @@ func crashIntegration(t *testing.T, phase string) {
 	}
 	bodies := ""
 	for _, e := range entries {
+		fullPath := filepath.Join(f.Root, e.Name())
+		if e.Name() == historyDir {
+			info, statErr := os.Lstat(fullPath)
+			if statErr != nil {
+				t.Fatal(statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				t.Fatalf("reserved history name is not a real directory: %v", info.Mode())
+			}
+			historyFD, openErr := f.openHistoryDir(false)
+			if openErr != nil {
+				t.Fatalf("history directory ownership guard: %v", openErr)
+			}
+			privateEntries, readErr := os.ReadDir(fullPath)
+			if readErr != nil {
+				historyFD.Close()
+				t.Fatal(readErr)
+			}
+			manifests := historyManifests(t, f)
+			if phase == "4" {
+				if len(manifests) != 1 {
+					historyFD.Close()
+					t.Fatalf("committed recovery retained %d versions, want one", len(manifests))
+				}
+				manifest := manifests[0]
+				if manifest.State != "retained" || manifest.Event != "replaced" || manifest.Before.Name != "x" ||
+					manifest.Before.Hash != incoming("old", nil, 0).Hash || manifest.Binding != f.binding ||
+					manifest.Carrier.Device != f.binding.Device || manifest.Carrier.Inode == 0 {
+					historyFD.Close()
+					t.Fatalf("invalid committed history manifest: %+v", manifest)
+				}
+				carrier, carrierErr := openHistoryIdentity(historyFD, manifest.ID.carrierLeaf(), manifest.Carrier)
+				if carrierErr != nil {
+					historyFD.Close()
+					t.Fatal(carrierErr)
+				}
+				carrierID, identityErr := historyFileIdentity(carrier)
+				_ = carrier.Close()
+				carrierBody, bodyErr := os.ReadFile(filepath.Join(fullPath, manifest.ID.carrierLeaf()))
+				if identityErr != nil || bodyErr != nil || carrierID != manifest.Carrier || string(carrierBody) != "old" {
+					historyFD.Close()
+					t.Fatalf("committed carrier id/body = %+v/%q, errors=%v/%v", carrierID, carrierBody, identityErr, bodyErr)
+				}
+				expected := map[string]bool{historyOwnerFile: true, manifest.ID.manifestLeaf(): true, manifest.ID.carrierLeaf(): true}
+				if manifest.Snapshot != (captureIdentity{}) {
+					expected[manifest.ID.snapshotLeaf()] = true
+				}
+				if len(privateEntries) != len(expected) {
+					historyFD.Close()
+					t.Fatalf("unexpected committed history entries: %+v", privateEntries)
+				}
+				for _, privateEntry := range privateEntries {
+					if !expected[privateEntry.Name()] {
+						historyFD.Close()
+						t.Fatalf("unexpected committed history entry: %q", privateEntry.Name())
+					}
+				}
+			} else {
+				if len(manifests) != 0 {
+					historyFD.Close()
+					t.Fatalf("rollback phase retained committed history: %+v", manifests)
+				}
+				if len(privateEntries) != 1 || privateEntries[0].Name() != historyOwnerFile {
+					historyFD.Close()
+					t.Fatalf("rollback left private history objects: %+v", privateEntries)
+				}
+			}
+			if err = historyFD.Close(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if strings.HasPrefix(e.Name(), tmpPrefix+"capture-") {
 			t.Fatal("capture retained", e.Name())
 		}
-		b, err := os.ReadFile(filepath.Join(f.Root, e.Name()))
+		b, err := os.ReadFile(fullPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,6 +193,10 @@ func crashIntegration(t *testing.T, phase string) {
 	}
 	if phase == "4" {
 		journalBytes(t, f, "x", "new")
+		record, _, ok := f.Lookup("x")
+		if !ok || record.Deleted || record.Hash != incoming("new", nil, 0).Hash {
+			t.Fatalf("committed record was not recovered: %+v", record)
+		}
 	} else if !strings.Contains(bodies, "old") {
 		t.Fatal("uncommitted bytes lost", bodies)
 	}
