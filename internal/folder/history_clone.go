@@ -104,7 +104,7 @@ func cloneHistorySnapshot(src, dir *os.File, leaf string, before FileInfo) (_ *o
 	if !dstBefore.Mode().IsRegular() || dstBefore.Size() != before.Size || os.SameFile(sourceBefore, dstBefore) {
 		return nil, errCloneChanged
 	}
-	if platformHistoryClonePreservesMode() && (dstBefore.Mode().Perm()&0o111 != 0) != before.Exec {
+	if platformHistoryClonePreservesMode() && (dstBefore.Mode().Perm()&0o100 != 0) != before.Exec {
 		return nil, errCloneChanged
 	}
 	if err = verifyHistoryLeaf(dir, leaf, dst); err != nil {
@@ -155,7 +155,7 @@ func cloneHistorySnapshot(src, dir *os.File, leaf string, before FileInfo) (_ *o
 
 func verifyHistorySource(info os.FileInfo, state scanStat, before FileInfo) error {
 	if !info.Mode().IsRegular() || info.Size() != before.Size || info.ModTime().UnixNano() != before.ModTime ||
-		(info.Mode().Perm()&0o111 != 0) != before.Exec {
+		(info.Mode().Perm()&0o100 != 0) != before.Exec {
 		return errCloneChanged
 	}
 	if scanStatFromInfo(info) != state {
@@ -234,44 +234,31 @@ func verifyHistoryLeaf(dir *os.File, leaf string, expected *os.File) error {
 	return nil
 }
 
-// removeHistoryClone only unlinks the inode created by this operation. When
-// clonefileat succeeded but opening its result failed, it uses two no-follow
-// identity observations before unlinking the leaf.
+// removeHistoryClone only unlinks a regular leaf whose identity is pinned by
+// expected. Without that identity, it succeeds only when the leaf is absent.
 func removeHistoryClone(dir *os.File, leaf string, expected *os.File) error {
-	var want scanStat
-	if expected != nil {
-		info, err := expected.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return errCloneChanged
-		}
-		want = scanStatFromInfo(info)
-	} else {
-		var st unix.Stat_t
-		if err := unix.Fstatat(int(dir.Fd()), leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				return nil
+	if expected == nil {
+		if err := historyCloneLeafAbsent(dir, leaf); err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				return fmt.Errorf("%w: refusing to unlink unpinned history leaf %q", errCloneChanged, leaf)
 			}
 			return err
 		}
-		want = scanStatFromSys(&st, st.Size, uint32(st.Mode))
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			return errCloneChanged
-		}
+		return nil
 	}
 
-	var current unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), leaf, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	info, err := expected.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errCloneChanged
+	}
+	if err := verifyHistoryLeaf(dir, leaf, expected); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 		return err
-	}
-	currentState := scanStatFromSys(&current, current.Size, uint32(current.Mode))
-	if current.Mode&unix.S_IFMT != unix.S_IFREG || currentState.dev != want.dev || currentState.ino != want.ino {
-		return errCloneChanged
 	}
 	if err := unix.Unlinkat(int(dir.Fd()), leaf, 0); err != nil {
 		return err

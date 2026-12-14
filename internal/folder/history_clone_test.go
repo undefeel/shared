@@ -81,6 +81,81 @@ func TestHistorySnapshotClone(t *testing.T) {
 	}
 }
 
+func TestHistorySnapshotGroupExecuteOnly(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+
+	body := []byte("group-only execute")
+	src, err := os.OpenFile(filepath.Join(dir, "source"), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o610)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Chmod(0o610); err != nil {
+		t.Fatal(err)
+	}
+	before, err := historyCloneTestInfo(src, body, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := cloneHistorySnapshot(src, parent, "snapshot", before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dst == nil {
+		historyCloneTestAbsent(t, filepath.Join(dir, "snapshot"))
+		return
+	}
+	defer dst.Close()
+
+	sourceInfo, err := src.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneInfo, err := dst.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sourceInfo.Mode().Perm() != 0o610 || cloneInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("source mode=%#o clone mode=%#o", sourceInfo.Mode().Perm(), cloneInfo.Mode().Perm())
+	}
+	got := make([]byte, len(body))
+	if _, err := dst.ReadAt(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(body) {
+		t.Fatalf("snapshot=%q, want %q", got, body)
+	}
+}
+
+func TestHistoryCloneCleanupRequiresPinnedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+
+	path := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(path, []byte("unrelated replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeHistoryClone(parent, "replacement", nil); err == nil {
+		t.Fatal("cleanup removed a leaf without a pinned identity")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "unrelated replacement" {
+		t.Fatalf("replacement=%q err=%v", got, err)
+	}
+}
+
 func TestHistorySnapshotSafety(t *testing.T) {
 	dir := t.TempDir()
 	parent, err := os.Open(dir)
