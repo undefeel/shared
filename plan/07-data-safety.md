@@ -62,8 +62,9 @@
 | 07-10 | История и подтверждения в Linux | 07-08 при интеграции | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / luna | in_progress | task_9a5489832a3c | ctx_c33dfad0e64b |
 | 07-10F | Поколение страницы, привязки QML и результат восстановления | 07-10 | `omarchy/sharedir/` | L2 / luna | in_progress | task_d5198934e043 | ctx_d204a54f15b2 |
 | 07-11A | Воспроизводимые сценарии замеров без изменения продукта | 07-05 | `internal/app/perf_write_workloads_test.go` | L2 / luna | done | task_443cd6fd71df | ctx_9ac96ea954f9 |
-| 07-11B | Учёт служебных записей и сбросов | 07-11A | `internal/folder/{index,write_stats}.go`, `internal/app/activity.go` | L3 / luna | review | task_5e923cab2921 | ctx_13a0927bfe96 |
-| 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | in_progress | task_4ea7cf325450 | ctx_32842e43dda8 |
+| 07-11B | Учёт служебных записей и сбросов | 07-11A | `internal/folder/{index,write_stats}.go`, `internal/app/activity.go` | L3 / luna | done | task_5e923cab2921 | ctx_13a0927bfe96 |
+| 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | done | task_4ea7cf325450 | ctx_32842e43dda8 |
+| 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | in_progress | task_5ef40b3a8f00 | ctx_0074e49459ca |
 | 07-11 | Счётчики записи и исходные замеры | 07-11A/B, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
 | 07-13 | Настройка служебных записей по замерам | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
