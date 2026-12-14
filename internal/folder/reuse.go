@@ -51,7 +51,11 @@ func (f *Folder) hasReusableContent(fi FileInfo) bool {
 }
 
 func (f *Folder) downloadOrReuse(ctx context.Context, fi FileInfo, fetch Fetcher) (string, error) {
-	return f.downloadOrReuseWith(ctx, fi, fetch, f.root.cloneFile)
+	return f.downloadOrReuseWith(ctx, fi, fetch, f.cloneFile)
+}
+
+func (f *Folder) cloneFile(src *os.File, name string, size int64) (*os.File, error) {
+	return f.root.cloneFileWithAccounting(src, name, size, f.persistHooks.writeAccounting)
 }
 
 func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fetcher, clone func(*os.File, string, int64) (*os.File, error)) (string, error) {

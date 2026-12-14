@@ -35,6 +35,7 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 			r := incoming("body", Vector{"B": 2}, 200e9)
 			r.Exec = true
 			calls := 0
+			beforeWrites := n.f.WriteStats()
 			a, b := n.f.ApplyRemote(context.Background(), "B", []FileInfo{r}, func(_ context.Context, _ FileInfo, w io.Writer) error {
 				calls++
 				_, e := io.WriteString(w, "body")
@@ -49,6 +50,16 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 			}
 			if calls != want {
 				t.Fatalf("fetch=%d want=%d", calls, want)
+			}
+			afterWrites := n.f.WriteStats()
+			cloneBytes := afterWrites.CloneFallbackBytes - beforeWrites.CloneFallbackBytes +
+				afterWrites.CoWCloneBytes - beforeWrites.CoWCloneBytes
+			wantClones := uint64(len("body"))
+			if !changed {
+				wantClones *= 2 // donor reuse plus apply staging
+			}
+			if cloneBytes != wantClones {
+				t.Fatalf("clone bytes=%d want=%d stats before=%+v after=%+v", cloneBytes, wantClones, beforeWrites, afterWrites)
 			}
 			body, _ := os.ReadFile(filepath.Join(n.f.Root, "x"))
 			if string(body) != "body" {

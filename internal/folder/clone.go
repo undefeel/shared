@@ -13,10 +13,15 @@ func cloneInto(src, dst *os.File, size int64) error {
 }
 
 func cloneIntoWith(src, dst *os.File, size int64, clone func(*os.File, *os.File) error) error {
+	return cloneIntoWithAccounting(src, dst, size, clone, nil)
+}
+
+func cloneIntoWithAccounting(src, dst *os.File, size int64, clone func(*os.File, *os.File) error, accounting *folderWriteAccounting) error {
 	if size < 0 {
 		return os.ErrInvalid
 	}
 	if err := clone(src, dst); err == nil {
+		accounting.addCoWCloneBytes(size)
 		return nil
 	} else if !cloneUnsupported(err) {
 		return err
@@ -31,6 +36,7 @@ func cloneIntoWith(src, dst *os.File, size int64, clone func(*os.File, *os.File)
 		return err
 	}
 	n, err := io.CopyN(dst, src, size)
+	accounting.addCloneFallbackBytes(n)
 	if err != nil {
 		return err
 	}
@@ -48,8 +54,27 @@ func cloneIntoWith(src, dst *os.File, size int64, clone func(*os.File, *os.File)
 	return nil
 }
 
-// cloneFile creates only an exclusive leaf beneath a pinned, no-follow parent.
-func (r *rootFS) cloneFile(src *os.File, name string, size int64) (_ *os.File, err error) {
+type cloneFileOps struct {
+	cloneAt       func(*os.File, *os.File, string) (bool, error)
+	clone         func(*os.File, *os.File) error
+	openRegularAt func(*os.File, string, int, uint32) (*os.File, error)
+}
+
+func (r *rootFS) cloneFile(src *os.File, name string, size int64) (*os.File, error) {
+	return r.cloneFileWithAccounting(src, name, size, nil)
+}
+
+func (r *rootFS) cloneFileWithAccounting(src *os.File, name string, size int64, accounting *folderWriteAccounting) (*os.File, error) {
+	return r.cloneFileWithOps(src, name, size, cloneFileOps{
+		cloneAt:       platformCloneAt,
+		clone:         platformClone,
+		openRegularAt: openRegularAt,
+	}, accounting)
+}
+
+// cloneFileWithOps keeps clone primitives injectable so cleanup and accounting
+// can be tested without relying on platform CoW support.
+func (r *rootFS) cloneFileWithOps(src *os.File, name string, size int64, ops cloneFileOps, accounting *folderWriteAccounting) (_ *os.File, err error) {
 	p, leaf, err := r.parent(name, true)
 	if err != nil {
 		return nil, err
@@ -62,61 +87,78 @@ func (r *rootFS) cloneFile(src *os.File, name string, size int64) (_ *os.File, e
 	if size < 0 || before.Size() != size {
 		return nil, errCloneChanged
 	}
-	created, err := platformCloneAt(src, p, leaf)
-	if err != nil && !cloneUnsupported(err) {
-		return nil, err
+	created, cloneErr := ops.cloneAt(src, p, leaf)
+	if cloneErr != nil && !cloneUnsupported(cloneErr) {
+		return nil, cloneErr
 	}
-	var dst *os.File
-	if created {
-		defer func() {
-			if dst == nil {
-				_ = unix.Unlinkat(int(p.Fd()), leaf, 0)
+	if created && cloneErr == nil {
+		accounting.addCoWCloneBytes(size)
+	}
+
+	var dst, pinned, cleanupExpected *os.File
+	finished := false
+	defer func() {
+		if finished {
+			if pinned != nil {
+				_ = pinned.Close()
 			}
-		}()
+			return
+		}
+		if dst != nil && dst != cleanupExpected {
+			_ = dst.Close()
+			dst = nil
+		}
+		if cleanupExpected != nil {
+			if cleanupErr := removeHistoryClone(p, leaf, cleanupExpected); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
+		if dst != nil {
+			_ = dst.Close()
+		}
+		if pinned != nil {
+			_ = pinned.Close()
+		}
+	}()
+
+	if created {
 		// The clone inherits donor permissions, including a read-only mode.
-		pinned, e := openRegularAt(p, leaf, unix.O_RDONLY, 0)
-		if e != nil {
-			return nil, e
+		pinned, err = ops.openRegularAt(p, leaf, unix.O_RDONLY, 0)
+		if pinned != nil {
+			cleanupExpected = pinned
+		}
+		if err != nil {
+			return nil, err
 		}
 		identity, e := pinned.Stat()
 		if e == nil {
 			e = pinned.Chmod(0600)
 		}
 		if e != nil {
-			pinned.Close()
 			return nil, e
 		}
-		dst, err = openRegularAt(p, leaf, unix.O_RDWR, 0)
-		if err == nil {
-			actual, e := dst.Stat()
-			if e != nil {
-				err = e
-			} else if !os.SameFile(identity, actual) {
-				err = errCloneChanged
-			}
-		}
-		pinned.Close()
+		dst, err = ops.openRegularAt(p, leaf, unix.O_RDWR, 0)
 		if err != nil {
-			if dst != nil {
-				dst.Close()
-				dst = nil
-			}
 			return nil, err
 		}
-	} else {
-		dst, err = openRegularAt(p, leaf, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0600)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			dst.Close()
-			_ = unix.Unlinkat(int(p.Fd()), leaf, 0)
+		actual, e := dst.Stat()
+		if e != nil {
+			return nil, e
 		}
-	}()
+		if !os.SameFile(identity, actual) {
+			return nil, errCloneChanged
+		}
+	} else {
+		dst, err = ops.openRegularAt(p, leaf, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0600)
+		if dst != nil {
+			cleanupExpected = dst
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !created {
-		if err = cloneInto(src, dst, size); err != nil {
+		if err = cloneIntoWithAccounting(src, dst, size, ops.clone, accounting); err != nil {
 			return nil, err
 		}
 	}
@@ -130,6 +172,7 @@ func (r *rootFS) cloneFile(src *os.File, name string, size int64) (_ *os.File, e
 	if err = dst.Chmod(0600); err != nil {
 		return nil, err
 	}
+	finished = true
 	return dst, nil
 }
 
