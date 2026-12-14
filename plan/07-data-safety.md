@@ -77,7 +77,7 @@
 | 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | done | task_5ef40b3a8f00 | ctx_0074e49459ca |
 | 07-11CF | Защита при подмене файла перед передачей дельты и повторном использовании | 07-11C | `internal/folder/{clone,delta,reuse}.go`, тесты | L2 / luna | done | task_8a6a3a8aa38d | ctx_6c2b67810828 |
 | 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | in_progress | task_6f830516c540 | ctx_ed1dde77b073 |
-| 07-11 | Счётчики записи и исходные замеры | 07-11A/B, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
+| 07-11 | Счётчики записи и исходные замеры | 07-11A/B/C/D, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
 | 07-13 | Настройка служебных записей по замерам | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
 
