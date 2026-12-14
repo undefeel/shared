@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -143,6 +144,11 @@ type Daemon struct {
 
 	// watchPathsHook is a narrow integration-test hook for watcher recreation.
 	watchPathsHook func(ctx context.Context, emit func(folder.WatchBatch)) (func(), <-chan struct{}, error)
+
+	// Membership hooks make lifecycle failure and ordering tests deterministic.
+	peerMembershipHook        func([]string) error
+	peerMembershipAttemptHook func()
+	reloadLoadedHook          func()
 }
 
 func New(home string, logger *log.Logger) (*Daemon, error) {
@@ -157,10 +163,19 @@ func New(home string, logger *log.Logger) (*Daemon, error) {
 	return &Daemon{Home: home, ID: id, Log: logger, cfg: cfg, act: loadActivity(filepath.Join(home, "activity.json")), peers: map[string]*peerRunner{}, incoming: map[string]Candidate{}, learned: map[string]string{}, relayKick: make(chan struct{}, 1)}, nil
 }
 
+func cloneConfig(c *config.Config) config.Config {
+	cp := *c
+	cp.Peers = append([]config.Peer(nil), c.Peers...)
+	for i := range cp.Peers {
+		cp.Peers[i].Addrs = append([]string(nil), c.Peers[i].Addrs...)
+	}
+	return cp
+}
+
 func (d *Daemon) Config() config.Config {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return *d.cfg
+	return cloneConfig(d.cfg)
 }
 
 // SetOnChange устанавливает обработчик смены статуса (для трея). Вызовы
@@ -968,6 +983,63 @@ func peerIDs(peers []config.Peer) []string {
 	return ids
 }
 
+func (d *Daemon) setPeerMembership(ids []string) error {
+	if d.peerMembershipHook != nil {
+		return d.peerMembershipHook(ids)
+	}
+	return d.folder.SetPeers(ids)
+}
+
+func peerIDSet(ids ...[]string) []string {
+	seen := make(map[string]struct{})
+	var union []string
+	for _, group := range ids {
+		for _, id := range group {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				union = append(union, id)
+			}
+		}
+	}
+	sort.Strings(union)
+	return union
+}
+
+// peerMembershipSupersetLocked adds current durable and configured members
+// before any target configuration can become authorized.
+func (d *Daemon) peerMembershipSupersetLocked(target []config.Peer) error {
+	_, _, durable := d.folder.PeerACKState()
+	current := peerIDs(d.Config().Peers)
+	return d.setPeerMembership(peerIDSet(durable, current, peerIDs(target)))
+}
+
+func (d *Daemon) peerMembershipMatchesConfigLocked() bool {
+	_, _, durable := d.folder.PeerACKState()
+	want := peerIDs(d.Config().Peers)
+	sort.Strings(durable)
+	sort.Strings(want)
+	if len(durable) != len(want) {
+		return false
+	}
+	for i := range durable {
+		if durable[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Daemon) reconcilePeerMembershipLocked() error {
+	return d.setPeerMembership(peerIDs(d.Config().Peers))
+}
+
+func (d *Daemon) reconcileAfterSaveFailure(saveErr error) error {
+	if err := d.reconcilePeerMembershipLocked(); err != nil {
+		return errors.Join(saveErr, fmt.Errorf("peer membership rollback failed: %w", err))
+	}
+	return saveErr
+}
+
 func (d *Daemon) Pair(id, name, addr string) error {
 	id, err := identity.Normalize(id)
 	if err != nil {
@@ -978,7 +1050,7 @@ func (d *Daemon) Pair(id, name, addr string) error {
 	}
 	if name == "" {
 		d.mu.Lock()
-		disc := d.disc // читаем под d.mu: Run может включать обнаружение параллельно
+		disc := d.disc
 		d.mu.Unlock()
 		if disc != nil {
 			for _, dev := range disc.Devices() {
@@ -988,30 +1060,34 @@ func (d *Daemon) Pair(id, name, addr string) error {
 			}
 		}
 	}
+	if d.peerMembershipAttemptHook != nil {
+		d.peerMembershipAttemptHook()
+	}
 	d.lifecycle.Lock()
 	defer d.lifecycle.Unlock()
 	d.mu.Lock()
-	ids := peerIDs(d.cfg.Peers)
-	already := d.cfg.FindPeer(id) != nil
+	candidate := cloneConfig(d.cfg)
 	d.mu.Unlock()
-	if !already {
-		ids = append(ids, id)
-		if err := d.folder.SetPeers(ids); err != nil {
-			return err
-		}
-	}
-	d.mu.Lock()
-	err = pairInConfig(d.cfg, id, name, addr)
-	if err == nil {
-		err = d.cfg.Save(d.Home)
-	}
-	d.mu.Unlock()
-	if err != nil {
+	if err := pairInConfig(&candidate, id, name, addr); err != nil {
 		return err
 	}
+	if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
+		return err
+	}
+	if err := candidate.Save(d.Home); err != nil {
+		return d.reconcileAfterSaveFailure(err)
+	}
+	d.mu.Lock()
+	d.cfg = &candidate
+	d.mu.Unlock()
+
 	d.Log.Printf("сопряжено устройство %s", identity.Pretty(id))
 	d.syncPeersLocked()
+	membershipErr := d.reconcilePeerMembershipLocked()
 	d.changed()
+	if membershipErr != nil {
+		return fmt.Errorf("peer was saved but membership reconciliation failed: %w", membershipErr)
+	}
 	return nil
 }
 
@@ -1022,35 +1098,50 @@ func (d *Daemon) Unpair(id string) error {
 	if err != nil {
 		return err
 	}
+	candidate := d.Config()
+	if !candidate.RemovePeer(id) {
+		_, _, durable := d.folder.PeerACKState()
+		if !contains(durable, id) {
+			return errors.New("no such paired device")
+		}
+		if err := d.reconcilePeerMembershipLocked(); err != nil {
+			return err
+		}
+		d.changed()
+		return nil
+	}
+	if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
+		return err
+	}
+	if err := candidate.Save(d.Home); err != nil {
+		return d.reconcileAfterSaveFailure(err)
+	}
 	d.mu.Lock()
-	ok := d.cfg.RemovePeer(id)
-	if ok {
-		err = d.cfg.Save(d.Home)
-	}
+	d.cfg = &candidate
 	d.mu.Unlock()
-	d.connections.Revoke(d.isPeer)
-	if !ok {
-		return errors.New("no such paired device")
-	}
-	if err != nil {
-		return err
-	}
-	if err := d.folder.SetPeers(peerIDs(d.Config().Peers)); err != nil {
-		return err
-	}
+
+	// Revoke inbound access and drain outbound runners even if durable GC
+	// membership cannot yet be narrowed; the saved config is authoritative.
 	d.syncPeersLocked()
+	membershipErr := d.reconcilePeerMembershipLocked()
 	d.changed()
+	if membershipErr != nil {
+		return fmt.Errorf("peer removal was saved but membership reconciliation failed: %w", membershipErr)
+	}
 	return nil
 }
 
 // Reload перечитывает конфиг; смена папки требует явного подтверждения.
 func (d *Daemon) Reload() error {
+	d.lifecycle.Lock()
+	defer d.lifecycle.Unlock()
 	cfg, err := config.Load(d.Home)
 	if err != nil {
 		return err
 	}
-	d.lifecycle.Lock()
-	defer d.lifecycle.Unlock()
+	if d.reloadLoadedHook != nil {
+		d.reloadLoadedHook()
+	}
 	if cfg.Folder != d.Config().Folder {
 		d.stopFolder()
 		rootErr := d.folder.SetConfiguredRoot(cfg.Folder)
@@ -1068,38 +1159,27 @@ func (d *Daemon) Reload() error {
 			return rootErr
 		}
 	}
-	// First add all new peers so a collector cannot omit them during reload.
-	existing := d.Config().Peers
-	union := append([]config.Peer(nil), existing...)
-	seen := make(map[string]bool)
-	for _, p := range union {
-		seen[p.ID] = true
-	}
-	for _, p := range cfg.Peers {
-		if !seen[p.ID] {
-			union = append(union, p)
-			seen[p.ID] = true
-		}
-	}
-	if err := d.folder.SetPeers(peerIDs(union)); err != nil {
+	if err := d.peerMembershipSupersetLocked(cfg.Peers); err != nil {
 		return err
 	}
 	d.mu.Lock()
-	d.cfg.Peers = cfg.Peers
+	d.cfg.Peers = cloneConfig(cfg).Peers
 	relayChanged := d.cfg.Relay != cfg.Relay
 	d.cfg.Relay = cfg.Relay
 	d.mu.Unlock()
-	if err := d.folder.SetPeers(peerIDs(cfg.Peers)); err != nil {
-		return err
-	}
+
+	d.syncPeersLocked()
 	if relayChanged {
 		select {
 		case d.relayKick <- struct{}{}:
 		default:
 		}
 	}
-	d.syncPeersLocked()
+	membershipErr := d.reconcilePeerMembershipLocked()
 	d.changed()
+	if membershipErr != nil {
+		return fmt.Errorf("reloaded config was applied but membership reconciliation failed: %w", membershipErr)
+	}
 	return nil
 }
 
