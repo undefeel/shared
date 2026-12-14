@@ -26,8 +26,77 @@ Panel {
   property string tab: "devices"
   property string pairingId: ""
   property string folderConfirmAction: ""
+  property string massChangeDecisionConfirm: ""
+  property string massChangeConfirmIdentity: ""
+  property string historyFilterText: ""
+  property bool historyDeleteConfirm: false
 
   function tr(key, args) { return S.t(root.lang, key, args) }
+
+  function massStateText(change) {
+    if (!change) return ""
+    var keys = {
+      awaiting_decision: "Waiting for your decision",
+      approval_requested: "Approval is being checked; it is not complete yet",
+      applying: "The exact approved set is being applied",
+      approved_waiting_root_confirmation: "Mass approval is waiting for separate folder confirmation",
+      declined: "Declined; remains blocked until files change and are rescanned",
+      stale: "Candidate changed; wait for fresh status and review again",
+      interrupted_apply: "Interrupted apply requires a new decision",
+      waiting_for_history: "Waiting for history capacity; freeing space does not approve changes"
+    }
+    return root.tr(Object.prototype.hasOwnProperty.call(keys, change.state)
+      ? keys[change.state] : "Unknown mass-change state; no action is available")
+  }
+
+  function massReasonText(change) {
+    if (!change) return ""
+    var keys = {
+      threshold_exceeded: "Threshold exceeded; review the counts and examples above",
+      mass_change_stale: "Candidate changed; wait for fresh status and review again",
+      mass_change_busy: "Another change is already under review",
+      mass_change_peer_unavailable: "Peer unavailable; decision was not consumed",
+      mass_change_root_blocked: "Mass approval is waiting for separate folder confirmation",
+      mass_change_pending: "Decision pending; not approved or declined",
+      history_capacity: "Waiting for history capacity; freeing space does not approve changes",
+      history_path_limit: "Per-path history limit reached",
+      history_free_floor: "Free space is below the history reserve",
+      history_collision: "History entry collision",
+      history_unavailable: "History is unavailable"
+    }
+    if (Object.prototype.hasOwnProperty.call(keys, change.reason_code))
+      return root.tr(keys[change.reason_code])
+    if (change.state === "waiting_for_history")
+      return root.tr("Waiting for history capacity; freeing space does not approve changes")
+    return change.reason ? root.tr("Reason: %1", [change.reason]) : ""
+  }
+
+  function historyReasonText(summary) {
+    if (!summary || !summary.blocked) return ""
+    var keys = {
+      history_capacity: "History capacity reached",
+      history_path_limit: "Per-path history limit reached",
+      history_free_floor: "Free space is below the history reserve",
+      history_collision: "History entry collision",
+      history_unavailable: "History is unavailable"
+    }
+    var key = Object.prototype.hasOwnProperty.call(keys, summary.reason_code)
+      ? keys[summary.reason_code] : "History is blocked for another reason"
+    return root.tr("History is blocked: %1", [root.tr(key)])
+  }
+
+  function confirmMassDecision() {
+    var decision = massChangeDecisionConfirm
+    var started = decision !== "" && sync.decideMassChange(decision, massChangeConfirmIdentity)
+    massChangeDecisionConfirm = ""
+    massChangeConfirmIdentity = ""
+    return started
+  }
+
+  function cancelMassDecision() {
+    massChangeDecisionConfirm = ""
+    massChangeConfirmIdentity = ""
+  }
 
   // Фаза для иконки и hero — та же логика, что у приложения macOS.
   readonly property string phase: Logic.phase(sync.status, sync.active)
@@ -80,16 +149,36 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  onOpenedChanged: if (opened) {
-    pairingId = ""
-    if (panelFlick) panelFlick.contentY = 0
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  onOpenedChanged: {
+    if (opened) {
+      pairingId = ""
+      if (panelFlick) panelFlick.contentY = 0
+      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    } else {
+      cancelMassDecision()
+      historyDeleteConfirm = false
+    }
   }
 
   Service {
     id: sync
     settings: root.settings
     lang: root.lang
+  }
+  Connections {
+    target: sync
+    function onMassChangeIdentityChanged() {
+      if (root.massChangeDecisionConfirm !== "") {
+        root.cancelMassDecision()
+        sync.massDecisionError = root.tr("Candidate changed; wait for fresh status and review again")
+      }
+    }
+    function onHistoryGenerationChanged() {
+      if (root.historyDeleteConfirm) {
+        root.historyDeleteConfirm = false
+        sync.historyMessage = root.tr("History generation changed; reload before acting")
+      }
+    }
   }
 
   IpcHandler {
@@ -227,6 +316,16 @@ Panel {
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.WordWrap
           }
+          Text {
+            visible: sync.folderError !== null && sync.scanError !== null
+            width: parent.width
+            textFormat: Text.PlainText
+            text: Logic.scanErrorText(sync.status, root.lang)
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
 
           Column {
             visible: sync.folderError !== null || sync.lastResult !== ""
@@ -312,6 +411,211 @@ Panel {
                 : sync.lastResult === "folder-reset-success" ? root.tr("Folder reset confirmed")
                 : sync.lastResult === "folder-rebind-success" ? root.tr("Folder rebind confirmed")
                 : root.tr("Confirmation failed; folder remains stopped")
+            }
+          }
+
+          Column {
+            visible: sync.running && sync.massChange !== null
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.foreground }
+            SectionHeader { text: root.tr("Mass-change review") }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr(sync.massChange.direction === "inbound" ? "Inbound" : "Outbound") +
+                (sync.massChange.direction === "inbound"
+                  ? " · " + root.tr("Peer: %1", [
+                    sync.massChange.peer_name !== "" ? sync.massChange.peer_name : sync.massChange.peer_id
+                  ]) : "")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Baseline files: %1", [
+                sync.massChange.baseline_files === null ? "—" : String(sync.massChange.baseline_files)
+              ]) + "\n" + root.tr("Deletes: %1 · replacements: %2", [
+                sync.massChange.delete_count === null ? "—" : String(sync.massChange.delete_count),
+                sync.massChange.replace_count === null ? "—" : String(sync.massChange.replace_count)
+              ])
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.massChange.delete_examples.length > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Delete examples") + ":\n" + sync.massChange.delete_examples.join("\n")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WrapAnywhere
+            }
+            Text {
+              visible: sync.massChange.replace_examples.length > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Replacement examples") + ":\n" + sync.massChange.replace_examples.join("\n")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WrapAnywhere
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.massStateText(sync.massChange)
+              color: sync.massChange.state === "awaiting_decision" ? root.foreground : root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: root.massReasonText(sync.massChange) !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.massReasonText(sync.massChange)
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Local-only decision; it does not approve changes on another device")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.massChangeActionable && !sync.statusFresh
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("The status stream is reconnecting; wait before deciding")
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.massDecisionError !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: sync.massDecisionError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.massChangePending
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Decision pending; waiting for the daemon")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.massCompletedIdentity === sync.massChangeIdentity &&
+                sync.massDecisionResult !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: sync.massDecisionResult === "mass-change-approved"
+                ? root.tr("Decision completed: approved this set on this device")
+                : root.tr("Decision completed: declined this set and kept it blocked")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Column {
+              visible: sync.massChangeActionable && root.massChangeDecisionConfirm === ""
+              width: parent.width
+              spacing: Style.space(6)
+              Button {
+                width: parent.width
+                text: root.tr("Approve this exact set")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: {
+                  root.massChangeDecisionConfirm = "approve"
+                  root.massChangeConfirmIdentity = sync.massChangeIdentity
+                }
+              }
+              Button {
+                width: parent.width
+                text: root.tr("Decline this exact set")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: {
+                  root.massChangeDecisionConfirm = "decline"
+                  root.massChangeConfirmIdentity = sync.massChangeIdentity
+                }
+              }
+            }
+            Column {
+              visible: root.massChangeDecisionConfirm !== ""
+              width: parent.width
+              spacing: Style.space(6)
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr(root.massChangeDecisionConfirm === "approve"
+                  ? "Approve only this exact set on this device"
+                  : "Decline and keep it blocked until the files change and are rescanned")
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                wrapMode: Text.WordWrap
+              }
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: root.tr("Confirm")
+                  bordered: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: sync.statusFresh && !sync.busy
+                  onClicked: root.confirmMassDecision()
+                }
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: root.tr("Cancel")
+                  bordered: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.cancelMassDecision()
+                }
+              }
+            }
+            Text {
+              visible: sync.busy && !sync.massChangePending && sync.massChangeActionable
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Command not sent: control is busy")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
             }
           }
 
@@ -435,6 +739,325 @@ Panel {
                   var m = 0
                   for (var i = 0; i < sync.days.length; i++) m = Math.max(m, sync.days[i].in + sync.days[i].out)
                   return m
+                }
+              }
+            }
+
+            PanelSeparator { foreground: root.foreground }
+            SectionHeader { text: root.tr("History") }
+
+            Text {
+              visible: sync.historySummary === null
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("History is unavailable on this daemon")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Column {
+              visible: sync.historySummary !== null
+              width: parent.width
+              spacing: Style.space(6)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr("History usage: %1 / %2", [
+                  S.bytes(sync.historySummary.logical_bytes), S.bytes(sync.historySummary.limit_bytes)
+                ])
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr("Versions: %1", [sync.historySummary.versions]) + "\n" +
+                  root.tr("Free: %1 · reserve: %2", [
+                    S.bytes(sync.historySummary.free_bytes), S.bytes(sync.historySummary.reserve_bytes)
+                  ])
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                visible: sync.historySummary.blocked
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.historyReasonText(sync.historySummary)
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            TextField {
+              visible: sync.historySummary !== null
+              width: parent.width
+              text: root.historyFilterText
+              placeholderText: root.tr("Filter by exact path")
+              selectByMouse: true
+              enabled: sync.statusFresh && !sync.busy
+              onTextEdited: root.historyFilterText = text
+              onAccepted: sync.loadHistory(root.historyFilterText)
+            }
+            Row {
+              visible: sync.historySummary !== null
+              width: parent.width
+              spacing: Style.space(8)
+              Button {
+                width: (parent.width - parent.spacing) / 2
+                text: root.tr(sync.historyRequested ? "Reload history" : "Show history")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: sync.loadHistory(root.historyFilterText)
+              }
+              Button {
+                width: (parent.width - parent.spacing) / 2
+                text: root.tr("Filter")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: sync.loadHistory(root.historyFilterText)
+              }
+            }
+            Text {
+              visible: sync.historyPending
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr(sync.controlOperation === "history-list" ? "Loading history…" : "History action pending…")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+              Text {
+                visible: sync.historyMessage !== ""
+                width: parent.width
+                textFormat: Text.PlainText
+                text: sync.historyMessage
+                color: sync.historyMessage === root.tr("No history versions") ? root.dim : root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+            Text {
+              visible: sync.historyResult === "history-restored" && sync.historyRestoredName !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("Restored as a new synchronized copy: %1", [sync.historyRestoredName])
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WrapAnywhere
+            }
+            Text {
+              visible: sync.historyResult === "history-deleted"
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("History version deleted permanently")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Column {
+              visible: sync.historyRequested && sync.historyEntries.length > 0
+              width: parent.width
+              spacing: Style.space(6)
+              Repeater {
+                model: sync.historyEntries
+                delegate: Column {
+                  required property var modelData
+                  width: parent.width
+                  spacing: Style.space(3)
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: modelData.name
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    wrapMode: Text.WrapAnywhere
+                  }
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.tr(modelData.event === "deleted" ? "Deleted version" : "Replaced version") +
+                      " · " + S.historyDate(root.lang, modelData.created_at) +
+                      " · " + S.bytes(modelData.size) +
+                      " · " + root.tr(modelData.protected ? "Protected" : "Not protected")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+                  Button {
+                    width: parent.width
+                    text: root.tr(sync.historySelectedId === modelData.id ? "Selected version" : "Select version")
+                    selected: sync.historySelectedId === modelData.id
+                    bordered: true
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    enabled: sync.statusFresh && !sync.busy
+                    onClicked: {
+                      root.historyDeleteConfirm = false
+                      sync.selectHistoryEntry(modelData)
+                    }
+                  }
+                  PanelSeparator { foreground: root.foreground }
+                }
+              }
+            }
+            Row {
+              visible: sync.historyRequested && sync.historyEntries.length > 0
+              width: parent.width
+              spacing: Style.space(8)
+              Button {
+                width: (parent.width - parent.spacing) / 2
+                text: root.tr("Previous")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy && sync.historyCursorStack.length > 1
+                onClicked: sync.previousHistoryPage()
+              }
+              Button {
+                width: (parent.width - parent.spacing) / 2
+                text: root.tr("Next")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy && sync.historyNextCursor !== ""
+                onClicked: sync.nextHistoryPage()
+              }
+            }
+
+            Column {
+              visible: sync.historySelected !== null && !root.historyDeleteConfirm
+              width: parent.width
+              spacing: Style.space(6)
+              PanelSeparator { foreground: root.foreground }
+              SectionHeader { text: root.tr("Selected version") }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: sync.historySelected ? sync.historySelected.name : ""
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                wrapMode: Text.WrapAnywhere
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr("Created: %1 · size: %2", [
+                  sync.historySelected ? S.historyDate(root.lang, sync.historySelected.created_at) : "",
+                  sync.historySelected ? S.bytes(sync.historySelected.size) : ""
+                ]) + " · " + root.tr(sync.historySelected && sync.historySelected.protected ? "Protected" : "Not protected")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                visible: sync.historySelected && sync.historySelected.changed
+                width: parent.width
+                textFormat: Text.PlainText
+                text: sync.historySelected && sync.historySelected.has_snapshot
+                  ? root.tr("The original contains its latest retained bytes; the snapshot contains the pre-change bytes")
+                  : root.tr("The retained original may have changed; no immutable pre-change snapshot exists")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                visible: sync.historySelected && !(sync.historySelected.changed && sync.historySelected.has_snapshot)
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr("This creates a new synchronized sibling. It never overwrites the current path or consumes this version.")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+              Button {
+                width: parent.width
+                text: root.tr("Restore retained bytes")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: sync.restoreHistory("original")
+              }
+              Button {
+                visible: sync.historySelected && sync.historySelected.changed && sync.historySelected.has_snapshot
+                width: parent.width
+                text: root.tr("Restore pre-change snapshot")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: sync.restoreHistory("snapshot")
+              }
+              Button {
+                width: parent.width
+                text: root.tr("Delete this version permanently")
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: sync.statusFresh && !sync.busy
+                onClicked: root.historyDeleteConfirm = true
+              }
+            }
+            Column {
+              visible: sync.historySelected !== null && root.historyDeleteConfirm
+              width: parent.width
+              spacing: Style.space(6)
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: sync.historySelected
+                  ? root.tr("Delete %1 permanently? Both retained variants will be removed. A write through an already-open descriptor can still create or alter a late file.", [sync.historySelected.name])
+                  : root.tr("History generation changed; reload before acting")
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WrapAnywhere
+              }
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                Button {
+                  width: parent.width
+                  text: root.tr("Confirm permanent deletion")
+                  bordered: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  enabled: sync.statusFresh && !sync.busy && sync.historySelected !== null
+                  onClicked: {
+                    if (sync.deleteHistory()) root.historyDeleteConfirm = false
+                  }
+                }
+                Button {
+                  width: parent.width
+                  text: root.tr("Cancel")
+                  bordered: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.historyDeleteConfirm = false
                 }
               }
             }

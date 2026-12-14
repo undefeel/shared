@@ -4,7 +4,7 @@ import { test } from 'node:test'
 
 const source = readFileSync(new URL('../Logic.js', import.meta.url), 'utf8')
   .replace(/^\.pragma library\s*/, '')
-const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult, pauseDecision, watchRestartDelay, statusErrorAfterParse }`)()
+const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult, pauseDecision, watchRestartDelay, statusErrorAfterParse, historySummary, parseHistoryPage, historyListIdentity, historyListArgv, historyEntryIdentity, historyRestoreArgv, historyDeleteArgv, historyRestoreName, historyDeleteSucceeded, massChange, massChangeIdentity, massChangeCandidateIdentity, massChangeResponseMatches, massChangeArgv, massChangeReady, redactToken }`)()
 
 const oldFixture = '{"running":true,"paused":false,"peers":[]}'
 const blockedFixture = JSON.stringify({
@@ -13,6 +13,92 @@ const blockedFixture = JSON.stringify({
   syncing: true,
   folder_error: { code: 'root_empty', message: 'empty folder', token: 'tkn-42' }
 })
+const historyFixture = {
+  id: '0123456789abcdef0123456789abcdef',
+  name: 'docs/long file.txt',
+  event: 'replaced',
+  created_at: '2026-12-14T12:00:00Z',
+  size: 0,
+  protected: true,
+  has_snapshot: true,
+  changed: true
+}
+
+test('optional history and mass-change status remains safe for older daemons', () => {
+  const status = logic.parseStatus(oldFixture)
+  assert.equal(logic.historySummary(status), null)
+  assert.equal(logic.massChange(status), null)
+  assert.equal(logic.historyListArgv('sharedir', status, '', ''), null)
+  assert.equal(logic.massChangeReady(status), false)
+})
+
+test('history uses generation zero, exact argv, bounded JSON and per-entry identity', () => {
+  const status = { running: true, history: {
+    generation: 0, versions: 1, logical_bytes: 0, limit_bytes: 1000,
+    free_bytes: 2000, reserve_bytes: 500, blocked: false, reason_code: ''
+  } }
+  assert.equal(logic.historySummary(status).generation, 0)
+  assert.deepEqual(logic.historyListArgv('/path with spaces/sharedir', status, '', 'docs/long file.txt'), [
+    '/path with spaces/sharedir', 'history', 'list', '--generation', '0', '--limit', '50',
+    '--name', 'docs/long file.txt', '--json'
+  ])
+  const page = logic.parseHistoryPage(JSON.stringify({entries: [historyFixture], next_cursor: 'cursor_2'}))
+  assert.deepEqual(page.entries, [historyFixture])
+  const identity = logic.historyEntryIdentity(historyFixture, 0)
+  assert.deepEqual(logic.historyRestoreArgv('sharedir', status, historyFixture, 'snapshot', identity), [
+    'sharedir', 'history', 'restore', '--generation', '0', '--id', historyFixture.id,
+    '--variant', 'snapshot', '--json'
+  ])
+  assert.deepEqual(logic.historyDeleteArgv('sharedir', status, historyFixture, identity), [
+    'sharedir', 'history', 'delete', '--generation', '0', '--id', historyFixture.id,
+    '--confirm', '--json'
+  ])
+  status.history.generation = 1
+  assert.equal(logic.historyRestoreArgv('sharedir', status, historyFixture, 'original', identity), null)
+  assert.equal(logic.historyRestoreName('{"name":"docs/file-restored.txt"}', 0), 'docs/file-restored.txt')
+  assert.equal(logic.historyRestoreName('{"name":"docs/file-restored.txt"}', 1), '')
+  assert.equal(logic.historyDeleteSucceeded('{"deleted":true}', 0), true)
+  assert.equal(logic.historyDeleteSucceeded('{"deleted":true}', 1), false)
+  assert.equal(logic.parseHistoryPage(JSON.stringify({
+    entries: [Object.assign({}, historyFixture, { id: 'bad' })], next_cursor: ''
+  })), null)
+})
+
+test('mass decision argv binds the currently displayed status and omits unavailable actions', () => {
+  const status = { running: true, mass_change: {
+    direction: 'inbound', peer_id: 'peer-full-id', peer_name: 'Laptop',
+    state: 'awaiting_decision', delete_count: 0, replace_count: 2, baseline_files: 0,
+    delete_examples: null, replace_examples: ['docs/a.txt'], token: 'raw; $HOME',
+    reason_code: 'threshold_exceeded', reason: 'two replacements'
+  } }
+  const identity = logic.massChangeIdentity(status)
+  const candidateIdentity = logic.massChangeCandidateIdentity(status)
+  assert.deepEqual(logic.massChangeArgv('/sharedir', status, 'approve', identity), [
+    '/sharedir', 'mass-change', 'approve', '--direction', 'inbound',
+    '--peer', 'peer-full-id', '--token', 'raw; $HOME'
+  ])
+  status.mass_change.replace_count = 3
+  assert.equal(logic.massChangeArgv('/sharedir', status, 'approve', identity), null)
+  status.mass_change.state = 'approval_requested'
+  assert.equal(logic.massChangeResponseMatches(status, identity, candidateIdentity, 'approve'), false)
+  status.mass_change.replace_count = 2
+  assert.equal(logic.massChangeArgv('/sharedir', status, 'decline', logic.massChangeIdentity(status)), null)
+  assert.equal(logic.massChangeResponseMatches(status, identity, candidateIdentity, 'approve'), true)
+  status.mass_change.state = 'declined'
+  assert.equal(logic.massChangeResponseMatches(status, identity, candidateIdentity, 'approve'), false)
+  assert.equal(logic.massChangeResponseMatches(status, identity, candidateIdentity, 'decline'), false)
+  status.mass_change = {
+    direction: 'outbound', state: 'awaiting_decision', delete_count: 0,
+    replace_count: 0, baseline_files: 0, token: 'outbound-token'
+  }
+  assert.deepEqual(logic.massChangeArgv('/sharedir', status, 'decline', logic.massChangeIdentity(status)), [
+    '/sharedir', 'mass-change', 'decline', '--direction', 'outbound', '--token', 'outbound-token'
+  ])
+  assert.equal(logic.redactToken('failed raw; $HOME', 'raw; $HOME'), 'failed [redacted]')
+})
+
+const stringsSource = readFileSync(new URL('../Strings.js', import.meta.url), 'utf8').replace(/^\.pragma library\s*/, '')
+const strings = new Function(stringsSource + '\nreturn { t, peerCaption, peerBadge, peerLink, host }')()
 
 test('legacy status fixture has no folder error', () => {
   const status = logic.parseStatus(oldFixture)
@@ -99,8 +185,18 @@ test('resume CLI success does not clear the root block from current status', () 
   assert.ok(logic.folderError(result.status))
 })
 
-const stringsSource = readFileSync(new URL('../Strings.js', import.meta.url), 'utf8').replace(/^\.pragma library\s*/, '')
-const strings = new Function(stringsSource + '\nreturn { t, peerCaption, peerBadge, peerLink, host }')()
+test('new history and mass-change UI strings have Russian translations', () => {
+  const keys = [
+    'Mass-change review', 'Approve only this exact set on this device',
+    'Decision completed: approved this set on this device',
+    'Decline and keep it blocked until the files change and are rescanned',
+    'History', 'History usage: %1 / %2', 'Restore pre-change snapshot',
+    'Delete %1 permanently? Both retained variants will be removed. A write through an already-open descriptor can still create or alter a late file.',
+    'Loading history…', 'History action pending…'
+  ]
+  for (const key of keys) assert.notEqual(strings.t('ru', key), key, key)
+})
+
 
 test('pause is refused while a control command is already running', () => {
   const status = logic.parseStatus(oldFixture)

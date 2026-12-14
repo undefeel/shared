@@ -21,6 +21,19 @@ Item {
   // Сменили путь в настройках — перезапускаем watch с новым бинарником.
   onBinaryChanged: {
     status = ({ running: false })
+    historyEntries = []
+    historySelectedId = ""
+    historySelectedIdentity = ""
+    historyNextCursor = ""
+    historyCursorStack = [""]
+    historyCursor = ""
+    historyRequested = false
+    massCompletedIdentity = ""
+    massDecisionResult = ""
+    massDecisionError = ""
+    historyResult = ""
+    historyRestoredName = ""
+    historyMessage = ""
     graceTimer.stop()
     _watchFailures = 0
     watchProcess.running = false
@@ -40,6 +53,33 @@ Item {
   readonly property var kinds: status.kinds || []
   readonly property var days: status.days || []
   readonly property var recent: status.recent || []
+  readonly property var historySummary: Logic.historySummary(status)
+  readonly property var historyGeneration: historySummary ? historySummary.generation : -1
+  readonly property var massChange: Logic.massChange(status)
+  readonly property string massChangeIdentity: Logic.massChangeIdentity(status)
+  readonly property bool statusFresh: running && watchProcess.running && !graceTimer.running
+  readonly property bool massChangeActionable: Logic.massChangeReady(status) &&
+    massCompletedIdentity !== massChangeIdentity
+  readonly property bool massChangePending: controlProcess.running && controlOperation === "mass-decision"
+  property var historyEntries: []
+  property var historyCursorStack: [""]
+  property string historyCursor: ""
+  property string historyNextCursor: ""
+  property string historyFilter: ""
+  property string historySelectedId: ""
+  property string historySelectedIdentity: ""
+  property bool historyRequested: false
+  property string historyMessage: ""
+  property string historyRestoredName: ""
+  property string historyResult: ""
+  readonly property var historySelected: {
+    for (var i = 0; i < historyEntries.length; i++)
+      if (historyEntries[i].id === historySelectedId) return historyEntries[i]
+    return null
+  }
+  readonly property bool historyPending: controlProcess.running &&
+    (controlOperation === "history-list" || controlOperation === "history-restore" ||
+     controlOperation === "history-delete")
   readonly property bool anyConnected: {
     for (var i = 0; i < peers.length; i++) if (peers[i].connected) return true
     return false
@@ -53,22 +93,72 @@ Item {
   property string lastError: ""
   property string lastResult: ""
   property string folderAction: ""
+  property string controlOperation: ""
+  property string controlIdentity: ""
+  property string controlCandidateIdentity: ""
+  property var controlGeneration: -1
+  property string controlToken: ""
+  property string controlDecision: ""
+  property string controlStdoutText: ""
+  property string controlStderrText: ""
+  property string massCompletedIdentity: ""
+  property string massDecisionResult: ""
+  property string massDecisionError: ""
   readonly property bool busy: controlProcess.running
   // Сколько подряд раз оборвался watch — из этого растёт backoff рестартов.
   property int _watchFailures: 0
+
+  function operationErrorText(message, fallback) {
+    var text = String(message || "")
+    var errors = [
+      ["mass_change_stale", "Candidate changed; wait for fresh status and review again"],
+      ["mass_change_busy", "Another change is already under review"],
+      ["mass_change_conflict", "This exact candidate has already received a result"],
+      ["mass_change_peer_unavailable", "Peer unavailable; decision was not consumed"],
+      ["mass_change_root_blocked", "Mass approval is waiting for separate folder confirmation"],
+      ["mass_change_pending", "Decision pending; not approved or declined"],
+      ["mass_change_persistence", "Could not durably record decision; no success reported"],
+      ["history_stale", "History generation changed; reload before acting"],
+      ["history_capacity", "History capacity reached"],
+      ["history_unavailable", "History is unavailable"]
+    ]
+    for (var i = 0; i < errors.length; i++)
+      if (text.indexOf(errors[i][0]) !== -1) return S.t(lang, errors[i][1])
+    return text !== "" ? text : S.t(lang, fallback)
+  }
 
   function apply(line) {
     var text = String(line || "").trim()
     if (text === "") return
     var parsed = Logic.parseStatus(text)
     if (parsed) {
+      var oldHistory = Logic.historySummary(status)
+      var oldMassIdentity = Logic.massChangeIdentity(status)
       status = parsed
+      var newMassIdentity = Logic.massChangeIdentity(status)
+      var newHistory = Logic.historySummary(status)
+      if (!oldHistory || !newHistory || oldHistory.generation !== newHistory.generation) {
+        historyEntries = []
+        historySelectedId = ""
+        historySelectedIdentity = ""
+        historyNextCursor = ""
+        historyCursorStack = [""]
+        historyCursor = ""
+        historyResult = ""
+        historyRestoredName = ""
+        if (historyRequested)
+          historyMessage = S.t(lang, "History generation changed; reload before acting")
+      }
+      if (oldMassIdentity !== newMassIdentity) {
+        massDecisionResult = ""
+        massDecisionError = ""
+        if (massCompletedIdentity !== "" && massCompletedIdentity !== newMassIdentity)
+          massCompletedIdentity = ""
+      }
       // Поток восстановился: снимаем grace и сбрасываем backoff рестартов.
       if (graceTimer.running) graceTimer.stop()
       _watchFailures = 0
       restartTimer.interval = 3000
-      // Снимаем только ошибку невалидного статуса — чужие ошибки
-      // ставятся и сбрасываются в run/confirmFolder.
       lastError = Logic.statusErrorAfterParse(lastError)
       if (_desiredPaused !== -1 && paused === (_desiredPaused === 1)) _desiredPaused = -1
     } else {
@@ -76,12 +166,26 @@ Item {
     }
   }
 
-  function run(args) {
-    if (controlProcess.running) return
+  function startControl(argv, operation, identity, generation, token) {
+    if (controlProcess.running) return false
+    controlStdoutText = ""
+    controlStderrText = ""
+    controlOperation = operation || "command"
+    if (controlOperation === "mass-decision") massDecisionResult = ""
+    controlIdentity = identity || ""
+    controlCandidateIdentity = ""
+    controlGeneration = generation === undefined ? -1 : generation
+    controlToken = String(token || "")
+    controlDecision = ""
     lastError = ""
     lastResult = ""
-    controlProcess.command = [binary].concat(args)
+    controlProcess.command = argv
     controlProcess.running = true
+    return true
+  }
+
+  function run(args) {
+    return startControl([binary].concat(args), "command", "", -1, "")
   }
 
   function confirmFolder(action) {
@@ -89,10 +193,152 @@ Item {
     var argv = Logic.confirmArgv(binary, status, action)
     if (!argv) return
     folderAction = action
-    lastError = ""
-    lastResult = ""
-    controlProcess.command = argv
-    controlProcess.running = true
+    startControl(argv, "folder-confirm", "", -1, folderError.token)
+  }
+
+  function clearHistorySelection() {
+    historySelectedId = ""
+    historySelectedIdentity = ""
+  }
+
+  function requestHistoryPage(cursor) {
+    if (controlProcess.running) return false
+    if (!statusFresh) {
+      historyMessage = S.t(lang, "The status stream is reconnecting; wait before deciding")
+      return false
+    }
+    var summary = historySummary
+    if (!summary) {
+      historyMessage = S.t(lang, "History is unavailable on this daemon")
+      return false
+    }
+    var pageCursor = String(cursor || "")
+    var argv = Logic.historyListArgv(binary, status, pageCursor, historyFilter)
+    if (!argv) {
+      historyMessage = S.t(lang, "History is unavailable on this daemon")
+      return false
+    }
+    historyRequested = true
+    historyCursor = pageCursor
+    historyMessage = ""
+    historyResult = ""
+    historyRestoredName = ""
+    historyEntries = []
+    clearHistorySelection()
+    return startControl(argv, "history-list",
+      Logic.historyListIdentity(summary.generation, pageCursor, historyFilter), summary.generation, "")
+  }
+
+  function loadHistory(filterName) {
+    if (controlProcess.running) return false
+    if (!statusFresh || !historySummary) {
+      historyMessage = S.t(lang, !statusFresh
+        ? "The status stream is reconnecting; wait before deciding"
+        : "History is unavailable on this daemon")
+      return false
+    }
+    historyResult = ""
+    historyRestoredName = ""
+    historyFilter = String(filterName || "")
+    historyCursorStack = [""]
+    historyNextCursor = ""
+    return requestHistoryPage("")
+  }
+
+  function nextHistoryPage() {
+    if (controlProcess.running || historyNextCursor === "") return false
+    var next = historyNextCursor
+    if (!requestHistoryPage(next)) return false
+    historyCursorStack = historyCursorStack.concat([next])
+    return true
+  }
+
+  function previousHistoryPage() {
+    if (controlProcess.running || historyCursorStack.length <= 1) return false
+    var previousStack = historyCursorStack.slice(0, historyCursorStack.length - 1)
+    if (!requestHistoryPage(previousStack[previousStack.length - 1])) return false
+    historyCursorStack = previousStack
+    return true
+  }
+
+  function selectHistoryEntry(entry) {
+    if (controlProcess.running || !statusFresh || !historySummary) return false
+    var identity = Logic.historyEntryIdentity(entry, historySummary.generation)
+    if (identity === "") return false
+    var found = false
+    for (var i = 0; i < historyEntries.length; i++)
+      if (historyEntries[i].id === entry.id && Logic.historyEntryIdentity(historyEntries[i], historySummary.generation) === identity)
+        found = true
+    if (!found) return false
+    historySelectedId = entry.id
+    historySelectedIdentity = identity
+    historyResult = ""
+    historyRestoredName = ""
+    return true
+  }
+
+  function restoreHistory(variant) {
+    if (controlProcess.running) return false
+    if (!statusFresh) {
+      historyMessage = S.t(lang, "The status stream is reconnecting; wait before deciding")
+      return false
+    }
+    if (!historySelected || !historySummary) {
+      historyMessage = S.t(lang, "History generation changed; reload before acting")
+      return false
+    }
+    var argv = Logic.historyRestoreArgv(binary, status, historySelected, variant, historySelectedIdentity)
+    if (!argv) {
+      historyMessage = S.t(lang, "History generation changed; reload before acting")
+      return false
+    }
+    historyMessage = ""
+    historyResult = ""
+    return startControl(argv, "history-restore", historySelectedIdentity, historySummary.generation, "")
+  }
+
+  function deleteHistory() {
+    if (controlProcess.running) return false
+    if (!statusFresh) {
+      historyMessage = S.t(lang, "The status stream is reconnecting; wait before deciding")
+      return false
+    }
+    if (!historySelected || !historySummary) {
+      historyMessage = S.t(lang, "History generation changed; reload before acting")
+      return false
+    }
+    var argv = Logic.historyDeleteArgv(binary, status, historySelected, historySelectedIdentity)
+    if (!argv) {
+      historyMessage = S.t(lang, "History generation changed; reload before acting")
+      return false
+    }
+    historyMessage = ""
+    historyResult = ""
+    return startControl(argv, "history-delete", historySelectedIdentity, historySummary.generation, "")
+  }
+
+  function decideMassChange(decision, expectedIdentity) {
+    if (!statusFresh) {
+      massDecisionError = S.t(lang, "The status stream is reconnecting; wait before deciding")
+      return false
+    }
+    var argv = Logic.massChangeArgv(binary, status, decision, expectedIdentity)
+    if (!argv) {
+      massDecisionError = S.t(lang, "Candidate changed; wait for fresh status and review again")
+      return false
+    }
+    if (massCompletedIdentity === expectedIdentity) {
+      massDecisionError = S.t(lang, "This exact candidate has already received a result")
+      return false
+    }
+    var candidateIdentity = Logic.massChangeCandidateIdentity(status)
+    var started = startControl(argv, "mass-decision", expectedIdentity, -1, massChange.token)
+    if (started) {
+      controlDecision = decision
+      controlCandidateIdentity = candidateIdentity
+      massDecisionError = ""
+    }
+    return started
   }
 
   function setPaused(on) {
@@ -114,10 +360,91 @@ Item {
 
   // Через controlProcess, чтобы ошибка (например, сервис не установлен) попала в lastError.
   function startDaemon() {
-    if (controlProcess.running) return
-    lastError = ""
-    controlProcess.command = ["systemctl", "--user", "start", "sharedir.service"]
-    controlProcess.running = true
+    startControl(["systemctl", "--user", "start", "sharedir.service"], "start", "", -1, "")
+  }
+
+  function finishControl(exitCode) {
+    var operation = controlOperation
+    var identity = controlIdentity
+    var candidateIdentity = controlCandidateIdentity
+    var generation = controlGeneration
+    var token = controlToken
+    var decision = controlDecision
+    var stdout = controlStdoutText
+    var stderr = Logic.redactToken(controlStderrText, token).trim()
+    controlOperation = ""
+    controlIdentity = ""
+    controlCandidateIdentity = ""
+    controlGeneration = -1
+    controlToken = ""
+    controlDecision = ""
+
+    if (operation === "mass-decision") {
+      if (!Logic.massChangeResponseMatches(status, identity, candidateIdentity, decision)) return
+      if (exitCode === 0) {
+        massCompletedIdentity = Logic.massChangeIdentity(status)
+        massDecisionResult = decision === "approve" ? "mass-change-approved" : "mass-change-declined"
+      } else {
+        massDecisionError = operationErrorText(stderr, "Decision failed; no success was reported")
+      }
+      return
+    }
+
+    if (operation === "history-list") {
+      var summary = historySummary
+      var currentIdentity = summary
+        ? Logic.historyListIdentity(summary.generation, historyCursor, historyFilter) : ""
+      if (currentIdentity !== identity || !summary || summary.generation !== generation) return
+      if (exitCode !== 0) {
+        historyMessage = operationErrorText(stderr, "History list could not be read")
+        return
+      }
+      var page = Logic.parseHistoryPage(stdout)
+      if (!page) {
+        historyMessage = S.t(lang, "History list could not be read")
+        return
+      }
+      historyEntries = page.entries
+      historyNextCursor = page.next_cursor
+      historyMessage = historyEntries.length === 0 ? S.t(lang, "No history versions") : ""
+      return
+    }
+
+    if (operation === "history-restore" || operation === "history-delete") {
+      var selected = historySelected
+      var currentHistory = historySummary
+      if (!currentHistory || currentHistory.generation !== generation ||
+          Logic.historyEntryIdentity(selected, currentHistory.generation) !== identity) return
+      if (exitCode !== 0) {
+        historyMessage = operationErrorText(stderr,
+          operation === "history-restore" ? "Restore failed" : "History deletion failed")
+        return
+      }
+      if (operation === "history-restore") {
+        var restoredName = Logic.historyRestoreName(stdout, exitCode)
+        if (restoredName === "") {
+          historyMessage = S.t(lang, "Restore failed")
+          return
+        }
+        historyRestoredName = restoredName
+        historyResult = "history-restored"
+      } else {
+        if (!Logic.historyDeleteSucceeded(stdout, exitCode)) {
+          historyMessage = S.t(lang, "History deletion failed")
+          return
+        }
+        historyResult = "history-deleted"
+      }
+      clearHistorySelection()
+      Qt.callLater(function() { root.requestHistoryPage("") })
+      return
+    }
+
+    var result = Logic.cliResult(status, folderAction, exitCode, stderr)
+    if (exitCode !== 0) _desiredPaused = -1
+    lastError = result.lastError === "Command failed" ? "" : result.lastError
+    lastResult = result.lastResult
+    folderAction = ""
   }
 
   function openFolder() {
@@ -169,15 +496,8 @@ Item {
     id: controlProcess
     running: false
     command: []
-    stderr: StdioCollector { id: controlStderr; waitForEnd: true }
-    onExited: function(exitCode) {
-      var result = Logic.cliResult(root.status, root.folderAction, exitCode, controlStderr.text)
-      if (exitCode !== 0) {
-        root._desiredPaused = -1
-      }
-      root.lastError = result.lastError === "Command failed" ? "" : result.lastError.trim()
-      root.lastResult = result.lastResult
-      root.folderAction = ""
-    }
+    stdout: SplitParser { onRead: function(data) { root.controlStdoutText += String(data) + "\n" } }
+    stderr: SplitParser { onRead: function(data) { root.controlStderrText += String(data) + "\n" } }
+    onExited: function(exitCode) { root.finishControl(exitCode) }
   }
 }
