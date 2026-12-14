@@ -175,7 +175,7 @@ func TestHistoryLogicalBytes(t *testing.T) {
 }
 
 func TestHistoryExpired(t *testing.T) {
-	created := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	created := time.Date(2026, time.January, 1, 0, 0, 0, 123, time.UTC)
 	cases := []struct {
 		name      string
 		event     string
@@ -183,15 +183,15 @@ func TestHistoryExpired(t *testing.T) {
 		now       time.Time
 		want      bool
 	}{
-		{name: "replacement before boundary", event: "replaced", createdAt: created.Unix(), now: created.Add(7*24*time.Hour - time.Nanosecond), want: false},
-		{name: "replacement at boundary", event: "replaced", createdAt: created.Unix(), now: created.Add(7 * 24 * time.Hour), want: true},
-		{name: "deletion before boundary", event: "deleted", createdAt: created.Unix(), now: created.Add(30*24*time.Hour - time.Nanosecond), want: false},
-		{name: "deletion at boundary", event: "deleted", createdAt: created.Unix(), now: created.Add(30 * 24 * time.Hour), want: true},
-		{name: "clock rollback", event: "deleted", createdAt: created.Unix(), now: created.Add(-time.Hour), want: false},
-		{name: "future event", event: "replaced", createdAt: created.Add(time.Hour).Unix(), now: created, want: false},
+		{name: "replacement before boundary", event: "replaced", createdAt: created.UnixNano(), now: created.Add(7*24*time.Hour - time.Nanosecond), want: false},
+		{name: "replacement at boundary", event: "replaced", createdAt: created.UnixNano(), now: created.Add(7 * 24 * time.Hour), want: true},
+		{name: "deletion before boundary", event: "deleted", createdAt: created.UnixNano(), now: created.Add(30*24*time.Hour - time.Nanosecond), want: false},
+		{name: "deletion at boundary", event: "deleted", createdAt: created.UnixNano(), now: created.Add(30 * 24 * time.Hour), want: true},
+		{name: "clock rollback", event: "deleted", createdAt: created.UnixNano(), now: created.Add(-time.Hour), want: false},
+		{name: "future event", event: "replaced", createdAt: created.Add(time.Hour).UnixNano(), now: created, want: false},
 		{name: "invalid timestamp", event: "deleted", createdAt: 0, now: created.Add(365 * 24 * time.Hour), want: false},
-		{name: "unknown event", event: "created", createdAt: created.Unix(), now: created.Add(365 * 24 * time.Hour), want: false},
-		{name: "zero clock", event: "replaced", createdAt: created.Unix(), now: time.Time{}, want: false},
+		{name: "unknown event", event: "created", createdAt: created.UnixNano(), now: created.Add(365 * 24 * time.Hour), want: false},
+		{name: "zero clock", event: "replaced", createdAt: created.UnixNano(), now: time.Time{}, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

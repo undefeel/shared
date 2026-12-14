@@ -196,7 +196,7 @@ func historyLogicalBytes(original, snapshot int64, hasSnapshot, identical bool) 
 }
 
 // historyExpired reports whether an ordinary replaced or deleted version has
-// reached its retention boundary. createdAt is Unix seconds. Unknown events,
+// reached its retention boundary. createdAt is Unix nanoseconds. Unknown events,
 // nonpositive or future timestamps, and a zero clock are never expired. Callers
 // must separately verify protection state and stable hash/mode before deletion.
 func historyExpired(event string, createdAt int64, now time.Time) bool {
@@ -212,7 +212,7 @@ func historyExpired(event string, createdAt int64, now time.Time) bool {
 	default:
 		return false
 	}
-	eventTime := time.Unix(createdAt, 0)
+	eventTime := time.Unix(0, createdAt)
 	if now.Before(eventTime) {
 		return false
 	}

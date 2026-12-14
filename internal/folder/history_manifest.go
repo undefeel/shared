@@ -154,7 +154,8 @@ func (m historyManifest) validate() error {
 	if m.Schema != historyManifestSchema || m.ID == (historyID{}) || m.StoreID == ([16]byte{}) || m.TxID == ([16]byte{}) {
 		return fmt.Errorf("invalid history manifest identity or schema")
 	}
-	if m.Ordinal < 0 || m.ConfirmedGeneration == 0 {
+	// A newly bound root has generation zero until its first confirmation.
+	if m.Ordinal < 0 || m.CreatedAt <= 0 {
 		return fmt.Errorf("invalid history manifest transaction position")
 	}
 	if m.Binding.Path == "" || !filepath.IsAbs(m.Binding.Path) || filepath.Clean(m.Binding.Path) != m.Binding.Path || strings.ContainsRune(m.Binding.Path, '\x00') || m.Binding.Device == 0 || m.Binding.Inode == 0 {
@@ -349,6 +350,9 @@ func (f *Folder) writeHistoryManifestTemp(dir *os.File, m historyManifest) (stri
 	data, err := marshal(dto)
 	if err != nil {
 		return "", err
+	}
+	if len(data) > maxHistoryManifestSize {
+		return "", fmt.Errorf("history manifest is too large")
 	}
 	n, err := f.persistHooks.write("history-manifest", tempLeaf, file, data)
 	if err != nil {

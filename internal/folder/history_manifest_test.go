@@ -62,6 +62,17 @@ func TestHistoryIDCanonical(t *testing.T) {
 }
 
 func TestHistoryManifestRoundtripAndReplay(t *testing.T) {
+	t.Run("initial root generation", func(t *testing.T) {
+		f, dir, _ := historyManifestDir(t)
+		m := historyManifestFixture(historyID{1}, "deleted", captureIdentity{})
+		m.ConfirmedGeneration = 0
+		if err := f.writeHistoryManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.readHistoryManifest(dir, m.ID); err != nil || got.ConfirmedGeneration != 0 {
+			t.Fatalf("initial generation: %d, %v", got.ConfirmedGeneration, err)
+		}
+	})
 	f, dir, _ := historyManifestDir(t)
 	snapshot := captureIdentity{Device: 11, Inode: 14}
 	cases := []struct {
