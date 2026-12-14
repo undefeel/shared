@@ -93,6 +93,41 @@ func TestPeerQueueFailureDoesNotRepeatAcceptedIndex(t *testing.T) {
 	}
 }
 
+func TestPeerQueueEvictsPermanentlyFailingRecord(t *testing.T) {
+	q := newPeerQueue()
+	files := queueFiles("f", 4)
+	now := time.Unix(500, 0)
+	if !q.accept("p", "epoch", 9, false, files) {
+		t.Fatal("index not accepted")
+	}
+	if q.canPoll("p") {
+		t.Fatal("poll allowed while the accepted index still has queued work")
+	}
+	bad := files[2]
+	for i := 1; i < peerEvictAttempts; i++ {
+		q.failed("p", "epoch", bad, now)
+	}
+	requireQueueDueCount(t, q, "p", now.Add(time.Hour), 4, "record evicted too early")
+	// Последняя неудача выселяет запись: учёт окна — как при успехе.
+	q.failed("p", "epoch", bad, now)
+	requireQueueDueCount(t, q, "p", now.Add(time.Hour), 3, "evicted record remained queued")
+	for _, fi := range files {
+		if fi.Name != bad.Name {
+			q.applied("p", "epoch", fi)
+		}
+	}
+	if !q.canPoll("p") {
+		t.Fatal("poll stuck forever after a permanently failing record")
+	}
+	requireQueueCursor(t, q, "p", "epoch", 9, true, "cursor after eviction closed the window")
+	// Выселенная запись возвращается из следующего окна: пир прислал её заново
+	// в новом срезе индекса (новый cursor) — и получает новый цикл попыток.
+	if !q.accept("p", "epoch", 10, false, files) {
+		t.Fatal("next window after eviction not accepted")
+	}
+	requireQueueDueCount(t, q, "p", time.Now(), 4, "next window omitted the evicted record")
+}
+
 func TestPeerQueueNewerVersionReplacesPending(t *testing.T) {
 	q := newPeerQueue()
 	now := time.Unix(200, 0)

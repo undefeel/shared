@@ -71,10 +71,22 @@ func (f *Folder) CollectTombstones(now time.Time) (int, error) {
 	if e := f.Blocked(); e != nil {
 		return 0, e
 	}
+	// Кадр GC пишется мимо группового коммита: сначала обрабатываем интент.
+	if err := f.resolvePendingIntentLocked(); err != nil {
+		return 0, err
+	}
 	s := f.store.state
 	c := s.Control
 	if len(c.Members) == 0 {
 		return 0, nil
+	}
+	// total — надгробия до сбора: для needsCompaction это статистика
+	// только что закоммиченного GC, а не волатильный скан.
+	total := uint64(0)
+	for _, v := range s.Files {
+		if v.Deleted {
+			total++
+		}
 	}
 	frame := storeFrame{Kind: "GC", PreviousGeneration: s.Generation, Generation: s.Generation + 1, Clock: s.Clock}
 	for _, v := range s.Files {
@@ -130,5 +142,7 @@ func (f *Folder) CollectTombstones(now time.Time) (int, error) {
 	f.generation, f.durableGeneration = frame.Generation, frame.Generation
 	f.notify()
 	f.mu.Unlock()
+	// GC закоммичен, интентов не создаём: момент покоя для проверки журнала.
+	f.compactIdleLocked(uint64(len(frame.Operations)), total)
 	return len(frame.Operations), nil
 }

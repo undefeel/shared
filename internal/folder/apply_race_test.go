@@ -125,21 +125,96 @@ func TestApplyLocalWriteAfterCapture(t *testing.T) {
 	}})
 	ev := &applyEvents{}
 	_, failed := n.f.ApplyRemote(context.Background(), "B", []FileInfo{r}, bodyFetch("new"), ev)
-	if !edited || failed != 1 || n.f.Blocked() == nil {
+	if !edited || failed != 1 {
 		t.Fatalf("edited=%v failed=%d", edited, failed)
 	}
+	// Группа откатывается на месте: папка не блокируется до перезапуска.
+	if n.f.Blocked() != nil {
+		t.Fatalf("локальная правка заблокировала папку: %v", n.f.Blocked())
+	}
+	if _, err := os.Stat(n.f.intentPath()); !os.IsNotExist(err) {
+		t.Fatalf("откат оставил интент: %v", err)
+	}
+	// Захваченные «late»-байты возвращены на целевое имя без рестарта.
+	assertBody(t, n, "late")
+	// Скан публикует локальную правку, конфликт разрешится векторами версий.
+	if err := n.f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	fi, _, ok := n.f.Lookup("x")
+	if !ok || fi.Hash != incoming("late", fi.Version, 0).Hash {
+		t.Fatalf("скан не опубликовал локальную правку: %+v", fi)
+	}
+	if len(ev.events) != 0 {
+		t.Fatal(ev.events)
+	}
+	// Повторное применение той же записи проходит без восстановления
+	// (после скана локальная правка получила тик A:2 — запись пира
+	// параллельна и новее по времени, побеждает она).
+	newer := incoming("new", Vector{"A": 1, "B": 1}, 1<<62)
+	if a, failed := n.f.ApplyRemote(context.Background(), "B", []FileInfo{newer}, bodyFetch("new"), nil); a != 1 || failed != 0 {
+		t.Fatalf("повтор: %d %d", a, failed)
+	}
+	assertBody(t, n, "new")
 	reopened, err := Open(n.f.Root, n.f.statePath, "A", n.f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
 	body, err := os.ReadFile(filepath.Join(reopened.Root, "x"))
-	if err != nil || string(body) != "late" {
+	if err != nil || string(body) != "new" {
 		t.Fatalf("local bytes lost: %s %v", body, err)
 	}
 	if _, err = os.Stat(reopened.intentPath()); !os.IsNotExist(err) {
 		t.Fatalf("rollback retained marker: %v", err)
 	}
+}
+
+func TestApplyLocalCreateDuringGroup(t *testing.T) {
+	n := newNode(t, "A")
+	if err := n.f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	r := incoming("new", Vector{"B": 1}, 200e9)
+	created := false
+	n.f.SetPersistenceProbe(PersistenceProbe{Phase: func(_, phase string) {
+		// Целевое имя занимается локально до установки входящего файла
+		// (окно между интентом и mutate).
+		if !created && phase == "G2" {
+			created = true
+			if err := os.WriteFile(filepath.Join(n.f.Root, "x"), []byte("user"), 0600); err != nil {
+				t.Error(err)
+			}
+		}
+	}})
+	ev := &applyEvents{}
+	_, failed := n.f.ApplyRemote(context.Background(), "B", []FileInfo{r}, bodyFetch("new"), ev)
+	if !created || failed != 1 {
+		t.Fatalf("created=%v failed=%d", created, failed)
+	}
+	// Группа откатывается, папка не блокируется, интент убран.
+	if n.f.Blocked() != nil {
+		t.Fatalf("локальное создание заблокировало папку: %v", n.f.Blocked())
+	}
+	if _, err := os.Stat(n.f.intentPath()); !os.IsNotExist(err) {
+		t.Fatalf("откат оставил интент: %v", err)
+	}
+	// Локальный файл цел, staged-входящий убран.
+	assertBody(t, n, "user")
+	if left, err := filepath.Glob(filepath.Join(n.f.Root, tmpPrefix+"*")); err != nil || len(left) != 0 {
+		t.Fatalf("staged-файлы остались: %v %v", left, err)
+	}
+	// Скан публикует локальный файл, повторное применение сходится
+	// (удалённая правка новее по времени — она побеждает, локальная
+	// остаётся конфликтной копией).
+	if err := n.f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	newer := incoming("new", Vector{"B": 1}, 1<<62)
+	if a, failed := n.f.ApplyRemote(context.Background(), "B", []FileInfo{newer}, bodyFetch("new"), nil); a != 1 || failed != 0 {
+		t.Fatalf("повтор: %d %d", a, failed)
+	}
+	assertBody(t, n, "new")
 	if len(ev.events) != 0 {
 		t.Fatal(ev.events)
 	}

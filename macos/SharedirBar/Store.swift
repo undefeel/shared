@@ -81,14 +81,45 @@ struct DaemonStatus: Decodable, Equatable {
         enum CodingKeys: String, CodingKey { case date, received = "in", sent = "out" }
     }
 
-    /// Событие ленты: kind — in, out, deleted, conflict.
+    /// Событие ленты: kind — in, out, deleted, conflict. id — «время|вид|имя»,
+    /// но события одного пира в одну секунду дают коллизию, поэтому при
+    /// декодировании повторам добавляется суффикс (disambiguateIDs).
     struct Event: Decodable, Equatable, Identifiable {
         var time: Date
         var kind: String
         var name: String
         var peer: String
         var size: Int64?
-        var id: String { "\(time.timeIntervalSince1970)|\(kind)|\(name)" }
+        var id: String
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            time = try c.decode(Date.self, forKey: .time)
+            kind = try c.decode(String.self, forKey: .kind)
+            name = try c.decode(String.self, forKey: .name)
+            peer = try c.decode(String.self, forKey: .peer)
+            size = try c.decodeIfPresent(Int64.self, forKey: .size)
+            id = "\(time.timeIntervalSince1970)|\(kind)|\(name)"
+        }
+
+        /// Повторяющимся событиям (один пир, одна секунда) — суффикс #N,
+        /// чтобы строки ленты не склеивались в ForEach. Детерминированно:
+        /// повторный декод того же статуса даёт те же id.
+        static func disambiguateIDs(_ events: [Event]) -> [Event] {
+            var seen: [String: Int] = [:]
+            return events.map { ev in
+                guard let n = seen[ev.id] else {
+                    seen[ev.id] = 1
+                    return ev
+                }
+                seen[ev.id] = n + 1
+                var dup = ev
+                dup.id = "\(ev.id)#\(n + 1)"
+                return dup
+            }
+        }
+
+        enum CodingKeys: String, CodingKey { case time, kind, name, peer, size }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -112,7 +143,7 @@ struct DaemonStatus: Decodable, Equatable {
         candidates = try c.decodeIfPresent([Candidate].self, forKey: .candidates) ?? []
         kinds = try c.decodeIfPresent([Kind].self, forKey: .kinds) ?? []
         days = try c.decodeIfPresent([Day].self, forKey: .days) ?? []
-        recent = try c.decodeIfPresent([Event].self, forKey: .recent) ?? []
+        recent = Event.disambiguateIDs(try c.decodeIfPresent([Event].self, forKey: .recent) ?? [])
         folderError = try c.decodeIfPresent(FolderError.self, forKey: .folderError)
         scanError = try c.decodeIfPresent(ScanError.self, forKey: .scanError)
     }
@@ -197,6 +228,43 @@ enum StatusLogic {
     static func confirmationErrorKey(statusCode: Int) -> String? {
         statusCode == 409 ? "Folder state changed. Review the latest status and confirm again." : nil
     }
+
+    /// Предупреждение об ошибке сканирования: это не блок папки — просто
+    /// строчка в меню, что локальные изменения не уходят, пока она не устранится.
+    static func scanErrorText(for status: DaemonStatus) -> String? {
+        guard status.running, let error = status.scanError else { return nil }
+        var detail = error.message
+        if let path = error.path, !path.isEmpty {
+            detail += (detail.isEmpty ? "" : " · ") + path
+        }
+        return detail.isEmpty ? L("Scan error") : L("Scan error: %@", detail)
+    }
+}
+
+/// Политика респауна демона: экспоненциальный backoff между спавнами
+/// (5 с → удвоение до 60 с) и отказ после серии подряд неудачных спавнов.
+/// Сброс — при первом успешном опросе или действии пользователя.
+struct SpawnPolicy: Equatable {
+    static let minInterval: TimeInterval = 5
+    static let maxInterval: TimeInterval = 60
+    static let maxFailedSpawns = 5
+
+    private(set) var failedSpawns = 0
+    private(set) var interval: TimeInterval = SpawnPolicy.minInterval
+    private(set) var gaveUp = false
+
+    /// Спавн умер, не ответив: первый сбой оставляет окно 5 с, дальше — удвоение.
+    mutating func noteSpawnFailure() {
+        failedSpawns += 1
+        if failedSpawns > 1 { interval = min(SpawnPolicy.maxInterval, interval * 2) }
+        if failedSpawns >= SpawnPolicy.maxFailedSpawns { gaveUp = true }
+    }
+
+    mutating func reset() {
+        failedSpawns = 0
+        interval = SpawnPolicy.minInterval
+        gaveUp = false
+    }
 }
 
 
@@ -223,13 +291,28 @@ final class Store: ObservableObject {
     private var child: Process?
     private var lastSpawn = Date.distantPast
     private var pollTask: Task<Void, Never>?
+    /// false — не управлять демоном (отладочный рендер Snapshot):
+    /// poll только читает статус, спавнить ничего не пытаемся.
+    private let manageDaemon: Bool
+    /// Подряд неудачных опросов: живой child при первых неудачах считаем
+    /// «отвечает медленно», а не «упал».
+    private var consecutiveFailures = 0
+    /// Последний спавн, не подтверждённый ответом демона.
+    private var spawnPending = false
+    /// Backoff и лимит неудачных спавнов.
+    private var spawnPolicy = SpawnPolicy()
+    /// Сдались поднимать демон — показываем ошибку до действия пользователя.
+    private var daemonStartFailed = false
 
 
-    init() {
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.poll()
-                try? await Task.sleep(for: .seconds(1.5))
+    init(manageDaemon: Bool = true) {
+        self.manageDaemon = manageDaemon
+        if manageDaemon {
+            pollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.poll()
+                    try? await Task.sleep(for: .seconds(1.5))
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
@@ -254,11 +337,33 @@ final class Store: ObservableObject {
 
         switch result {
         case .success(let st):
+            // Демон ответил: сбрасываем счётчики неудач и backoff спавнов.
+            consecutiveFailures = 0
+            spawnPending = false
+            spawnPolicy.reset()
+            if daemonStartFailed {
+                daemonStartFailed = false
+                lastError = nil
+            }
             track(st)
             if st != status { status = st }
         case .failure:
-            status = DaemonStatus(running: false)
-            if configExists { startDaemonIfNeeded() }
+            consecutiveFailures += 1
+            if child?.isRunning == true {
+                // Child жив, но не отвечает: возможно, демон стартует или просто
+                // медленный. Прошлое состояние держим и второй процесс поверх
+                // живого не поднимаем; после нескольких неудач подряд честно
+                // показываем «запускается».
+                if consecutiveFailures > 2 { status = DaemonStatus(running: false) }
+            } else {
+                // Child мёртв (или поднимался не нами): демон точно не отвечает.
+                if spawnPending {
+                    spawnPending = false
+                    noteSpawnFailure()
+                }
+                status = DaemonStatus(running: false)
+                if manageDaemon, configExists { startDaemonIfNeeded() }
+            }
         }
         let p = computePhase()
         if p != phase { phase = p }
@@ -329,15 +434,31 @@ final class Store: ObservableObject {
     }
 
     /// Поднимает демон, если он не отвечает и не запущен через launchd.
+    /// Между спавнами — экспоненциальный backoff; после серии подряд
+    /// неудачных спавнов перестаём пробовать до перезапуска приложения
+    /// или действия пользователя (force).
     func startDaemonIfNeeded(force: Bool = false) {
         if child?.isRunning == true { return }
-        guard force || Date().timeIntervalSince(lastSpawn) > 5, let bin = daemonBinary else { return }
+        if force {
+            // Действие пользователя: пробуем заново без ограничений.
+            spawnPolicy.reset()
+            if daemonStartFailed {
+                daemonStartFailed = false
+                lastError = nil
+            }
+        }
+        guard !spawnPolicy.gaveUp else { return }
+        guard force || Date().timeIntervalSince(lastSpawn) > spawnPolicy.interval, let bin = daemonBinary else { return }
         lastSpawn = Date()
         let p = Process()
         p.executableURL = bin
         p.arguments = ["run"]
-        if FileManager.default.createFile(atPath: SharedirPaths.log.path, contents: nil) || FileManager.default.fileExists(atPath: SharedirPaths.log.path),
-           let log = try? FileHandle(forWritingTo: SharedirPaths.log) {
+        // Журнал не усекаем: файл создаём только если его нет, дальше
+        // открываем на запись и переносим позицию в конец.
+        if !FileManager.default.fileExists(atPath: SharedirPaths.log.path) {
+            FileManager.default.createFile(atPath: SharedirPaths.log.path, contents: nil)
+        }
+        if let log = try? FileHandle(forWritingTo: SharedirPaths.log) {
             log.seekToEndOfFile()
             p.standardOutput = log
             p.standardError = log
@@ -345,25 +466,46 @@ final class Store: ObservableObject {
         do {
             try p.run()
             child = p
+            spawnPending = true
         } catch {
             lastError = L("Couldn’t start the daemon: %@", error.localizedDescription)
+            noteSpawnFailure()
         }
     }
 
-    private func runCLI(_ args: [String]) throws {
-        guard let bin = daemonBinary else { throw ControlClient.Failure.notRunning }
-        let p = Process()
-        p.executableURL = bin
-        p.arguments = args
-        let err = Pipe()
-        p.standardError = err
-        p.standardOutput = Pipe()
-        try p.run()
-        p.waitUntilExit()
-        if p.terminationStatus != 0 {
-            let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw ControlClient.Failure.http(Int(p.terminationStatus), msg.replacingOccurrences(of: "sharedir: ", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+    /// Спавн не удался или умер, не ответив: растим backoff, после серии
+    /// подряд — сдаёмся и показываем ошибку.
+    private func noteSpawnFailure() {
+        spawnPolicy.noteSpawnFailure()
+        if spawnPolicy.gaveUp, !daemonStartFailed {
+            daemonStartFailed = true
+            lastError = L("The daemon is not starting. Details are in the log.")
         }
+    }
+
+    /// CLI-команда (init, …) — только в фоне: MainActor ждать выхода процесса
+    /// не должен, а оба стандартных потока читаем (drain), иначе заполненный
+    /// pipe (~64 KiB) заблокирует процесс на записи.
+    private func runCLI(_ args: [String]) async throws {
+        guard let bin = daemonBinary else { throw ControlClient.Failure.notRunning }
+        try await Task.detached(priority: .userInitiated) {
+            let p = Process()
+            p.executableURL = bin
+            p.arguments = args
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            let drainOut = Task.detached { out.fileHandleForReading.readDataToEndOfFile() }
+            let drainErr = Task.detached { err.fileHandleForReading.readDataToEndOfFile() }
+            try p.run()
+            p.waitUntilExit()
+            let stderrData = await drainErr.value
+            _ = await drainOut.value
+            if p.terminationStatus != 0 {
+                let msg = String(data: stderrData, encoding: .utf8) ?? ""
+                throw ControlClient.Failure.http(Int(p.terminationStatus), msg.replacingOccurrences(of: "sharedir: ", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }.value
     }
 
     // MARK: Действия
@@ -439,16 +581,18 @@ final class Store: ObservableObject {
         panel.message = L("Choose the folder sharedir will keep in sync")
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try runCLI(["init", "--folder", url.path])
-            lastError = nil
-            startDaemonIfNeeded(force: true)
-        } catch ControlClient.Failure.http(_, let msg) {
-            lastError = L(msg)
-        } catch {
-            lastError = L("The sharedir binary was not found")
+        Task {
+            do {
+                try await runCLI(["init", "--folder", url.path])
+                lastError = nil
+                startDaemonIfNeeded(force: true)
+            } catch ControlClient.Failure.http(_, let msg) {
+                lastError = L(msg)
+            } catch {
+                lastError = L("The sharedir binary was not found")
+            }
+            await poll()
         }
-        Task { await poll() }
     }
 
     func setLaunchAtLogin(_ on: Bool) {

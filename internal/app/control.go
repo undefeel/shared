@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -20,6 +21,10 @@ import (
 
 // ErrNotRunning — демон не запущен (сокет недоступен).
 var ErrNotRunning = errors.New("daemon is not running")
+
+// ErrUnresponsive — демон запущен, но не отвечает: соединение установлено,
+// а ответа нет (таймаут или обрыв после установки соединения).
+var ErrUnresponsive = errors.New("daemon is not responding")
 
 func listenControl(home string) (net.Listener, error) {
 	p, err := config.SocketPath(home)
@@ -81,6 +86,12 @@ type pairRequest struct {
 	Addr string `json:"addr,omitempty"`
 }
 
+// limitedBody ограничивает POST-тело управляющего сокета: запросы к демону
+// (ID, имя, адрес, токен) заведомо меньше 64 КиБ.
+func limitedBody(w http.ResponseWriter, r *http.Request) io.ReadCloser {
+	return http.MaxBytesReader(w, r.Body, 64<<10)
+}
+
 func (d *Daemon) controlHandler() http.Handler {
 	mux := http.NewServeMux()
 	reply := func(w http.ResponseWriter, err error) {
@@ -93,6 +104,7 @@ func (d *Daemon) controlHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /pair", func(w http.ResponseWriter, r *http.Request) {
 		var req pairRequest
+		r.Body = limitedBody(w, r)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			reply(w, err)
 			return
@@ -101,6 +113,7 @@ func (d *Daemon) controlHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /unpair", func(w http.ResponseWriter, r *http.Request) {
 		var req pairRequest
+		r.Body = limitedBody(w, r)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			reply(w, err)
 			return
@@ -121,6 +134,7 @@ func (d *Daemon) controlHandler() http.Handler {
 			Token  string `json:"token"`
 			Action string `json:"action"`
 		}
+		r.Body = limitedBody(w, r)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			reply(w, err)
 			return
@@ -156,6 +170,27 @@ func NewCtl(home string) *Ctl {
 	}}
 }
 
+// classifyCtlError отличает «демон не запущен» (сокета нет, соединение не
+// устанавливается) от «демон не отвечает»: соединение есть, но ответа нет —
+// таймаут или обрыв уже после установки соединения. Раньше любая ошибка
+// трактовалась как ErrNotRunning, и CLI мог «оффлайн»-сопряжением развести
+// конфиг на диске с памятью живого демона.
+func classifyCtlError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		var opErr *net.OpError
+		if errors.As(urlErr.Err, &opErr) && opErr.Op == "dial" {
+			// Сокет недоступен или небезопасен — демона за ним нет.
+			return ErrNotRunning
+		}
+		return ErrUnresponsive
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+		return ErrNotRunning
+	}
+	return ErrUnresponsive
+}
+
 func (c *Ctl) do(method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {
@@ -165,7 +200,7 @@ func (c *Ctl) do(method, path string, in, out any) error {
 	req, _ := http.NewRequest(method, "http://sharedir"+path, body)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return ErrNotRunning
+		return classifyCtlError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

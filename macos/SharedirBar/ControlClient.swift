@@ -8,7 +8,11 @@ struct ControlClient {
     enum Failure: Error {
         case notRunning
         case http(Int, String)
+        case tooLarge
     }
+
+    /// Лимит тела ответа: статус демона заведомо меньше, всё сверх — мусор.
+    static let maxResponseBytes = 1 << 20 // 1 MiB
 
     let socketPath: String
 
@@ -57,8 +61,17 @@ struct ControlClient {
         head += "\r\n"
         var out = Data(head.utf8)
         if let body { out.append(body) }
-        let sent = out.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
-        guard sent == out.count else { throw Failure.notRunning }
+        // Писать можем частями: продолжаем, пока не уйдёт всё.
+        let sentAll = out.withUnsafeBytes { raw -> Bool in
+            var offset = 0
+            while offset < raw.count {
+                let n = send(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
+                if n <= 0 { return false }
+                offset += n
+            }
+            return true
+        }
+        guard sentAll else { throw Failure.notRunning }
 
         var response = Data()
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
@@ -66,6 +79,7 @@ struct ControlClient {
             let n = recv(fd, &buf, buf.count, 0)
             if n <= 0 { break }
             response.append(buf, count: n)
+            if response.count > ControlClient.maxResponseBytes { throw Failure.tooLarge }
         }
 
         guard let sep = response.range(of: Data("\r\n\r\n".utf8)),

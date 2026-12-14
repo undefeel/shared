@@ -31,6 +31,7 @@ var ru = {
   "Folder status changed. Wait for an update, then confirm again.": "Состояние папки изменилось. Дождитесь обновления и подтвердите снова.",
   "Pause syncing": "Поставить на паузу",
   "Resume syncing": "Продолжить",
+  "Command not sent: control is busy": "Команда не отправлена: control занят",
   "Open folder": "Открыть папку",
   "Copy my ID": "Скопировать мой ID",
 
@@ -187,7 +188,13 @@ function peerCaption(language, peer) {
 function peerLink(language, peer) {
   if (!peer.connected || !peer.addr) return ""
   if (peer.addr === "relay") return t(language, "via relay")
-  return t(language, "direct") + " · " + String(peer.addr).replace(/:\d+$/, "").replace(/^\[|\]$/g, "")
+  return t(language, "direct") + " · " + host(peer.addr)
+}
+
+// Адрес без порта и скобок IPv6: «192.168.0.17:22100» → «192.168.0.17»,
+// «[fe80::1]:22100» → «fe80::1». Однообразно и для пиров, и для кандидатов.
+function host(addr) {
+  return String(addr || "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "")
 }
 
 function prettyId(id) {

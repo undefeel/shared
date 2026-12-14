@@ -51,6 +51,11 @@ func loadRelayState(home string) (*relayState, *identity.Identity, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return nil, nil, err
 	}
+	if st.Token == "" {
+		// Пустой токен делает relay общедоступным: сервер с ним не должен
+		// вообще обслуживать (relay.Server.Serve это тоже отклоняет).
+		return nil, nil, errors.New("relay token is empty")
+	}
 	id, err := identity.LoadOrCreate(relayHome(home))
 	return &st, id, err
 }

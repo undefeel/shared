@@ -98,6 +98,89 @@ func TestParseURL(t *testing.T) {
 	}
 }
 
+// Сервер с пустым токеном отказывается обслуживать: иначе ConstantTimeCompare
+// пропустил бы клиента с пустым токеном и relay стал бы общедоступным.
+func TestRelayEmptyTokenRefusesServe(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	s := &Server{ID: newID(t), Token: "", Log: log.New(io.Discard, "", 0)}
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Serve(ln) }()
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "relay token is empty") {
+			t.Fatalf("пустой токен: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay с пустым токеном не отказался обслуживать")
+	}
+}
+
+// Финальные подтверждения туннеля идут с write-deadline: пир, который не
+// читает, не подвешивает connect навсегда, и слот туннеля освобождается.
+func TestServeConnectStuckPeerReleasesTunnel(t *testing.T) {
+	old := tunnelAckTimeout
+	tunnelAckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { tunnelAckTimeout = old })
+
+	a, b := newID(t), newID(t)
+	s := &Server{
+		ID:          newID(t),
+		Log:         log.New(io.Discard, "", 0),
+		listeners:   map[string]*control{},
+		pending:     map[string]*pendingConn{},
+		tunnelsByID: map[string]int{},
+	}
+
+	// Управляющий канал цели: читаем «incoming», чтобы достать сессию.
+	target, targetSide := net.Pipe()
+	defer target.Close()
+	s.listeners[b.ID] = &control{conn: target, ip: "127.0.0.1"}
+
+	// Сторона connect: её финальное OK читается без блокировки.
+	client, clientSide := net.Pipe()
+	defer client.Close()
+	go io.Copy(io.Discard, clientSide)
+
+	done := make(chan bool, 1)
+	go func() { done <- s.serveConnect(client, a.ID, b.ID) }()
+
+	targetSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var incoming Message
+	if err := readJSON(targetSide, &incoming); err != nil {
+		t.Fatal(err)
+	}
+	targetSide.SetReadDeadline(time.Time{})
+	if incoming.Op != "incoming" || incoming.From != a.ID {
+		t.Fatalf("incoming: %+v", incoming)
+	}
+
+	// Пир-акцептор, который никогда не читает: запись OK зависает.
+	stuck, stuckFar := net.Pipe()
+	defer stuckFar.Close()
+	if !s.acceptPending(incoming.Session, b.ID, stuck) {
+		t.Fatal("accept не прошёл")
+	}
+
+	select {
+	case keep := <-done:
+		if keep {
+			t.Fatal("connect с зависшим пиром вернул успех")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("connect завис на финальном подтверждении")
+	}
+	s.mu.Lock()
+	tunnels := s.tunnels
+	s.mu.Unlock()
+	if tunnels != 0 {
+		t.Fatalf("слот туннеля не освобождён: %d", tunnels)
+	}
+}
+
 func TestRelayPreAuthLimit(t *testing.T) {
 	ep := startRelay(t)
 	// Молчащие соединения сверх лимита relay закрывает сразу.

@@ -34,6 +34,35 @@ func (s *indexStore) needsCompaction(removed, total uint64) (bool, error) {
 // borrows the immutable durable state, retaining no second full state copy.
 func (s *indexStore) compact() error { return s.compactWithSyncDir(syncDir) }
 
+// compactIdleLocked требует scanMu и saveMu, между группами, без mu. Вызывается
+// в точках покоя после обычных коммитов и после tombstone-GC (removed/total —
+// только что закоммиченный сбор). Ошибки компакции логируются и откладываются
+// до следующей проверки; фенсинг писателя при сомнительной замене выполняет
+// сам compactWithSyncDir.
+func (f *Folder) compactIdleLocked(removed, total uint64) {
+	s := f.store
+	if s == nil || s.failed != nil {
+		return
+	}
+	needed, err := s.needsCompaction(removed, total)
+	if err != nil {
+		if f.log != nil {
+			f.log.Printf("компакция журнала отложена: %v", err)
+		}
+		return
+	}
+	if !needed {
+		return
+	}
+	if err = s.compact(); err != nil {
+		if f.log != nil {
+			f.log.Printf("компакция журнала отложена: %v", err)
+		}
+		return
+	}
+	f.wireStore()
+}
+
 func (s *indexStore) compactWithSyncDir(syncDirectory func(*os.File) error) (err error) {
 	if s.failed != nil {
 		return s.failed

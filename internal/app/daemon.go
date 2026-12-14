@@ -134,11 +134,15 @@ type Daemon struct {
 	learned      map[string]string    // обратные адреса пиров, подключавшихся к нам
 	relaySt      *RelayStatus
 	relayKick    chan struct{} // смена адреса relay в конфиге
-	// OnChange вызывается при смене статуса (для трея).
-	OnChange func()
+	// onChange вызывается при смене статуса (для трея). Устанавливается
+	// только через SetOnChange и читается под d.mu.
+	onChange func()
 
 	// watchScanObserver is a narrow integration-test hook for scheduled batches.
 	watchScanObserver func(folder.WatchBatch)
+
+	// watchPathsHook is a narrow integration-test hook for watcher recreation.
+	watchPathsHook func(ctx context.Context, emit func(folder.WatchBatch)) (func(), <-chan struct{}, error)
 }
 
 func New(home string, logger *log.Logger) (*Daemon, error) {
@@ -159,9 +163,21 @@ func (d *Daemon) Config() config.Config {
 	return *d.cfg
 }
 
+// SetOnChange устанавливает обработчик смены статуса (для трея). Вызовы
+// обработчика синхронизованы с установкой, поэтому менять его можно и после
+// старта демона.
+func (d *Daemon) SetOnChange(fn func()) {
+	d.mu.Lock()
+	d.onChange = fn
+	d.mu.Unlock()
+}
+
 func (d *Daemon) changed() {
-	if d.OnChange != nil {
-		d.OnChange()
+	d.mu.Lock()
+	fn := d.onChange
+	d.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -188,6 +204,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer func() { d.lifecycle.Lock(); defer d.lifecycle.Unlock(); d.stopFolder(); _ = d.folder.Close() }()
 	d.Log.Printf("устройство %q, ID %s", cfg.Name, identity.Pretty(d.ID.ID))
 	d.Log.Printf("папка %s", cfg.Folder)
+
+	// Control-сокет отвечает до начального скана: пока большой каталог
+	// обходится впервые, status и pair не должны ждать и таймаутиться.
+	// Папка к этому моменту уже открыта, так что обработчики работают.
+	ctlSrv := &http.Server{
+		Handler:           d.controlHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	go ctlSrv.Serve(ctl)
+	defer ctlSrv.Close()
+
 	if err := d.folder.Scan(); err != nil {
 		d.Log.Printf("скан папки: %v", err)
 	}
@@ -218,18 +247,60 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.Log.Printf("слушаю TCP :%d", cfg.Port)
 
 	if cfg.Discovery {
-		d.disc, err = discovery.StartWithKeep(ctx, cfg.DiscoveryPort, discovery.Announcement{ID: d.ID.ID, Name: cfg.Name, Port: cfg.Port}, d.Log, d.peerOnLAN, d.isPeer)
+		disc, err := discovery.StartWithKeep(ctx, cfg.DiscoveryPort, discovery.Announcement{ID: d.ID.ID, Name: cfg.Name, Port: cfg.Port}, d.Log, d.peerOnLAN, d.isPeer)
 		if err != nil {
 			d.Log.Printf("обнаружение в LAN отключено: %v", err)
+		} else {
+			// Control-сокет уже отвечает: запись d.disc читается под d.mu.
+			d.mu.Lock()
+			d.disc = disc
+			d.mu.Unlock()
 		}
 	}
 
 	d.startWatch()
-	go (&http.Server{Handler: d.controlHandler()}).Serve(ctl)
 
 	d.syncPeers()
 	<-ctx.Done()
 	return nil
+}
+
+// watcherHandle — текущий наблюдатель папки: stop останавливает его,
+// done закрывается, когда его горутина вышла.
+type watcherHandle struct {
+	stop func()
+	done <-chan struct{}
+}
+
+// watchPaths создаёт наблюдателя папки; в тестах подменяется hook'ом.
+func (d *Daemon) watchPaths(ctx context.Context, emit func(folder.WatchBatch)) (func(), <-chan struct{}, error) {
+	if d.watchPathsHook != nil {
+		return d.watchPathsHook(ctx, emit)
+	}
+	return d.folder.WatchPaths(ctx, emit)
+}
+
+// restartWatcher пересоздаёт наблюдателя после потери событий с нарастающей
+// паузой между попытками (1 с → удвоение до 60 с). Каждая неудача
+// логируется; новый наблюдатель отдаётся в канал out, чтобы основной цикл
+// продолжал периодические полные сканы, пока идёт восстановление.
+func (d *Daemon) restartWatcher(ctx context.Context, out chan<- watcherHandle, emit func(folder.WatchBatch)) {
+	delay := watchRestartMinDelay
+	for ctx.Err() == nil {
+		stop, done, err := d.watchPaths(ctx, emit)
+		if err == nil {
+			select {
+			case out <- watcherHandle{stop: stop, done: done}:
+			case <-ctx.Done():
+				stop()
+			}
+			return
+		}
+		next := min(delay*2, watchRestartMaxDelay)
+		d.Log.Printf("не удалось восстановить watcher, повтор через %s: %v", next, err)
+		sleepCtx(ctx, delay)
+		delay = next
+	}
 }
 
 // watchLoop serializes incremental and periodic scans while retaining events received during a scan.
@@ -238,7 +309,7 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 	wake := make(chan struct{}, 1)
 	var q scanQueue
 	var qmu sync.Mutex
-	watchStop, watcherDone, err := d.folder.WatchPaths(ctx, func(b folder.WatchBatch) {
+	emit := func(b folder.WatchBatch) {
 		qmu.Lock()
 		q.merge(b)
 		qmu.Unlock()
@@ -246,14 +317,24 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 		case wake <- struct{}{}:
 		default:
 		}
-	})
+	}
+	watchStop, watcherDone, err := d.watchPaths(ctx, emit)
 	healthy := err == nil
 	if !healthy {
 		d.Log.Printf("watcher unavailable, periodic scans only: %v", err)
-	} else {
-		done := watcherDone
-		defer func() { watchStop(); <-done }()
 	}
+	// При выходе останавливаем текущий watcher (он мог быть заменён
+	// восстановлением) и дожидаемся его горутины.
+	defer func() {
+		if watchStop != nil {
+			watchStop()
+			<-watcherDone
+		}
+	}()
+	// Восстановленный watcher приходит из restartWatcher; пока его нет,
+	// цикл продолжает периодические полные сканы.
+	restarted := make(chan watcherHandle, 1)
+	restarting := false
 	var deadline scanDeadline
 	deadline.set(time.Now(), healthy)
 	flush := time.NewTicker(2 * time.Second)
@@ -282,11 +363,29 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 		case <-watcherDone:
 			timer.Stop()
 			healthy = false
-			watcherDone = nil
+			// Старый watcher мёртв (overflow fsnotify/FSEvents и т.п.):
+			// останавливаем его и просим полный скан, пока наблюдения нет.
+			if watchStop != nil {
+				watchStop()
+			}
+			watchStop, watcherDone = nil, nil
 			qmu.Lock()
 			q.merge(folder.WatchBatch{FullRequired: true, Generation: generation})
 			qmu.Unlock()
 			deadline.set(time.Now(), false)
+			if !restarting {
+				restarting = true
+				go d.restartWatcher(ctx, restarted, emit)
+			}
+		case w := <-restarted:
+			timer.Stop()
+			watchStop, watcherDone = w.stop, w.done
+			restarting = false
+			healthy = true
+			// Новый watcher тегирует события текущим поколением; выровняем
+			// generation-фенс полных сканов с ним.
+			generation = d.folder.ConfirmedGeneration()
+			deadline.set(time.Now(), true)
 		case <-timer.C:
 		}
 		if ctx.Err() != nil {
@@ -338,9 +437,14 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 				for _, p := range d.peers {
 					if p.cancel != nil {
 						p.cancel()
+						// Раннеры остановлены здесь, а не в syncPeers: пометим их
+						// сами, чтобы /status не показывал «connected/synced»
+						// мёртвых пиров.
+						p.set(func(s *PeerStatus) { s.Connected, s.Syncing, s.Progress, s.State = false, false, nil, StatePaused })
 					}
 				}
 				d.mu.Unlock()
+				d.changed()
 			}
 		} else {
 			retryAt = time.Time{}
@@ -384,13 +488,17 @@ func (d *Daemon) Paused() bool {
 func (d *Daemon) SetPaused(paused bool) error {
 	d.lifecycle.Lock()
 	defer d.lifecycle.Unlock()
-	d.mu.Lock()
-	d.cfg.Paused = paused
-	err := d.cfg.Save(d.Home)
-	d.mu.Unlock()
-	if err != nil {
+	// Сначала фиксируем решение на диске: при ошибке сохранения память
+	// демона и набор запущенных раннеров остаются в прежнем согласованном
+	// состоянии, а не в «полупаузе».
+	cfg := d.Config()
+	cfg.Paused = paused
+	if err := cfg.Save(d.Home); err != nil {
 		return err
 	}
+	d.mu.Lock()
+	d.cfg.Paused = paused
+	d.mu.Unlock()
 	if paused {
 		d.stopFolder()
 		d.startWatch()
@@ -517,12 +625,13 @@ func (p peerProgress) Done(fi folder.FileInfo, ev folder.Event, bytes int64) {
 // и в самом конце — через relay.
 func (d *Daemon) addrs(id string) []string {
 	var out []string
-	if d.disc != nil {
-		if a, ok := d.disc.Lookup(id); ok {
+	d.mu.Lock()
+	disc := d.disc // читаем под d.mu: Run может включать обнаружение параллельно
+	if disc != nil {
+		if a, ok := disc.Lookup(id); ok {
 			out = append(out, a)
 		}
 	}
-	d.mu.Lock()
 	if a, ok := d.learned[id]; ok {
 		out = append(out, a)
 	}
@@ -778,10 +887,15 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		}
 
 		// Вернулись домой: пир снова виден в LAN — уходим с relay на прямую связь.
-		if addr == transport.RelayHost && d.disc != nil {
-			if _, ok := d.disc.Lookup(id); ok {
-				d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
-				addr, attempt = "", 0
+		if addr == transport.RelayHost {
+			d.mu.Lock()
+			disc := d.disc // читаем под d.mu: Run может включать обнаружение параллельно
+			d.mu.Unlock()
+			if disc != nil {
+				if _, ok := disc.Lookup(id); ok {
+					d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
+					addr, attempt = "", 0
+				}
 			}
 		}
 	}
@@ -838,6 +952,9 @@ func (d *Daemon) Status() Status {
 	}
 	d.mu.Unlock()
 	sort.Slice(st.Peers, func(i, j int) bool { return st.Peers[i].Name < st.Peers[j].Name })
+	// Кандидаты идут из map'ов в случайном порядке; сортируем по ID, чтобы
+	// список в UI не прыгал и слоты трея мапились на одно устройство.
+	sort.SliceStable(st.Candidates, func(i, j int) bool { return st.Candidates[i].ID < st.Candidates[j].ID })
 	return st
 }
 
@@ -859,10 +976,15 @@ func (d *Daemon) Pair(id, name, addr string) error {
 	if id == d.ID.ID {
 		return errors.New("that is this device's own ID")
 	}
-	if name == "" && d.disc != nil {
-		for _, dev := range d.disc.Devices() {
-			if dev.ID == id {
-				name = dev.Name
+	if name == "" {
+		d.mu.Lock()
+		disc := d.disc // читаем под d.mu: Run может включать обнаружение параллельно
+		d.mu.Unlock()
+		if disc != nil {
+			for _, dev := range disc.Devices() {
+				if dev.ID == id {
+					name = dev.Name
+				}
 			}
 		}
 	}
@@ -931,12 +1053,20 @@ func (d *Daemon) Reload() error {
 	defer d.lifecycle.Unlock()
 	if cfg.Folder != d.Config().Folder {
 		d.stopFolder()
-		if err := d.folder.SetConfiguredRoot(cfg.Folder); err != nil && d.folder.Blocked() == nil {
-			return err
+		rootErr := d.folder.SetConfiguredRoot(cfg.Folder)
+		if rootErr == nil || d.folder.Blocked() != nil {
+			d.mu.Lock()
+			d.cfg.Folder = cfg.Folder
+			d.mu.Unlock()
 		}
-		d.mu.Lock()
-		d.cfg.Folder = cfg.Folder
-		d.mu.Unlock()
+		// Наблюдение и пиры перезапускаются при любом исходе: демон не должен
+		// оставаться «зомби» без watchLoop. Текстуально другой, но Abs-равный
+		// путь тоже проходит через эту ветку и получает свежий watcher.
+		d.startWatch()
+		if rootErr != nil && d.folder.Blocked() == nil {
+			d.syncPeersLocked()
+			return rootErr
+		}
 	}
 	// First add all new peers so a collector cannot omit them during reload.
 	existing := d.Config().Peers
@@ -1037,17 +1167,31 @@ func (d *Daemon) stopFolder() {
 	d.mu.Unlock()
 	d.workers.Wait()
 	d.folder.DrainApply()
-	if d.watchCancel != nil {
-		d.watchCancel()
-		<-d.watchDone
-		d.watchCancel = nil
+	// Поля watcher'а читаются и пишутся под d.mu: control-сокет отвечает
+	// до того, как Run запустит наблюдение, и SetPaused может опередить его.
+	d.mu.Lock()
+	cancel, done := d.watchCancel, d.watchDone
+	d.watchCancel, d.watchDone = nil, nil
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
 	}
 }
 func (d *Daemon) startWatch() {
+	d.mu.Lock()
+	if d.watchCancel != nil {
+		// Наблюдение уже запущено (например, ранним pause/resume через
+		// control-сокет) — второй watchLoop не нужен.
+		d.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(d.ctx)
+	done := make(chan struct{})
 	d.watchCancel = cancel
-	d.watchDone = make(chan struct{})
-	go func() { defer close(d.watchDone); d.watchLoop(ctx) }()
+	d.watchDone = done
+	d.mu.Unlock()
+	go func() { defer close(done); d.watchLoop(ctx) }()
 }
 func (d *Daemon) ConfirmFolder(token, action string) error {
 	d.lifecycle.Lock()

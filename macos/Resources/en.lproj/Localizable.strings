@@ -17,3 +17,7 @@
 "The index will be kept. Anything missing from this folder will be deleted from other devices." = "The index will be kept. Anything missing from this folder will be deleted from other devices.";
 
 "Update the other machine to the same sharedir version" = "Update the other machine to the same sharedir version";
+
+"Scan error" = "Scan error";
+"Scan error: %@" = "Scan error: %@";
+"The daemon is not starting. Details are in the log." = "The daemon is not starting. Details are in the log.";

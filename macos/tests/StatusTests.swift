@@ -12,7 +12,10 @@ enum StatusTests {
         try testOtherFailureIsNotTreatedAsStaleToken()
         try testBlockedFolderNeverAppearsSynced()
         try testIncompatible()
-        print("9 macOS status tests passed")
+        try testScanErrorTextIsAWarningNotABlock()
+        try testRecentEventIDsDisambiguateSameSecond()
+        try testSpawnPolicyBacksOffAndGivesUp()
+        print("12 macOS status tests passed")
     }
 
 
@@ -76,6 +79,45 @@ enum StatusTests {
         let phase = StatusLogic.phase(for: status, hasConfig: true, daemonStarting: false)
         try expect(phase != .synced, "blocked folder phase")
         try expect(StatusLogic.headlineKey(for: status) == "Folder sync stopped", "blocked folder headline")
+    }
+
+    static func testScanErrorTextIsAWarningNotABlock() throws {
+        let status = try decode(#"{"running":true,"scan_error":{"message":"read failed","path":"dir/file","time":"2026-11-04T12:00:00Z"},"peers":[{"id":"p1","name":"Peer","connected":true,"syncing":false,"state":"synced"}]}"#)
+        try expect(StatusLogic.scanErrorText(for: status) == "Scan error: read failed · dir/file", "scan error text with path")
+        try expect(StatusLogic.phase(for: status, hasConfig: true, daemonStarting: false) == .synced, "scan error is not a block")
+        try expect(StatusLogic.headlineKey(for: status) == nil, "scan error is not the headline")
+        let noScanError = try decode(#"{"running":true,"peers":[]}"#)
+        try expect(StatusLogic.scanErrorText(for: noScanError) == nil, "no scan error, no warning")
+        let noPath = try decode(#"{"running":true,"scan_error":{"message":"permission denied"}}"#)
+        try expect(StatusLogic.scanErrorText(for: noPath) == "Scan error: permission denied", "scan error text without path")
+        for language in ["en", "ru"] {
+            let text = try String(contentsOfFile: "macos/Resources/\(language).lproj/Localizable.strings", encoding: .utf8)
+            try expect(text.contains("\"Scan error: %@\" = "), "scan error translation \(language)")
+        }
+    }
+
+    static func testRecentEventIDsDisambiguateSameSecond() throws {
+        let json = #"{"running":true,"recent":[{"time":"2026-11-04T12:00:00Z","kind":"in","name":"a.txt","peer":"laptop","size":10},{"time":"2026-11-04T12:00:00Z","kind":"in","name":"a.txt","peer":"laptop","size":20}]}"#
+        let ids = try decode(json).recent.map(\.id)
+        try expect(ids.count == 2 && ids[0] != ids[1], "same-second events get distinct ids")
+        try expect(ids[0].hasSuffix("|in|a.txt") && !ids[0].hasSuffix("#2"), "first occurrence keeps the base id")
+        let decodedAgain = try decode(json)
+        try expect(decodedAgain.recent.map(\.id) == ids, "ids are stable across decodes")
+    }
+
+    static func testSpawnPolicyBacksOffAndGivesUp() throws {
+        var policy = SpawnPolicy()
+        var delays: [TimeInterval] = []
+        for _ in 0..<5 {
+            policy.noteSpawnFailure()
+            delays.append(policy.interval)
+        }
+        try expect(delays == [5, 10, 20, 40, 60], "backoff doubles from 5 s up to 60 s")
+        try expect(policy.gaveUp, "gives up after 5 failed spawns in a row")
+        policy.noteSpawnFailure()
+        try expect(policy.interval == 60, "interval stays capped")
+        policy.reset()
+        try expect(!policy.gaveUp && policy.failedSpawns == 0 && policy.interval == 5, "reset restores the initial state")
     }
 
     private static func blockedStatus() throws -> DaemonStatus {

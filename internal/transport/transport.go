@@ -42,6 +42,13 @@ const (
 	portHeader = "X-Sharedir-Port"
 )
 
+// indexHeaderTimeout ограничивает запрос индекса только фазой до получения
+// заголовков ответа (long-poll сервера может длиться до pollTimeout). Тело —
+// индекс до MaxIndexBytes на медленном канале или через relay — читается дольше
+// и не имеет общего дедлайна: его ограничивают progressBody (таймаут без
+// прогресса) и indexLimitReader. var — чтобы тесты укорачивали окно.
+var indexHeaderTimeout = pollTimeout + 20*time.Second
+
 type IndexResponse struct {
 	Seq               uint64            `json:"-"` // compatibility alias for callers; cursor is the wire field
 	Protocol          int               `json:"protocol"`
@@ -216,6 +223,12 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	if wait, err := time.ParseDuration(q.Get("wait") + "s"); err == nil && wait >= 0 && wait < timeout {
 		timeout = wait
 	}
+	// Folder == nil — папка ещё не открыта: как в ack, не паникуем, а честно
+	// отказываем, чтобы пир повторил позже.
+	if s.Folder == nil {
+		http.Error(w, "folder unavailable", 503)
+		return
+	}
 	generation := s.Folder.ConfirmedGeneration()
 	out, err := s.State.Index(r.Context(), q.Get("epoch"), since, timeout, q.Get("name"))
 	if !s.authorize(w, r) {
@@ -238,6 +251,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) file(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	// Folder == nil — папка ещё не открыта: отказ вместо паники, как в ack.
+	if s.Folder == nil {
+		http.Error(w, "folder unavailable", 503)
+		return
+	}
 	generation := s.Folder.ConfirmedGeneration()
 	fi, f, err := s.Folder.OpenVersion(q.Get("name"), q.Get("hash"))
 	if err != nil || s.Folder.CheckRead(generation) != nil {
@@ -357,6 +375,35 @@ func (t *helloTransport) CloseIdleConnections() {
 	}
 }
 func (t *helloTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.roundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusPreconditionRequired {
+		return resp, nil
+	}
+	// Сервер вытеснил hello-сессию (eviction fails closed) и требует свежий
+	// hello — это потеря сессии, а не несовместимость протокола. Повторяем
+	// hello и исходный запрос ровно один раз; повторная неудача обрабатывается
+	// вызывающим кодом как раньше.
+	if r.Body != nil {
+		if r.GetBody == nil {
+			return resp, nil // тело запроса не воспроизвести — отдаём ответ как есть
+		}
+		body, err := r.GetBody()
+		if err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		r = r.Clone(r.Context())
+		r.Body = body
+	}
+	resp.Body.Close()
+	return t.roundTrip(r)
+}
+
+// roundTrip выполняет hello-обмен и затем исходный запрос.
+func (t *helloTransport) roundTrip(r *http.Request) (*http.Response, error) {
 	helloCtx, cancel := context.WithTimeout(r.Context(), BodyIdleTimeout)
 	defer cancel()
 	h := r.Clone(helloCtx)
@@ -394,12 +441,12 @@ func (t *helloTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	r = r.Clone(r.Context())
-	if r.Header == nil {
-		r.Header = make(http.Header)
+	req := r.Clone(r.Context())
+	if req.Header == nil {
+		req.Header = make(http.Header)
 	}
-	r.Header.Set(ProtocolHeader, "2")
-	return t.base.RoundTrip(r)
+	req.Header.Set(ProtocolHeader, "2")
+	return t.base.RoundTrip(req)
 }
 
 func dialer(relayDial func(context.Context) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
@@ -461,9 +508,16 @@ func (c *Client) Index(ctx context.Context, addr string, since uint64) (*IndexRe
 
 // IndexSince preserves the peer epoch/cursor; name requests refresh only that record.
 func (c *Client) IndexSince(ctx context.Context, addr, epoch string, since uint64, name string) (*IndexResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, pollTimeout+20*time.Second)
+	// Дедлайн покрывает только ожидание заголовков. Отменённый ctx рвёт и тело
+	// ответа, поэтому таймер снимается сразу после c.get: дальше чтение тела
+	// ограничено только progressBody (30 с без прогресса) и лимитом
+	// indexLimitReader, без общего времени. При ошибке get отмена происходит
+	// как раньше — отложенным cancel().
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	timer := time.AfterFunc(indexHeaderTimeout, cancel)
 	resp, err := c.get(ctx, addr, "/index", url.Values{"since": {strconv.FormatUint(since, 10)}, "epoch": {epoch}, "name": {name}})
+	timer.Stop()
 	if err != nil {
 		return nil, err
 	}

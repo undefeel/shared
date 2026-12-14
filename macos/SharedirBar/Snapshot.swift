@@ -5,7 +5,9 @@ import SwiftUI
 enum Snapshot {
     @MainActor
     static func render(to url: URL) async {
-        let store = Store()
+        // manageDaemon: false — рендер не поднимает настоящего демона,
+        // только читает статус, если тот уже отвечает.
+        let store = Store(manageDaemon: false)
         try? await Task.sleep(for: .seconds(2))
         await store.poll()
         let env = ProcessInfo.processInfo.environment

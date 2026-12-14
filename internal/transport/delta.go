@@ -75,6 +75,11 @@ func (s *Server) delta(w http.ResponseWriter, r *http.Request) {
 		WriteProtocolIncompatible(w, r.Header.Get(ProtocolHeader))
 		return
 	}
+	// Folder == nil — папка ещё не открыта: отказ вместо паники, как в ack.
+	if s.Folder == nil {
+		http.Error(w, "folder unavailable", 503)
+		return
+	}
 	generation := s.Folder.ConfirmedGeneration()
 	unavailable := func() bool { return (s.Paused != nil && s.Paused()) || s.Folder.CheckRead(generation) != nil }
 	if unavailable() {

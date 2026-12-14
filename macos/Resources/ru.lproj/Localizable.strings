@@ -113,3 +113,8 @@
 "deleted" = "удалён";
 
 "Update the other machine to the same sharedir version" = "Обновите sharedir на другом компьютере до той же версии";
+
+/* Ошибка сканирования — предупреждение, не блок */
+"Scan error" = "Ошибка сканирования";
+"Scan error: %@" = "Ошибка сканирования: %@";
+"The daemon is not starting. Details are in the log." = "Демон не запускается. Подробности — в журнале.";

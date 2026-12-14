@@ -160,6 +160,7 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		trees = append(trees, tree)
 	}
 	if len(g.Entries) == 0 {
+		f.compactIdleLocked(0, 0)
 		return nil
 	}
 	if err := f.commitGroupLocked(g, trees, dirs, func() { f.files = batch.next; f.clock = batch.clock; f.notify() }, func() error {
@@ -176,6 +177,9 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		return err
 	}
 	// Prune empty parents only after captures and the durable group are settled.
+	// Группа уже опубликована: ошибки зачистки пустых каталогов минорны —
+	// логируем и не ретраим группу (каталог безвреден, его уберёт следующая
+	// уборка при повторном удалении в нём).
 	for _, e := range g.Entries {
 		if e.After == nil || !e.After.Deleted {
 			continue
@@ -186,15 +190,24 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 			}
 			parent, _, err := f.root.parent(dir, false)
 			if err != nil {
-				return err
+				if f.log != nil {
+					f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+				}
+				break
 			}
-			err = f.persistHooks.fsyncOnly(parent, "G5")
+			err = f.persistHooks.fsyncOnly(parent, "prune")
 			parent.Close()
 			if err != nil {
-				return err
+				if f.log != nil {
+					f.log.Printf("зачистка каталога %s отложена: %v", dir, err)
+				}
+				break
 			}
 		}
 	}
+	// Группа завершена, интент убран (или оставлен на повтор): проверяем
+	// порог размера/поколений журнала — момент «между группами».
+	f.compactIdleLocked(0, 0)
 	return nil
 }
 

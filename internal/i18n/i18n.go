@@ -23,14 +23,15 @@ func Lang() string {
 
 var ru = map[string]string{
 	// Состояния пира (коды из app.State*).
-	"searching":   "поиск",
-	"not_found":   "не найден в сети",
-	"offline":     "нет связи",
-	"syncing":     "синхронизация",
-	"synced":      "синхронизировано",
-	"retry":       "не удалось: %d, повтор",
-	"paused":      "пауза",
-	"peer_paused": "пир на паузе",
+	"searching":    "поиск",
+	"not_found":    "не найден в сети",
+	"offline":      "нет связи",
+	"syncing":      "синхронизация",
+	"synced":       "синхронизировано",
+	"retry":        "не удалось: %d, повтор",
+	"paused":       "пауза",
+	"peer_paused":  "пир на паузе",
+	"incompatible": "несовместим",
 
 	// Типы файлов.
 	"video":   "Видео",
@@ -52,6 +53,7 @@ var ru = map[string]string{
 	"Found, not paired (add: sharedir pair ID):": "Найдены, но не сопряжены (добавить: sharedir pair ID):",
 	"(incoming)":                                 "(входящее)",
 	"daemon is not running":                      "демон не запущен",
+	"daemon is not responding":                   "демон не отвечает",
 
 	// Ошибки управляющего API — их же переводит приложение macOS.
 	"invalid device ID":            "некорректный ID устройства",

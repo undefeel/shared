@@ -99,6 +99,52 @@ func TestIndexStreamingRejectsLimitAndMalformedRecords(t *testing.T) {
 	}
 }
 
+// Окно indexHeaderTimeout ограничивает только ожидание заголовков: сервер,
+// молчащий дольше окна, получает отмену запроса.
+func TestIndexHeaderTimeout(t *testing.T) {
+	old := indexHeaderTimeout
+	indexHeaderTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { indexHeaderTimeout = old })
+
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Second) // молчим дольше окна на заголовки
+		io.WriteString(w, `{}`)
+	}))
+	defer s.Close()
+	c, addr := clientFor(s)
+	start := time.Now()
+	if _, err := c.Index(context.Background(), addr, 0); err == nil {
+		t.Fatal("expected header timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 700*time.Millisecond {
+		t.Fatalf("client waited %v; header deadline did not fire", elapsed)
+	}
+}
+
+// Медленное тело (суммарно дольше окна на заголовки, но с прогрессом чаще
+// таймаута простоя) дочитывается целиком: общий дедлайн на чтение не действует.
+func TestIndexSlowBodyOutlivesHeaderDeadline(t *testing.T) {
+	old := indexHeaderTimeout
+	indexHeaderTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { indexHeaderTimeout = old })
+
+	body := `{"seq":7,"files":[]}`
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.(http.Flusher).Flush() // заголовки уходят сразу
+		for i := 0; i < len(body); i++ {
+			io.WriteString(w, body[i:i+1])
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond) // суммарно ~420 мс > 150 мс окна
+		}
+	}))
+	defer s.Close()
+	c := &Client{http: s.Client()}
+	out, err := c.Index(context.Background(), strings.TrimPrefix(s.URL, "https://"), 0)
+	requireNoError(t, err)
+	requireEqualf(t, out.Seq, 7, "seq=%d", out.Seq)
+}
+
 func TestIndexDoesNotCopyRawBody(t *testing.T) {
 	const nameSize, count = 4096, 5120
 	name := strings.Repeat("n", nameSize)

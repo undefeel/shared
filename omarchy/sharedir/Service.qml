@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import "Logic.js" as Logic
+import "Strings.js" as S
 
 // Состояние демона sharedir. Держит `sharedir watch`, который печатает
 // статус JSON-строкой при каждом изменении, и выполняет команды
@@ -10,6 +11,7 @@ Item {
   id: root
 
   property var settings: ({})
+  property string lang: "en"
 
   readonly property string binary: {
     var configured = settings && settings.binary ? String(settings.binary) : ""
@@ -19,6 +21,8 @@ Item {
   // Сменили путь в настройках — перезапускаем watch с новым бинарником.
   onBinaryChanged: {
     status = ({ running: false })
+    graceTimer.stop()
+    _watchFailures = 0
     watchProcess.running = false
     restartTimer.interval = 100
     restartTimer.restart()
@@ -50,6 +54,8 @@ Item {
   property string lastResult: ""
   property string folderAction: ""
   readonly property bool busy: controlProcess.running
+  // Сколько подряд раз оборвался watch — из этого растёт backoff рестартов.
+  property int _watchFailures: 0
 
   function apply(line) {
     var text = String(line || "").trim()
@@ -57,6 +63,13 @@ Item {
     var parsed = Logic.parseStatus(text)
     if (parsed) {
       status = parsed
+      // Поток восстановился: снимаем grace и сбрасываем backoff рестартов.
+      if (graceTimer.running) graceTimer.stop()
+      _watchFailures = 0
+      restartTimer.interval = 3000
+      // Снимаем только ошибку невалидного статуса — чужие ошибки
+      // ставятся и сбрасываются в run/confirmFolder.
+      lastError = Logic.statusErrorAfterParse(lastError)
       if (_desiredPaused !== -1 && paused === (_desiredPaused === 1)) _desiredPaused = -1
     } else {
       lastError = "sharedir: invalid status"
@@ -83,8 +96,14 @@ Item {
   }
 
   function setPaused(on) {
+    // Занятость проверяем ДО установки _desiredPaused: иначе переключатель
+    // показывает «Paused», хотя команда не ушла и синхронизация работает.
     // Resume does not lift a stopped folder: only reset/rebind confirmation does.
-    if (!on && folderError) return false
+    var decision = Logic.pauseDecision(status, controlProcess.running, on)
+    if (!decision.ok) {
+      if (decision.reason === "busy") lastError = S.t(lang, "Command not sent: control is busy")
+      return false
+    }
     _desiredPaused = on ? 1 : 0
     run([on ? "pause" : "resume"])
     return true
@@ -122,19 +141,28 @@ Item {
     running: true
     stdout: SplitParser { onRead: function(data) { root.apply(data) } }
     onExited: function(exitCode) {
-      // Бинарника нет или он упал — показываем «не запущен» и пробуем снова.
-      root.status = ({ running: false })
+      // Бинарника нет или поток оборвался. Статус сразу не сбрасываем:
+      // держим прошлое состояние ~5 с (grace), чтобы панель не мигала
+      // при коротком обрыве; перезапускаем с нарастающим backoff.
+      if (root.status.running === true) graceTimer.restart()
+      else root.status = ({ running: false })
+      restartTimer.interval = Logic.watchRestartDelay(root._watchFailures)
+      root._watchFailures += 1
       restartTimer.restart()
     }
+  }
+
+  // Кратковременный обрыв watch: статус остаётся прежним, пока таймер жив.
+  Timer {
+    id: graceTimer
+    interval: 5000
+    onTriggered: root.status = ({ running: false })
   }
 
   Timer {
     id: restartTimer
     interval: 3000
-    onTriggered: {
-      interval = 3000
-      watchProcess.running = true
-    }
+    onTriggered: watchProcess.running = true
   }
 
   Process {

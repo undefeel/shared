@@ -13,6 +13,10 @@ const (
 	peerPendingLimit = 10000
 	peerRetryMin     = 250 * time.Millisecond
 	peerRetryMax     = 30 * time.Second
+	// peerEvictAttempts — после стольких неудач запись выселяется из окна:
+	// перманентно фейлящаяся (битый хеш/имя из чужого индекса) не должна
+	// навсегда останавливать поллинг пира.
+	peerEvictAttempts = 10
 )
 
 type peerQueue struct {
@@ -151,6 +155,24 @@ func (q *peerQueue) due(peer string, now time.Time, limit int) []folder.FileInfo
 	return out
 }
 
+// completeEntry удаляет завершённую запись (применённую или выселенную) из
+// pending и ведёт учёт окна: окно закрывается, когда все его записи завершены.
+// Вызывается с удержанной mu.
+func (q *peerQueue) completeEntry(peer, epoch string) {
+	index, exists := q.indexes[peer]
+	if !exists || index.epoch != epoch || index.remaining <= 0 {
+		return
+	}
+	index.remaining--
+	if index.remaining == 0 {
+		index.boundary = index.windowEnd
+		if index.exhausted {
+			q.cursors[peer] = peerCursor{epoch: index.epoch, cursor: index.cursor}
+		}
+	}
+	q.indexes[peer] = index
+}
+
 func (q *peerQueue) failed(peer, epoch string, info folder.FileInfo, now time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -160,6 +182,14 @@ func (q *peerQueue) failed(peer, epoch string, info folder.FileInfo, now time.Ti
 		return
 	}
 	item.attempts++
+	if item.attempts >= peerEvictAttempts {
+		// Исчерпаны попытки: выселяем запись и закрываем окно как при успехе —
+		// поллинг возобновится, а запись вернётся из следующего окна, когда
+		// пир пришлёт её заново.
+		delete(q.pending, key)
+		q.completeEntry(peer, epoch)
+		return
+	}
 	item.next = now.Add(peerRetryDelay(item.attempts))
 	q.pending[key] = item
 }
@@ -191,17 +221,7 @@ func (q *peerQueue) applied(peer, epoch string, info folder.FileInfo) {
 	key := peerItemKey{peer, epoch, info.Name}
 	if item, ok := q.pending[key]; ok && samePeerVersion(item.info, info) {
 		delete(q.pending, key)
-		index, exists := q.indexes[peer]
-		if exists && index.epoch == epoch && index.remaining > 0 {
-			index.remaining--
-			if index.remaining == 0 {
-				index.boundary = index.windowEnd
-				if index.exhausted {
-					q.cursors[peer] = peerCursor{epoch: index.epoch, cursor: index.cursor}
-				}
-			}
-			q.indexes[peer] = index
-		}
+		q.completeEntry(peer, epoch)
 	}
 }
 func (q *peerQueue) cursor(peer string) (string, uint64, bool) {

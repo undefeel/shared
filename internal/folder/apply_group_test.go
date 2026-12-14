@@ -230,6 +230,49 @@ func TestApplyGroupRootReplacementBeforeIntent(t *testing.T) {
 	}
 }
 
+func TestApplyGroupPruneFailureIsMinor(t *testing.T) {
+	n := newNode(t, "A")
+	n.write(t, "d/x", "old", time.Unix(100, 0))
+	if err := n.f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	local, _, _ := n.f.Lookup("d/x")
+	del := FileInfo{Name: "d/x", Deleted: true, Version: local.Version.Copy()}
+	del.Version["B"]++
+	n.f.SetPersistenceProbe(PersistenceProbe{Fault: func(_, phase string, _, _ uint64) error {
+		// fsync каталога после удаления падает уже после публикации группы.
+		if phase == "prune" {
+			return errors.New("prune fsync fault")
+		}
+		return nil
+	}})
+	a, b := n.f.ApplyRemote(context.Background(), "B", []FileInfo{del}, nil, nil)
+	if a != 1 || b != 0 {
+		t.Fatalf("apply %d/%d: опубликованная группа ложно провалена", a, b)
+	}
+	if n.f.Blocked() != nil {
+		t.Fatalf("минорная ошибка зачистки заблокировала папку: %v", n.f.Blocked())
+	}
+	if _, err := os.Stat(n.f.intentPath()); !os.IsNotExist(err) {
+		t.Fatalf("интент остался: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(n.f.Root, "d", "x")); !os.IsNotExist(err) {
+		t.Fatalf("файл не удалён: %v", err)
+	}
+	// Пустой каталог убран, данные целы, повторное открытие работает.
+	if _, err := os.Stat(filepath.Join(n.f.Root, "d")); !os.IsNotExist(err) {
+		t.Fatalf("пустой каталог не убран: %v", err)
+	}
+	reopened, err := Open(n.f.Root, n.f.statePath, "A", n.f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if fi, _, ok := reopened.Lookup("d/x"); !ok || !fi.Deleted {
+		t.Fatalf("удаление не пережило переоткрытие: %+v", fi)
+	}
+}
+
 func TestApplyGroupRepeatsForecastIntoConflict(t *testing.T) {
 	n := applySeed(t)
 	r := incoming("new", Vector{"A": 1, "B": 1}, 200e9)

@@ -31,10 +31,15 @@ func cloneControl(c storeControl) storeControl {
 
 // appendControlLocked requires scanMu and saveMu. State is published by append
 // only after the log flush; callers must never retain mutable aliases.
+// A pending group intent is resolved first: a published group is cleaned up,
+// an unfinished one must not be overtaken.
 func (f *Folder) appendControlLocked(c storeControl, kind string) error {
 	s := f.store
 	if s == nil {
 		return ErrPeerState
+	}
+	if err := f.resolvePendingIntentLocked(); err != nil {
+		return err
 	}
 	frame := storeFrame{Kind: kind, PreviousGeneration: s.state.Generation, Generation: s.state.Generation + 1, Clock: s.state.Clock, Control: &c}
 	if _, err := rand.Read(frame.TxID[:]); err != nil {

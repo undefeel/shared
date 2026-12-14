@@ -152,6 +152,45 @@ func (f *Folder) LastScanError() *ScanError {
 	return &copy
 }
 
+// removeOrphanTmp удаляет временные файлы, оставшиеся после краха: только
+// регулярные файлы с префиксом tmpPrefix в дереве корня (staged-кандидаты,
+// загрузки, capture-копии). Вызывается после восстановления интентов — сами
+// интенты расставляют capture-файлы по местам раньше. Ошибки удаления
+// логируются и не ломают открытие: это мусор, который скан игнорирует.
+func (f *Folder) removeOrphanTmp() {
+	var walk func(dir string)
+	walk = func(dir string) {
+		d, err := f.root.openDir(dir, false)
+		if err != nil {
+			return
+		}
+		entries, err := d.ReadDir(-1)
+		d.Close()
+		if err != nil {
+			if f.log != nil {
+				f.log.Printf("очистка временных файлов в %s: %v", dir, err)
+			}
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if dir != "." {
+				name = dir + "/" + name
+			}
+			if entry.IsDir() {
+				walk(name)
+				continue
+			}
+			if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), tmpPrefix) {
+				if err = f.root.unlink(name, false); err != nil && f.log != nil {
+					f.log.Printf("удаление временного файла %s: %v", name, err)
+				}
+			}
+		}
+	}
+	walk(".")
+}
+
 func (f *Folder) Scan() error { return f.scanWith(f.rootScanIO()) }
 
 // scanWith builds a complete candidate before touching published files or clocks.
@@ -526,6 +565,12 @@ func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashC
 		return err
 	}
 	f.saveMu.Lock()
+	// Локальный скан фиксируется кадром мимо группового коммита: сначала
+	// обрабатываем оставшийся интент, чтобы не обгонять группу.
+	if err := f.resolvePendingIntentLocked(); err != nil {
+		f.saveMu.Unlock()
+		return err
+	}
 	f.mu.Lock()
 	next := make(map[string]*FileInfo, len(f.files)+len(found))
 	for k, v := range f.files {

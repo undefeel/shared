@@ -59,6 +59,11 @@ func TestBlockedFolderStatusAndLatch(t *testing.T) {
 	})
 	t.Run("RestartPreservesLatch", func(t *testing.T) {
 		token := d.folder.Blocked().Token
+		// watchLoop читает d.folder: останавливаем наблюдение перед заменой
+		// папки (SetPaused выше запускает watchLoop).
+		d.lifecycle.Lock()
+		d.stopFolder()
+		d.lifecycle.Unlock()
 		d.folder.Close()
 		f, err := folder.Open(d.Config().Folder, filepath.Join(d.Home, "index.json"), d.ID.Short(), d.Log)
 		requireNoError(t, err)

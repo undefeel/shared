@@ -77,6 +77,108 @@ func testV2HelloRequired(t *testing.T, f *folder.Folder) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func respondStatus(code int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: code,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// Вытеснение hello-сессии на сервере (428) — не несовместимость протокола:
+// клиент повторяет hello и исходный запрос один раз.
+func TestHelloRetriesAfterSessionEviction(t *testing.T) {
+	hellos, requests := 0, 0
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == ProtocolHelloPath {
+			hellos++
+			return respondStatus(200, `{"protocol":2,"storeEpoch":"store"}`), nil
+		}
+		requests++
+		if requests == 1 {
+			return respondStatus(http.StatusPreconditionRequired, "hello required"), nil
+		}
+		return respondStatus(200, `{}`), nil
+	})
+	req, err := http.NewRequest("GET", "https://peer/index", nil)
+	requireNoError(t, err)
+	resp, err := (&helloTransport{base: base}).RoundTrip(req)
+	requireNoError(t, err)
+	defer resp.Body.Close()
+	requireEqualf(t, resp.StatusCode, 200, "status=%d", resp.StatusCode)
+	requireEqualf(t, hellos, 2, "hellos=%d", hellos)
+	requireEqualf(t, requests, 2, "requests=%d", requests)
+}
+
+// Повтор 428 после повторного hello возвращается вызывающему коду как есть.
+func TestHelloRetryGivesUpAfterOneRetry(t *testing.T) {
+	hellos := 0
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == ProtocolHelloPath {
+			hellos++
+			return respondStatus(200, `{"protocol":2}`), nil
+		}
+		return respondStatus(http.StatusPreconditionRequired, "hello required"), nil
+	})
+	req, err := http.NewRequest("GET", "https://peer/index", nil)
+	requireNoError(t, err)
+	resp, err := (&helloTransport{base: base}).RoundTrip(req)
+	requireNoError(t, err)
+	defer resp.Body.Close()
+	requireEqualf(t, resp.StatusCode, http.StatusPreconditionRequired, "status=%d", resp.StatusCode)
+	requireEqualf(t, hellos, 2, "hellos=%d", hellos)
+}
+
+// Повтор воспроизводит тело исходного POST-запроса через GetBody.
+func TestHelloRetryReplaysRequestBody(t *testing.T) {
+	payload := `{"protocol":2,"items":[]}`
+	var bodies []string
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == ProtocolHelloPath {
+			return respondStatus(200, `{"protocol":2}`), nil
+		}
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if len(bodies) == 1 {
+			return respondStatus(http.StatusPreconditionRequired, "hello required"), nil
+		}
+		return respondStatus(200, ``), nil
+	})
+	req, err := http.NewRequest("POST", "https://peer/files", strings.NewReader(payload))
+	requireNoError(t, err)
+	resp, err := (&helloTransport{base: base}).RoundTrip(req)
+	requireNoError(t, err)
+	resp.Body.Close()
+	if len(bodies) != 2 || bodies[0] != payload || bodies[1] != payload {
+		t.Fatalf("replayed bodies = %q", bodies)
+	}
+}
+
+// Folder == nil (папка ещё не открыта): все хендлеры отказывают 503, а не паникуют.
+func TestServerNilFolderHandlersRefuse(t *testing.T) {
+	f, _ := fileFixture(t)
+	s := &Server{State: testState{f}} // Folder намеренно nil
+	h := readyHandler(s)
+	for _, tc := range []struct{ method, target, body string }{
+		{"GET", "/index", ""},
+		{"GET", "/file?name=a&hash=b", ""},
+		{"POST", "/files", `{"protocol":2,"items":[]}`},
+		{"POST", "/delta", "{}"},
+	} {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			r := v2Request(tc.method, tc.target, body)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			requireEqualf(t, w.Code, 503, "%s: %d %s", tc.target, w.Code, w.Body.String())
+		})
+	}
+}
+
 func TestV2GzipSingleFile(t *testing.T) {
 	f, _ := fileFixture(t)
 	plain := strings.Repeat("compressible text\n", 4096)

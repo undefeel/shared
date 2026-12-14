@@ -3,6 +3,7 @@ package folder
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -29,9 +30,6 @@ func recoveryFile(fi *FileInfo) *storeFile {
 // state and commit must come from verified replay; nil commit means no complete
 // frame for this TxID. No index publication or per-entry roll-forward occurs here.
 func (f *Folder) recoverGroup(g groupIntent, state storeSnapshot, commit *storeFrame) error {
-	ambiguous := func() error {
-		return &RootError{Code: "recovery_ambiguous", Message: "group recovery evidence differs", Token: captureToken()}
-	}
 	if err := g.validate(f.binding, f.confirmedGeneration); err != nil {
 		return err
 	}
@@ -39,6 +37,19 @@ func (f *Folder) recoverGroup(g groupIntent, state storeSnapshot, commit *storeF
 	err := f.guardRoot()
 	f.scanMu.Unlock()
 	if err != nil {
+		return err
+	}
+	return f.recoverGroupUnlocked(g, state, commit)
+}
+
+// recoverGroupUnlocked requires scanMu (root stability) and no mu/saveMu; the
+// caller has already guardRoot'ed. In-process rollback of an uncommitted group
+// reuses this path after a concurrent local write in the group window.
+func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit *storeFrame) error {
+	ambiguous := func() error {
+		return &RootError{Code: "recovery_ambiguous", Message: "group recovery evidence differs", Token: captureToken()}
+	}
+	if err := g.validate(f.binding, f.confirmedGeneration); err != nil {
 		return err
 	}
 	if state.StoreID != g.StoreID || state.Control.Binding != g.Binding || state.Control.ConfirmedGeneration != g.ConfirmedGeneration {
@@ -252,4 +263,80 @@ func (f *Folder) writeGroupRecovery(g groupIntent) error {
 		return err
 	}
 	return f.syncIntentDir()
+}
+
+// findGroupFrame ищет кадр группы в журнале. nil означает «кадра нет»:
+// группа не опубликована. Требует scanMu (журнал добротен и не меняется).
+func (f *Folder) findGroupFrame(g groupIntent) (*storeFrame, error) {
+	log, err := os.Open(f.store.log.Name())
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	if _, err = log.Seek(logHeaderSize, io.SeekStart); err != nil {
+		return nil, err
+	}
+	for {
+		frame, e := decodeFrame(log)
+		if e == io.EOF {
+			return nil, nil
+		}
+		if e != nil {
+			return nil, e
+		}
+		if frame.TxID == g.TxID && frame.Kind == "Commit" && frame.Generation == g.Generation {
+			c := frame
+			return &c, nil
+		}
+	}
+}
+
+// resolvePendingIntentLocked требует scanMu (плюс saveMu, если он уже захвачен
+// вызывающим) и отсутствие mu. Кадры, пишущиеся мимо группового коммита, сначала
+// обязаны обработать оставшийся intent.json: группа уже опубликована (кадр в
+// журнале, поколение догнано) — зачищаем интент повтором cleanupGroup и
+// продолжаем; группа не завершена — возвращаем ошибку и не обгоняем её.
+func (f *Folder) resolvePendingIntentLocked() error {
+	if f.store == nil {
+		return nil
+	}
+	data, err := os.ReadFile(f.intentPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var header struct{ Schema uint32 }
+	if err = json.Unmarshal(data, &header); err != nil {
+		return err
+	}
+	if header.Schema == 0 {
+		// Однофайловый legacy-интент: восстановление только при старте.
+		return fmt.Errorf("pending intent requires recovery")
+	}
+	var g groupIntent
+	if err = json.Unmarshal(data, &g); err != nil {
+		return err
+	}
+	if err = g.validate(f.binding, f.confirmedGeneration); err != nil {
+		return fmt.Errorf("pending intent requires recovery: %w", err)
+	}
+	if g.StoreID != f.store.state.StoreID || g.Generation > f.store.state.Generation {
+		return fmt.Errorf("pending group intent requires recovery")
+	}
+	commit, err := f.findGroupFrame(g)
+	if err != nil {
+		return err
+	}
+	if commit == nil {
+		return fmt.Errorf("pending group intent requires recovery")
+	}
+	// Группа опубликована, интент остался после сбоя зачистки (G5).
+	// Повторяем ту же зачистку; при повторном сбое возвращаем ошибку —
+	// кадр не пишется, следующая попытка отложится до разбора интента.
+	if err = f.cleanupGroup(&g); err != nil {
+		return fmt.Errorf("group cleanup retry: %w", err)
+	}
+	return nil
 }

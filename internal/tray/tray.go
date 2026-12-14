@@ -98,12 +98,14 @@ func onReady(d *app.Daemon) {
 	}
 
 	updates := make(chan struct{}, 1)
-	d.OnChange = func() {
+	// Сеттер, а не присваивание поля: трей ставит обработчик после старта
+	// Run, чтение в changed() синхронизовано под d.mu.
+	d.SetOnChange(func() {
 		select {
 		case updates <- struct{}{}:
 		default:
 		}
-	}
+	})
 	go func() {
 		tick := time.NewTicker(5 * time.Second)
 		for {

@@ -48,6 +48,27 @@ function confirmArgv(binary, status, action) {
   return [String(binary), "folder-confirm", "--action", action, "--token", error.token]
 }
 
+// Можно ли сейчас отправить pause/resume. false, если control занят — команду
+// отбрасываем, не трогая оптимистичный флаг паузы, — или если resume
+// пытается поднять остановленную папку (это делает только reset/rebind).
+function pauseDecision(status, controlBusy, pause) {
+  if (controlBusy) return { ok: false, reason: "busy" }
+  if (!pause && folderError(status)) return { ok: false, reason: "blocked" }
+  return { ok: true, reason: "" }
+}
+
+// Задержка перед перезапуском watch после обрыва: 3 с → удвоение до 60 с.
+function watchRestartDelay(failures) {
+  var delay = 3000 * Math.pow(2, Math.max(0, failures))
+  return Math.min(60000, delay)
+}
+
+// Ошибку невалидного статуса снимает только успешный парс; чужие ошибки
+// (их ставят и сбрасывают run/confirmFolder) не трогаем.
+function statusErrorAfterParse(currentError) {
+  return currentError === "sharedir: invalid status" ? "" : currentError
+}
+
 function cliResult(status, operation, exitCode, stderr) {
   var failed = exitCode !== 0
   var message = String(stderr || "Command failed")

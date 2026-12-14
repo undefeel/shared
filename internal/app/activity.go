@@ -49,7 +49,11 @@ func loadActivity(path string) *activity {
 		var f activityFile
 		if json.Unmarshal(data, &f) == nil {
 			for _, d := range f.Days {
-				a.days[d.Date] = d
+				// Битный activity.json может содержать null в "days" —
+				// пропускаем, чтобы не уронить демон при flush.
+				if d != nil {
+					a.days[d.Date] = d
+				}
 			}
 			a.recent = f.Recent
 		}
@@ -113,6 +117,9 @@ func (a *activity) flush() {
 		if date < cutoff {
 			delete(a.days, date)
 			continue
+		}
+		if d == nil {
+			continue // битая запись не должна ронять демон
 		}
 		dayCopy := *d
 		f.Days = append(f.Days, &dayCopy)

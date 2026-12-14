@@ -89,6 +89,7 @@ Panel {
   Service {
     id: sync
     settings: root.settings
+    lang: root.lang
   }
 
   IpcHandler {
@@ -96,7 +97,7 @@ Panel {
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function pause(): string { sync.setPaused(true); return "ok" }
+    function pause(): string { return sync.setPaused(true) ? "ok" : "busy" }
     function resume(): string { return sync.setPaused(false) ? "ok" : "blocked" }
     function status(): string { return root.phase }
   }
@@ -585,7 +586,7 @@ Panel {
         }
         Caption {
           Layout.fillWidth: true
-          text: (cand.candidate.addr ? cand.candidate.addr.replace(/:\d+$/, "") + " · " : "") + S.prettyId(cand.candidate.id).slice(0, 9)
+          text: (cand.candidate.addr ? S.host(cand.candidate.addr) + " · " : "") + S.prettyId(cand.candidate.id).slice(0, 9)
         }
       }
       Button {

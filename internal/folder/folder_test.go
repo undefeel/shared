@@ -177,6 +177,58 @@ func TestSyncLifecycle(t *testing.T) {
 	}
 }
 
+func TestOpenRemovesOrphanTmp(t *testing.T) {
+	n := newNode(t, "A")
+	f := n.f
+	n.write(t, "keep", "keep", time.Unix(100, 0))
+	n.write(t, "d/real", "real", time.Unix(100, 0))
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	// Симуляция краха: временные файлы, оставшиеся в дереве корня.
+	orphans := []string{
+		filepath.Join(f.Root, tmpPrefix+"orphan"),
+		filepath.Join(f.Root, tmpPrefix+"capture-deadbeef"),
+		filepath.Join(f.Root, "d", tmpPrefix+"staged-orphan"),
+	}
+	for _, p := range orphans {
+		if err := os.WriteFile(p, []byte("crash"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Каталог с префиксом и чужие файлы не трогаем.
+	if err := os.Mkdir(filepath.Join(f.Root, tmpPrefix+"dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.Root, tmpPrefix+"dir", "inner"), []byte("dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.Root, "not-tmp"), []byte("user"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f.Root, f.statePath, "A", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, p := range orphans {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("сирота %s не удалён: %v", p, err)
+		}
+	}
+	for _, p := range []string{filepath.Join(f.Root, "keep"), filepath.Join(f.Root, "d", "real"), filepath.Join(f.Root, "not-tmp"), filepath.Join(f.Root, tmpPrefix+"dir", "inner")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("посторонний файл удалён: %s %v", p, err)
+		}
+	}
+	if err := reopened.Scan(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRejectsBadPaths(t *testing.T) {
 	for _, p := range []string{"../x", "/etc/passwd", "a/../../x", "a\\b", "", "./a"} {
 		if validName(p) {

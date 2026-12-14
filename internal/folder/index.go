@@ -251,6 +251,9 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		err = f.recoverApplyIntent()
 	}
 	if err == nil && f.root != nil {
+		// Восстановление интентов закончено: оставшиеся после краха
+		// временные файлы — мусор, убираем до первого скана.
+		f.removeOrphanTmp()
 		var rules []string
 		rules, err = readIgnore(f.rootScanIO(), f.root)
 		if err == nil {

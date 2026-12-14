@@ -34,6 +34,10 @@ const (
 	maxPreAuth      = 1024
 )
 
+// tunnelAckTimeout — write-deadline для финальных подтверждений туннеля
+// (тот же порядок величины, что у control.send). var — чтобы тесты укорачивали окно.
+var tunnelAckTimeout = 10 * time.Second
+
 // Server — сам relay. Ничего не хранит на диске, кроме своего ключа:
 // только таблица «ID устройства → его управляющий канал» в памяти.
 type Server struct {
@@ -139,6 +143,11 @@ func (s *Server) tlsConfig() *tls.Config {
 }
 
 func (s *Server) Serve(ln net.Listener) error {
+	if s.Token == "" {
+		// Пустой токен сделал бы relay общедоступным: ConstantTimeCompare
+		// считает пустые строки совпавшими.
+		return errors.New("relay token is empty")
+	}
 	s.mu.Lock()
 	s.listeners = map[string]*control{}
 	s.pending = map[string]*pendingConn{}
@@ -261,7 +270,7 @@ func (s *Server) serveListen(conn *tls.Conn, id string) {
 	}
 }
 
-func (s *Server) serveConnect(conn *tls.Conn, from, to string) bool {
+func (s *Server) serveConnect(conn net.Conn, from, to string) bool {
 	to, err := identity.Normalize(to)
 	if err != nil {
 		writeJSON(conn, Message{Error: "invalid device ID"})
@@ -308,7 +317,7 @@ func (s *Server) serveConnect(conn *tls.Conn, from, to string) bool {
 		writeJSON(conn, Message{Error: "too many tunnels"})
 		return false
 	}
-	if writeJSON(peer, Message{OK: true}) != nil || writeJSON(conn, Message{OK: true}) != nil {
+	if !s.confirmTunnel(peer, conn) {
 		peer.Close()
 		s.releaseTunnel(from)
 		return false
@@ -317,6 +326,23 @@ func (s *Server) serveConnect(conn *tls.Conn, from, to string) bool {
 		defer s.releaseTunnel(from)
 		pipe(conn, peer)
 	}()
+	return true
+}
+
+// confirmTunnel шлёт финальные OK обеим сторонам туннеля с write-deadline
+// (по образцу control.send): зависший читатель не должен навсегда блокировать
+// горутину connect, зарезервированный слот туннеля и expirePending.
+func (s *Server) confirmTunnel(peer, conn net.Conn) bool {
+	deadline := time.Now().Add(tunnelAckTimeout)
+	peer.SetWriteDeadline(deadline)
+	conn.SetWriteDeadline(deadline)
+	if writeJSON(peer, Message{OK: true}) != nil || writeJSON(conn, Message{OK: true}) != nil {
+		return false
+	}
+	// pipe своих write-deadline не ставит: снимаем наши, иначе записи
+	// туннеля упадут через tunnelAckTimeout после старта передачи.
+	peer.SetWriteDeadline(time.Time{})
+	conn.SetWriteDeadline(time.Time{})
 	return true
 }
 

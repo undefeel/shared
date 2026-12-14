@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -190,6 +192,80 @@ func TestGroupCommitCleanupRetry(t *testing.T) {
 	}
 	if _, err = os.Stat(f.intentPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("cleanup retry failed", err)
+	}
+}
+
+func TestControlAppendCleansCommittedGroupIntent(t *testing.T) {
+	n := applySeed(t)
+	f := n.f
+	r := incoming("new", Vector{"A": 1, "B": 1}, 200e9)
+	// Транзиентный сбой зачистки после публикации группы: первый
+	// «intent-dir» — это G2, второй — сбойная зачистка G5.
+	var intentDir atomic.Int32
+	f.SetPersistenceProbe(PersistenceProbe{Fault: func(_, phase string, _, _ uint64) error {
+		if phase == "intent-dir" && intentDir.Add(1) == 2 {
+			return errors.New("transient cleanup fsync")
+		}
+		return nil
+	}})
+	if a, failed := f.ApplyRemote(context.Background(), "B", []FileInfo{r}, bodyFetch("new"), nil); a != 1 || failed != 0 {
+		t.Fatalf("apply %d/%d", a, failed)
+	}
+	if f.Blocked() != nil {
+		t.Fatalf("сбой зачистки заблокировал папку: %v", f.Blocked())
+	}
+	if _, err := os.Stat(f.intentPath()); err != nil {
+		t.Fatal("интент не воссоздан после сбоя зачистки:", err)
+	}
+	base := f.store.state.Generation
+	// Кадр мимо группы (SetPeers): интент опубликованной группы зачищается
+	// повтором cleanupGroup, контрольный кадр не обгоняет журнал.
+	if err := f.SetPeers([]string{"P"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.intentPath()); !os.IsNotExist(err) {
+		t.Fatalf("интент не зачищен: %v", err)
+	}
+	if f.store.state.Generation != base+1 {
+		t.Fatalf("контрольный кадр не записан: %d -> %d", base, f.store.state.Generation)
+	}
+	// Новая группа проходит без «pending intent requires recovery».
+	r2 := incoming("newer", Vector{"A": 1, "B": 2}, 200e9)
+	if a, failed := f.ApplyRemote(context.Background(), "B", []FileInfo{r2}, bodyFetch("newer"), nil); a != 1 || failed != 0 {
+		t.Fatalf("вторая группа %d/%d", a, failed)
+	}
+	if f.Blocked() != nil {
+		t.Fatalf("папка заблокирована: %v", f.Blocked())
+	}
+	assertBody(t, n, "newer")
+	// Повторное открытие store работает.
+	reopened, err := Open(f.Root, f.statePath, "A", f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if fi, _, ok := reopened.Lookup("x"); !ok || fi.Hash != r2.Hash {
+		t.Fatalf("повторное открытие потеряло запись: %+v", fi)
+	}
+}
+
+func TestControlAppendDoesNotOvertakeUncommittedIntent(t *testing.T) {
+	f, g, trees, dirs := groupCommitFixture(t)
+	base := f.store.state.Generation
+	fault := errors.New("mutate fault")
+	trees[1].mutate = func() error { return fault }
+	if err := runGroupCommit(f, g, trees, dirs, func() {}); !errors.Is(err, fault) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.intentPath()); err != nil {
+		t.Fatal("интент незавершённой группы потерян:", err)
+	}
+	// Незавершённая группа: контрольный кадр не пишется, поколение не растёт.
+	if err := f.SetPeers([]string{"P"}); err == nil {
+		t.Fatal("кадр обогнал незавершённую группу")
+	}
+	if f.store.state.Generation != base {
+		t.Fatalf("поколение обогнало группу: %d -> %d", base, f.store.state.Generation)
 	}
 }
 

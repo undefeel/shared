@@ -1,6 +1,5 @@
 [Unit]
 Description=sharedir relay
-Documentation=https://github.com/undefeel/shared#relay-синхронизация-через-интернет
 After=network-online.target
 Wants=network-online.target
 

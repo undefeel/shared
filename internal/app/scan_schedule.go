@@ -10,7 +10,12 @@ const (
 	watchHealthyInterval  = 12 * time.Minute
 	watchFallbackInterval = time.Minute
 	maxWatchPaths         = 10000
+	watchRestartMaxDelay  = 60 * time.Second
 )
+
+// watchRestartMinDelay — стартовая пауза между попытками восстановить watcher
+// после потери событий; переменная, чтобы тесты её уменьшали.
+var watchRestartMinDelay = time.Second
 
 // scanQueue coalesces watcher callbacks without ever blocking the watcher.
 // Once the path bound is exceeded, a full scan subsumes the entire queue.

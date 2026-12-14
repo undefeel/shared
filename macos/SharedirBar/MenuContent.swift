@@ -56,6 +56,10 @@ struct MenuContent: View {
                 case .activity:
                     ActivityView()
                 }
+                if let warning = StatusLogic.scanErrorText(for: store.status) {
+                    MenuDivider()
+                    scanWarning(warning)
+                }
                 }
             }
             if let err = store.lastError {
@@ -202,6 +206,24 @@ struct MenuContent: View {
     }
 
     // MARK: Папка
+
+    /// Предупреждение об ошибке сканирования — не блок и не ошибка папки:
+    /// синхронизация жива, просто локальные изменения не уходят, пока
+    /// ошибка не устранится. По образцу строки статуса у Omarchy-виджета.
+    private func scanWarning(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.orange)
+                .padding(.top, 2)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(secondaryColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
 
     private var folderRow: some View {
         MenuRow(action: store.openFolder) {

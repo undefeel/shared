@@ -94,8 +94,11 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 		return err
 	} // Size limit before intent.
 	intentStarted := false
+	// rolledBack marks a group undone in-process (local write raced the group
+	// window): no latch, a retryable error goes back to the coordinator.
+	rolledBack := false
 	defer func() {
-		if err != nil && (intentStarted || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && err != errLocalChanged)) {
+		if err != nil && !rolledBack && (intentStarted || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && err != errLocalChanged)) {
 			f.mu.Lock()
 			if f.blocked == nil {
 				f.blocked = &RootError{Code: "commit_failed", Message: err.Error(), Token: captureToken()}
@@ -146,6 +149,20 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	}
 	for _, t := range trees {
 		if err = t.mutate(); err != nil {
+			// Локальная правка или создание файла в окно группы: группа ещё не
+			// закоммичена, откатываем её тем же механизмом, что и restart-recovery
+			// для незакоммиченной группы, и возвращаем повторяемую ошибку.
+			// Локальный файл опубликует следующий скан, конфликт разрешат векторы.
+			if intentStarted && (err == errLocalChanged || errors.Is(err, os.ErrExist)) {
+				if rbErr := f.recoverGroupUnlocked(g, f.store.state, nil); rbErr != nil {
+					// Откат не удался: состояние неопределённо, оставляем интент
+					// для restart-recovery и блокируем папку как прежде.
+					err = fmt.Errorf("group rollback after %v: %w", err, rbErr)
+					return err
+				}
+				rolledBack = true
+				return errLocalChanged
+			}
 			return err
 		}
 		dirs = append(dirs, t.dirs...)

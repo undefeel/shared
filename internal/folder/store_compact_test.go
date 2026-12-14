@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func compactFixture(t *testing.T) (*indexStore, storeSnapshot, []byte) {
@@ -157,5 +158,75 @@ func TestCompactionThresholdAndIntent(t *testing.T) {
 	b, err := os.ReadFile(s.log.Name())
 	if err != nil || !bytes.Equal(b, old) {
 		t.Fatal("log changed with pending intent")
+	}
+}
+
+// Компакция подключена к обычному потоку: после ≥4096 поколений обычных
+// коммитов журнал сжимается на покое (скан), без прямого вызова compact().
+func TestCompactionRunsAtScanIdle(t *testing.T) {
+	n := newNode(t, "A")
+	f := n.f
+	n.write(t, "x", "old", time.Unix(100, 0))
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4100; i++ {
+		// Обычный коммит локального скана: каждая правка записи — кадр в журнал.
+		f.mu.Lock()
+		fi := *f.files["x"]
+		fi.ModTime += int64(i + 1)
+		f.files["x"] = &fi
+		f.mu.Unlock()
+		if err := f.save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stateDir := filepath.Dir(f.statePath)
+	logPath := filepath.Join(stateDir, "index.log")
+	before, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation := f.store.state.Generation
+	if needed, err := f.store.needsCompaction(0, 0); err != nil || !needed {
+		t.Fatalf("порог не достигнут: %v %v", needed, err)
+	}
+	// Скан в состоянии покоя запускает компакцию.
+	if err = f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	generation = f.store.state.Generation
+	after, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) >= len(before) || len(after) != logHeaderSize {
+		t.Fatalf("журнал не сжался: %d -> %d", len(before), len(after))
+	}
+	b, err := os.ReadFile(filepath.Join(stateDir, "index.snapshot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := decodeSnapshot(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Generation != generation {
+		t.Fatalf("снимок не догнал состояние: %d != %d", snap.Generation, generation)
+	}
+	if needed, err := f.store.needsCompaction(0, 0); err != nil || needed {
+		t.Fatalf("повторная компакция на покое: %v %v", needed, err)
+	}
+	// Журнал остаётся рабочим: запись и переоткрытие целы.
+	if err = f.save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f.Root, f.statePath, "A", f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if fi, _, ok := reopened.Lookup("x"); !ok || fi.Deleted {
+		t.Fatalf("компакция потеряла запись: %+v", fi)
 	}
 }

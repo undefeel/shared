@@ -161,6 +161,11 @@ func (f *Folder) scanStaged(ctx context.Context, generation uint64, checkGenerat
 	if err = f.commitScan(candidate, patterns, cache, false); err != nil {
 		return err
 	}
+	// Скан завершён и папка в покое: проверяем порог журнала (scanMu уже
+	// захвачен, saveMu берём здесь на время проверки).
+	f.saveMu.Lock()
+	f.compactIdleLocked(0, 0)
+	f.saveMu.Unlock()
 	present := make(map[string]struct{}, len(candidate))
 	for name := range candidate {
 		present[name] = struct{}{}

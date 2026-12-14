@@ -4,7 +4,7 @@ import { test } from 'node:test'
 
 const source = readFileSync(new URL('../Logic.js', import.meta.url), 'utf8')
   .replace(/^\.pragma library\s*/, '')
-const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult }`)()
+const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult, pauseDecision, watchRestartDelay, statusErrorAfterParse }`)()
 
 const oldFixture = '{"running":true,"paused":false,"peers":[]}'
 const blockedFixture = JSON.stringify({
@@ -100,7 +100,49 @@ test('resume CLI success does not clear the root block from current status', () 
 })
 
 const stringsSource = readFileSync(new URL('../Strings.js', import.meta.url), 'utf8').replace(/^\.pragma library\s*/, '')
-const strings = new Function(stringsSource + '\nreturn { t, peerCaption, peerBadge }')()
+const strings = new Function(stringsSource + '\nreturn { t, peerCaption, peerBadge, peerLink, host }')()
+
+test('pause is refused while a control command is already running', () => {
+  const status = logic.parseStatus(oldFixture)
+  const decision = logic.pauseDecision(status, true, true)
+  assert.equal(decision.ok, false)
+  assert.equal(decision.reason, 'busy')
+  const free = logic.pauseDecision(status, false, true)
+  assert.equal(free.ok, true)
+  assert.equal(free.reason, '')
+})
+
+test('resume cannot lift a blocked folder and reports the blocked reason', () => {
+  const status = logic.parseStatus(blockedFixture)
+  const decision = logic.pauseDecision(status, false, false)
+  assert.equal(decision.ok, false)
+  assert.equal(decision.reason, 'blocked')
+  // pause поверх блока допустим: снять паузу — нельзя.
+  assert.equal(logic.pauseDecision(status, false, true).ok, true)
+})
+
+test('watch restart delay backs off exponentially and caps at 60 seconds', () => {
+  assert.equal(logic.watchRestartDelay(0), 3000)
+  assert.equal(logic.watchRestartDelay(1), 6000)
+  assert.equal(logic.watchRestartDelay(3), 24000)
+  assert.equal(logic.watchRestartDelay(4), 48000)
+  assert.equal(logic.watchRestartDelay(5), 60000)
+  assert.equal(logic.watchRestartDelay(9), 60000)
+})
+
+test('only the invalid-status error clears on a good parse; others survive', () => {
+  assert.equal(logic.statusErrorAfterParse('sharedir: invalid status'), '')
+  assert.equal(logic.statusErrorAfterParse('sharedir: pair: no such paired device'), 'sharedir: pair: no such paired device')
+  assert.equal(logic.statusErrorAfterParse(''), '')
+})
+
+test('peer and candidate hosts drop the port and IPv6 brackets alike', () => {
+  assert.equal(strings.host('192.168.0.17:22100'), '192.168.0.17')
+  assert.equal(strings.host('[fe80::1]:22100'), 'fe80::1')
+  assert.equal(strings.host('relay'), 'relay')
+  const peer = { connected: true, addr: '[fe80::1]:22100' }
+  assert.equal(strings.peerLink('en', peer), 'direct · fe80::1')
+})
 
 test('v1 incompatible status cannot appear synced; root and pause win', () => {
   const status = logic.parseStatus(JSON.stringify({
