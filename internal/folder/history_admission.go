@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 )
@@ -15,6 +14,8 @@ import (
 // with no history version demand. When history inventory exists, the normal
 // scan/save boundary must validate it before admission.
 func (f *Folder) reservePhysicalOnlyHistory(ctx context.Context, policy *historyPolicyState, downloadBytes int64) (*historyReservationReceipt, bool, error) {
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, true, historyError(HistoryUnavailable, "history reservation was canceled", err)
 	}
@@ -25,71 +26,50 @@ func (f *Folder) reservePhysicalOnlyHistory(ctx context.Context, policy *history
 	if err = f.CheckRead(key.generation); err != nil {
 		return nil, true, historyReadError(err)
 	}
-	rootPath, err := filepath.Abs(f.Root)
-	if err != nil {
-		return nil, true, f.historyPolicyFailure(policy, err)
-	}
-	if rootPath != key.binding.Path {
-		return nil, true, f.historyPolicyFailure(policy, errors.New("configured root path changed"))
-	}
-	root, err := openRootFS(rootPath)
-	if err != nil {
-		return nil, true, f.historyPolicyFailure(policy, err)
-	}
-	closeRoot := func() error { return root.Close() }
-	binding, err := bindingOf(root, rootPath)
-	if err != nil {
-		_ = closeRoot()
-		return nil, true, f.historyPolicyFailure(policy, err)
-	}
-	if binding != key.binding {
-		_ = closeRoot()
-		return nil, true, f.historyPolicyFailure(policy, errors.New("root binding changed during history admission"))
-	}
-	existingHistory, err := root.openDir(historyDir, false)
-	if err == nil {
-		closeErr := errors.Join(existingHistory.Close(), closeRoot())
-		if closeErr != nil {
-			return nil, true, f.historyPolicyFailure(policy, closeErr)
-		}
+	if !policy.hasVerifiedNoHistoryDirectory(key) || len(f.pendingHistorySettlements) != 0 {
 		return nil, false, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		_ = closeRoot()
-		return nil, true, f.historyPolicyFailure(policy, err)
-	}
-	rootEntries, err := root.openDir(".", false)
-	if err != nil {
-		_ = closeRoot()
-		return nil, true, f.historyPolicyFailure(policy, err)
-	}
-	entries, readErr := rootEntries.ReadDir(-1)
-	closeErr := rootEntries.Close()
-	if readErr != nil || closeErr != nil {
-		closeErr = errors.Join(closeErr, closeRoot())
-		return nil, true, f.historyPolicyFailure(policy, errors.Join(readErr, closeErr))
-	}
-	for _, entry := range entries {
-		if entry.Name() != historyDir && strings.EqualFold(entry.Name(), historyDir) {
-			_ = closeRoot()
-			return nil, true, f.historyPolicyFailure(policy, historyCollision("root contains a case-insensitive alias of reserved %s", historyDir))
-		}
-	}
 	if err = f.pendingHistoryIntentLocked(); err != nil {
-		_ = closeRoot()
 		return nil, true, f.historyPolicyFailure(policy, err)
 	}
 	if err = ctx.Err(); err != nil {
-		_ = closeRoot()
 		return nil, true, historyError(HistoryUnavailable, "history reservation was canceled", err)
 	}
-	volume, err := policy.volumeForRoot(root.root)
-	if err != nil {
-		_ = closeRoot()
-		return nil, true, f.historyPolicyFailure(policy, err)
+
+	f.mu.Lock()
+	root, binding, generation, blocked := f.root, f.binding, f.confirmedGeneration, f.blocked
+	var volumeRoot *os.File
+	var duplicateErr error
+	if root != nil && root.root != nil {
+		var fd int
+		fd, duplicateErr = unix.Dup(int(root.root.Fd()))
+		if duplicateErr == nil {
+			volumeRoot = os.NewFile(uintptr(fd), "pinned-root-history-admission")
+		}
 	}
-	if err = closeRoot(); err != nil {
-		return nil, true, f.historyPolicyFailure(policy, err)
+	f.mu.Unlock()
+	if blocked != nil {
+		if volumeRoot != nil {
+			_ = volumeRoot.Close()
+		}
+		return nil, true, f.historyPolicyFailure(policy, blocked)
+	}
+	if binding != key.binding || generation != key.generation {
+		if volumeRoot != nil {
+			_ = volumeRoot.Close()
+		}
+		return nil, true, historyReadError(ErrVersionUnavailable)
+	}
+	if duplicateErr != nil || volumeRoot == nil {
+		return nil, true, f.historyPolicyFailure(policy, errors.Join(errors.New("pinned root descriptor is unavailable"), duplicateErr))
+	}
+	volume, volumeErr := policy.volumeForRoot(volumeRoot)
+	closeErr := volumeRoot.Close()
+	if volumeErr != nil || closeErr != nil {
+		return nil, true, f.historyPolicyFailure(policy, errors.Join(volumeErr, closeErr))
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, true, historyError(HistoryUnavailable, "history reservation was canceled", err)
 	}
 	budget, _ := policy.forKey(key)
 	reservation, err := budget.reserve(historyUsage{}, nil, downloadBytes, volume.available, volume.total)
@@ -284,14 +264,10 @@ func splitHistoryReservation(parent *historyReservationReceipt, parts []historyR
 		for name, count := range childPaths {
 			pathCounts[name] += count
 		}
-		knownIDs := make(map[historyID]struct{}, len(parent.knownIDs))
-		for id := range parent.knownIDs {
-			knownIDs[id] = struct{}{}
-		}
 		childReservation := &historyReservation{budget: budget, logicalBytes: childLogical,
 			downloadBytes: childDownload, pathCounts: childPaths}
 		children[part.index] = &historyReservationReceipt{key: parent.key, demand: childDemand,
-			activeDemand: cloneHistoryDemand(childDemand), knownIDs: knownIDs,
+			activeDemand: cloneHistoryDemand(childDemand), knownIDs: parent.knownIDs,
 			downloadBytes: part.downloadBytes, reservation: childReservation}
 	}
 	if logical != reservation.logicalBytes || download != reservation.downloadBytes ||
@@ -752,33 +728,84 @@ func historyAdmissionRetryable(err error) bool {
 	return errors.As(err, &operationErr) && operationErr.Code == HistoryCapacity
 }
 
-func (f *Folder) historyInventoryEntriesLocked(dir *os.File) ([]os.DirEntry, error) {
-	f.historyStageMu.Lock()
-	defer f.historyStageMu.Unlock()
-	entries, err := historyDirectoryEntries(dir)
-	if err != nil {
-		return nil, err
+func (f *Folder) historyInventoryEntriesLocked(ctx context.Context, dir *os.File, key *historyPolicyKey) ([]os.DirEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	for _, entry := range entries {
-		leaf := entry.Name()
-		if !strings.HasPrefix(leaf, "stage-") {
+	for attempt := 0; attempt < 64; attempt++ {
+		f.historyStageMu.Lock()
+		registeredStages := make(map[historyID]historyStageRegistration, len(f.historyStages))
+		for id, registration := range f.historyStages {
+			registeredStages[id] = registration
+		}
+		f.historyStageMu.Unlock()
+
+		entries, err := historyDirectoryEntries(dir)
+		if err != nil {
+			return nil, err
+		}
+		var waitFor []<-chan struct{}
+		retry := false
+		for _, entry := range entries {
+			leaf := entry.Name()
+			if !strings.HasPrefix(leaf, "stage-") {
+				continue
+			}
+			id, err := historyPolicyObjectID(leaf, "stage-")
+			if err != nil {
+				return nil, err
+			}
+			registration, registered := registeredStages[id]
+			if !registered {
+				f.historyStageMu.Lock()
+				current, nowRegistered := f.historyStages[id]
+				f.historyStageMu.Unlock()
+				if !nowRegistered {
+					return nil, fmt.Errorf("unregistered history stage %q remains after G5 recovery", leaf)
+				}
+				registration, registered = current, true
+				retry = true
+			}
+			if !registration.ready {
+				if registration.settled == nil {
+					return nil, fmt.Errorf("history stage %q has stale in-progress ownership", leaf)
+				}
+				waitFor = append(waitFor, registration.settled)
+				continue
+			}
+			actual, exists, err := historyLeafIdentity(dir, leaf)
+			if err != nil {
+				return nil, err
+			}
+			f.historyStageMu.Lock()
+			current, stillRegistered := f.historyStages[id]
+			f.historyStageMu.Unlock()
+			if !stillRegistered || current != registration {
+				retry = true
+				continue
+			}
+			if key != nil && registration.key != *key {
+				return nil, fmt.Errorf("registered history stage %q belongs to another policy lifetime", leaf)
+			}
+			if !exists || actual != registration.identity || registration.binding != f.binding ||
+				actual.Device != f.binding.Device || actual.Inode == 0 {
+				return nil, fmt.Errorf("registered history stage %q has a substituted identity", leaf)
+			}
+		}
+		if len(waitFor) != 0 {
+			for _, settled := range waitFor {
+				select {
+				case <-settled:
+				case <-ctx.Done():
+					return nil, historyError(HistoryUnavailable, "history inventory wait for private stages was canceled", ctx.Err())
+				}
+			}
+			retry = true
+		}
+		if retry {
 			continue
 		}
-		id, err := historyPolicyObjectID(leaf, "stage-")
-		if err != nil {
-			return nil, err
-		}
-		expected, registered := f.historyStages[id]
-		if !registered {
-			return nil, fmt.Errorf("unregistered history stage %q remains after G5 recovery", leaf)
-		}
-		actual, exists, err := historyLeafIdentity(dir, leaf)
-		if err != nil {
-			return nil, err
-		}
-		if !exists || actual != expected || actual.Device != f.binding.Device || actual.Inode == 0 {
-			return nil, fmt.Errorf("registered history stage %q has a substituted identity", leaf)
-		}
+		return entries, nil
 	}
-	return entries, nil
+	return nil, fmt.Errorf("history stage inventory did not stabilize")
 }

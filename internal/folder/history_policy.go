@@ -70,6 +70,9 @@ type historyPolicyState struct {
 	cache  *historyPolicyCache
 	status HistoryStatus
 
+	noHistoryDirectoryKey      historyPolicyKey
+	noHistoryDirectoryVerified bool
+
 	// Folder-local test seams, installed before concurrent use.
 	volume  func(*os.File) (historyPolicyVolume, error)
 	inspect func(*Folder, *os.File, historyManifest) (historyItem, error)
@@ -145,6 +148,9 @@ func (p *historyPolicyState) forKey(key historyPolicyKey) (*historyBudget, *hist
 		p.hasKey = true
 		p.budget = &historyBudget{}
 		p.cache = nil
+		if p.noHistoryDirectoryKey != key {
+			p.noHistoryDirectoryVerified = false
+		}
 		p.status = HistoryStatus{
 			Generation: key.generation, LimitBytes: historyMaxLogicalBytes,
 			Blocked: true, ReasonCode: historyReasonUnavailable,
@@ -162,7 +168,38 @@ func (p *historyPolicyState) publish(key historyPolicyKey, cache *historyPolicyC
 	if p.hasKey && p.key == key {
 		p.cache = cache
 		p.status = cache.status
+		if cache.directory == (captureIdentity{}) && len(cache.items) == 0 {
+			p.noHistoryDirectoryKey = key
+			p.noHistoryDirectoryVerified = true
+		} else if p.noHistoryDirectoryKey == key {
+			p.noHistoryDirectoryVerified = false
+		}
 	}
+	p.mu.Unlock()
+}
+
+func (p *historyPolicyState) markNoHistoryDirectory(key historyPolicyKey) {
+	p.mu.Lock()
+	if p.hasKey && p.key == key && p.cache != nil &&
+		(p.cache.directory != (captureIdentity{}) || len(p.cache.items) != 0) {
+		p.mu.Unlock()
+		return
+	}
+	p.noHistoryDirectoryKey = key
+	p.noHistoryDirectoryVerified = true
+	p.mu.Unlock()
+}
+
+func (p *historyPolicyState) hasVerifiedNoHistoryDirectory(key historyPolicyKey) bool {
+	p.mu.RLock()
+	verified := p.noHistoryDirectoryVerified && p.noHistoryDirectoryKey == key
+	p.mu.RUnlock()
+	return verified
+}
+
+func (p *historyPolicyState) invalidateNoHistoryDirectory() {
+	p.mu.Lock()
+	p.noHistoryDirectoryVerified = false
 	p.mu.Unlock()
 }
 
@@ -723,7 +760,7 @@ func historyPolicyDeleteMarkerIDs(dir *os.File) (map[historyID]struct{}, error) 
 }
 
 func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.File, key historyPolicyKey, directory captureIdentity, previous *historyPolicyCache, allowedMissing map[historyID]struct{}) (*historyPolicyCache, []historyID, error) {
-	entries, err := f.historyInventoryEntriesLocked(dir)
+	entries, err := f.historyInventoryEntriesLocked(ctx, dir, &key)
 	if err != nil {
 		return nil, nil, err
 	}

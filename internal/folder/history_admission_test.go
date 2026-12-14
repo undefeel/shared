@@ -437,3 +437,12 @@ func TestIncomingHistorySettlementSurvivesG5CleanupFailure(t *testing.T) {
 		t.Fatalf("history status after settlement = %#v", status)
 	}
 }
+func TestHistoryPhysicalOnlyReservationSerializesWithGenerationChange(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	policy := fixture.f.historyPolicy
+	entered, release := make(chan struct{}), make(chan struct{})
+	policy.volume = func(*os.File) (historyPolicyVolume, error) {
+		close(entered)
+		<-release
+		return historyPolicyVolume{available: 1 << 40, total: 2 << 40, floor: 1 << 39}, nil
+	}

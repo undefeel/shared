@@ -2,6 +2,7 @@ package folder
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -105,7 +106,7 @@ func (f *Folder) historyInventory(dir *os.File) ([]historyItem, historyUsage, er
 		return nil, historyUsage{}, fmt.Errorf("history inventory directory: %w", err)
 	}
 
-	entries, err := f.historyInventoryEntriesLocked(dir)
+	entries, err := f.historyInventoryEntriesLocked(context.Background(), dir, nil)
 	if err != nil {
 		return nil, historyUsage{}, fmt.Errorf("read history inventory directory: %w", err)
 	}

@@ -16,6 +16,8 @@ type historyTicket struct {
 	CreatedAt int64
 	Event     string
 	Snapshot  captureIdentity
+	key       historyPolicyKey
+	binding   rootBinding
 
 	origin captureIdentity `json:"-"`
 	dir    *os.File        `json:"-"`

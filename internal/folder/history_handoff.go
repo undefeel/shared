@@ -15,9 +15,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// stageHistorySnapshot prepares a private, optional CoW snapshot before the
-// apply coordinator takes scanMu/saveMu. The caller retains the ticket until
-// the durable group intent either consumes it or proves it unreferenced.
+type historyStageRegistration struct {
+	key      historyPolicyKey
+	binding  rootBinding
+	identity captureIdentity
+	ready    bool
+	settled  chan struct{}
+}
+
+// stageHistorySnapshot pins the current validated root long enough to open the
+// history directory, then clones through that descriptor without holding
+// scanMu/saveMu. The caller retains the ticket through the durable group intent.
 func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File, info os.FileInfo) (*historyTicket, error) {
 	if local == nil || info == nil || st.act != take {
 		return nil, nil
@@ -44,8 +52,47 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 	if createdAt <= 0 {
 		return nil, fmt.Errorf("invalid history event time")
 	}
+
+	f.scanMu.Lock()
+	f.saveMu.Lock()
+	unlock := func() {
+		f.saveMu.Unlock()
+		f.scanMu.Unlock()
+	}
+	if err = f.guardRootWithSaveLock(true); err != nil {
+		unlock()
+		return nil, err
+	}
+	var stageKey historyPolicyKey
+	if f.historyPolicyState() != nil {
+		stageKey, err = f.historyPolicyKeyLocked()
+		if err != nil {
+			unlock()
+			return nil, historyAdmissionError(err)
+		}
+	}
+	if st.history != nil && (stageKey != st.history.key || st.history.state.Load() != 0) {
+		unlock()
+		return nil, historyErrorf(HistoryStale, "history reservation changed before snapshot staging")
+	}
 	dir, err := f.openHistoryDir(true)
 	if err != nil {
+		unlock()
+		return nil, err
+	}
+	binding, err := bindingOf(f.root, f.Root)
+	if err == nil {
+		f.mu.Lock()
+		currentBinding := f.binding
+		f.mu.Unlock()
+		if binding != currentBinding || (stageKey.storeID != ([16]byte{}) && binding != stageKey.binding) ||
+			dev != binding.Device || ino == 0 {
+			err = errLocalChanged
+		}
+	}
+	unlock()
+	if err != nil {
+		_ = dir.Close()
 		return nil, err
 	}
 	closeDir := true
@@ -54,13 +101,6 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 			_ = dir.Close()
 		}
 	}()
-	binding, err := bindingOf(f.root, f.Root)
-	if err != nil {
-		return nil, err
-	}
-	if binding != f.binding || dev != binding.Device || ino == 0 {
-		return nil, errLocalChanged
-	}
 	for _, leaf := range []string{id.stageLeaf(), id.snapshotLeaf(), id.carrierLeaf(), id.manifestLeaf()} {
 		if err = historyLeafAbsent(dir, leaf); err != nil {
 			return nil, fmt.Errorf("history ID collision: %w", err)
@@ -76,13 +116,13 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 	var stage *os.File
 	var stageIdentity captureIdentity
 	if st.r.Deleted || hash != st.r.Hash {
-		stage, stageIdentity, err = f.cloneTrackedHistorySnapshot(local, dir, id, before)
+		stage, stageIdentity, err = f.cloneTrackedHistorySnapshot(local, dir, id, before, stageKey, binding)
 		if err != nil {
 			return nil, err
 		}
 	}
 	ticket := &historyTicket{
-		ID: id, CreatedAt: createdAt, Event: "replaced",
+		ID: id, CreatedAt: createdAt, Event: "replaced", key: stageKey, binding: binding,
 		origin: captureIdentity{Device: dev, Inode: ino}, dir: dir, stage: stage,
 	}
 	if st.r.Deleted {
@@ -158,14 +198,27 @@ func (t *historyTicket) close(f *Folder) {
 	}
 	if t.stage != nil {
 		if t.dir != nil {
+			referenced, refErr := f.historyTicketReferenced(t.ID)
 			f.historyStageMu.Lock()
-			referenced, err := f.historyTicketReferenced(t.ID)
-			if err == nil && !referenced {
-				if err = removeHistoryClone(t.dir, t.ID.stageLeaf(), t.stage); err == nil {
+			registration, registered := f.historyStages[t.ID]
+			owned := registered && registration.ready && registration.key == t.key &&
+				registration.binding == t.binding && registration.identity == t.Snapshot
+			if owned {
+				registration.ready = false
+				registration.settled = make(chan struct{})
+				f.historyStages[t.ID] = registration
+			}
+			f.historyStageMu.Unlock()
+			if owned && refErr == nil && !referenced {
+				if err := removeHistoryClone(t.dir, t.ID.stageLeaf(), t.stage); err == nil {
 					_ = f.syncHistoryDirectory(t.dir)
 				}
 			}
-			if f.historyStages[t.ID] == t.Snapshot {
+			f.historyStageMu.Lock()
+			if current, ok := f.historyStages[t.ID]; ok && current == registration {
+				if current.settled != nil {
+					close(current.settled)
+				}
 				delete(f.historyStages, t.ID)
 			}
 			f.historyStageMu.Unlock()
@@ -178,39 +231,110 @@ func (t *historyTicket) close(f *Folder) {
 		t.dir = nil
 	}
 }
-func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, before FileInfo) (*os.File, captureIdentity, error) {
+
+func (f *Folder) unregisterCreatingHistoryStage(id historyID, binding rootBinding) {
 	f.historyStageMu.Lock()
-	defer f.historyStageMu.Unlock()
-	if f.historyStages != nil {
-		if _, exists := f.historyStages[id]; exists {
-			return nil, captureIdentity{}, unix.EEXIST
+	if registration, ok := f.historyStages[id]; ok &&
+		registration.binding == binding && !registration.ready {
+		if registration.settled != nil {
+			close(registration.settled)
+		}
+		delete(f.historyStages, id)
+	}
+	f.historyStageMu.Unlock()
+}
+
+func (f *Folder) failCreatingHistoryStage(id historyID, binding rootBinding) {
+	f.historyStageMu.Lock()
+	if registration, ok := f.historyStages[id]; ok &&
+		registration.binding == binding && !registration.ready {
+		if registration.settled != nil {
+			close(registration.settled)
+			registration.settled = nil
+			f.historyStages[id] = registration
 		}
 	}
+	f.historyStageMu.Unlock()
+}
+
+func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, before FileInfo, key historyPolicyKey, binding rootBinding) (*os.File, captureIdentity, error) {
+
+	f.historyStageMu.Lock()
+	if f.historyStages == nil {
+		f.historyStages = make(map[historyID]historyStageRegistration)
+	}
+	if _, exists := f.historyStages[id]; exists {
+		f.historyStageMu.Unlock()
+		return nil, captureIdentity{}, unix.EEXIST
+	}
+	f.historyStages[id] = historyStageRegistration{key: key, binding: binding, settled: make(chan struct{})}
+	f.historyStageMu.Unlock()
+
 	stage, err := cloneHistorySnapshot(src, dir, id.stageLeaf(), before)
 	if err != nil || stage == nil {
-		return stage, captureIdentity{}, err
+		if stage != nil {
+			cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)
+			closeErr := stage.Close()
+			if cleanupErr == nil {
+				f.unregisterCreatingHistoryStage(id, binding)
+			} else {
+				f.failCreatingHistoryStage(id, binding)
+			}
+			return nil, captureIdentity{}, errors.Join(err, cleanupErr, closeErr)
+		}
+		_, exists, leafErr := historyLeafIdentity(dir, id.stageLeaf())
+		if leafErr == nil && !exists {
+			f.unregisterCreatingHistoryStage(id, binding)
+		} else {
+			f.failCreatingHistoryStage(id, binding)
+		}
+		return nil, captureIdentity{}, errors.Join(err, leafErr)
 	}
-	identity, err := historyFileIdentity(stage)
-	if err != nil {
+	identity, identityErr := historyFileIdentity(stage)
+	if identityErr == nil && (identity.Device != binding.Device || identity.Inode == 0) {
+		identityErr = errCloneChanged
+	}
+	if identityErr != nil {
 		cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)
 		closeErr := stage.Close()
-		return nil, captureIdentity{}, errors.Join(err, cleanupErr, closeErr)
+		if cleanupErr == nil {
+			f.unregisterCreatingHistoryStage(id, binding)
+		} else {
+			f.failCreatingHistoryStage(id, binding)
+		}
+		return nil, captureIdentity{}, errors.Join(identityErr, cleanupErr, closeErr)
 	}
-	if identity.Device != f.binding.Device || identity.Inode == 0 {
+
+	f.historyStageMu.Lock()
+	registration, registered := f.historyStages[id]
+	if registered && registration.key == key && registration.binding == binding && !registration.ready {
+		registration.identity = identity
+		registration.ready = true
+		if registration.settled != nil {
+			close(registration.settled)
+			registration.settled = nil
+		}
+		f.historyStages[id] = registration
+	}
+	f.historyStageMu.Unlock()
+	if !registered || registration.key != key || registration.binding != binding || !registration.ready {
 		cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)
 		closeErr := stage.Close()
+		if cleanupErr == nil {
+			f.unregisterCreatingHistoryStage(id, binding)
+		} else {
+			f.failCreatingHistoryStage(id, binding)
+		}
 		return nil, captureIdentity{}, errors.Join(errCloneChanged, cleanupErr, closeErr)
 	}
-	if f.historyStages == nil {
-		f.historyStages = make(map[historyID]captureIdentity)
-	}
-	f.historyStages[id] = identity
 	return stage, identity, nil
 }
 
 // historyTicketReferenced fails closed: an unreadable or malformed marker is
 // never evidence that a staged object is safe to remove.
 func (f *Folder) historyTicketReferenced(id historyID) (bool, error) {
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
 	data, err := os.ReadFile(f.intentPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
