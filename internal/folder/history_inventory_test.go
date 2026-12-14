@@ -112,7 +112,11 @@ func historyInventoryHash(body string) string {
 func TestHistoryInventoryAccountingAndRepeatability(t *testing.T) {
 	fx := newHistoryInventoryFixture(t)
 	identical := "same"
-	fx.add(t, historyID{1}, "same.txt", identical, identical, &identical, false, "retained", 7, 100)
+	_, samePath, _ := fx.add(t, historyID{1}, "same.txt", identical, identical, &identical, false, "retained", 7, 100)
+	// Scan uses the owner's execute bit, not group-only execute permission.
+	if err := os.Chmod(samePath, 0o610); err != nil {
+		t.Fatal(err)
+	}
 
 	before := "base"
 	diverged, carrierPath, _ := fx.add(t, historyID{2}, "same.txt", before, before, &before, true, "protected-conflict", 6, 300)

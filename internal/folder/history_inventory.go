@@ -205,5 +205,5 @@ func inspectHistoryObject(dir *os.File, leaf string, expected captureIdentity) (
 	if actual != expected {
 		return 0, "", false, 0, fmt.Errorf("object identity differs from manifest")
 	}
-	return info.Size(), hash, info.Mode().Perm()&0o111 != 0, info.Mode(), nil
+	return info.Size(), hash, info.Mode().Perm()&0o100 != 0, info.Mode(), nil
 }
