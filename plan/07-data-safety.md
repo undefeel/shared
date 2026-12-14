@@ -48,8 +48,9 @@
 | 07-06D | Дизайн передачи захвата в историю | 06 | `plan/specs/07-06.plan.md` | L4 / luna | done | task_b68e8bfebb07 | ctx_10309e3c4116 |
 | 07-06A | Резервирование квот и сроки | 07-06D | `internal/folder/history_budget.go` | L3 / luna | done | task_56978909d718 | ctx_02cbc9b563f9 |
 | 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | done | task_5af15bd7e18d | ctx_d50e24d6d218 |
-| 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | review | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
-| 07-06CF | Запрет повтора удаления после смены корня, хранилища или поколения | 07-06C | `internal/folder/history_gc.go`, тесты | L2 / luna | in_progress | task_eb7fd13ff56a | ctx_b61d0f0bc724 |
+| 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | done | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
+| 07-06CF | Запрет повтора удаления после смены корня, хранилища или поколения | 07-06C | `internal/folder/history_gc.go`, тесты | L2 / luna | done | task_eb7fd13ff56a | ctx_b61d0f0bc724 |
+| 07-06E | Общий резерв места, обслуживание и удаление версии | 07-06CF, 07-07AF | `internal/folder/history_policy.go`, бюджет, восстановление | L3 / luna | in_progress | task_b978d5644493 | ctx_92e2663d5c37 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
 | 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | done | task_9cb28d069161 | ctx_62e4e3875d3d |
 | 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | done | task_0f4b16d3dcac | ctx_f38fc5b8594e |
@@ -69,8 +70,9 @@
 | 07-11A | Воспроизводимые сценарии замеров без изменения продукта | 07-05 | `internal/app/perf_write_workloads_test.go` | L2 / luna | done | task_443cd6fd71df | ctx_9ac96ea954f9 |
 | 07-11B | Учёт служебных записей и сбросов | 07-11A | `internal/folder/{index,write_stats}.go`, `internal/app/activity.go` | L3 / luna | done | task_5e923cab2921 | ctx_13a0927bfe96 |
 | 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | done | task_4ea7cf325450 | ctx_32842e43dda8 |
-| 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | review | task_5ef40b3a8f00 | ctx_0074e49459ca |
-| 07-11CF | Защита при подмене файла перед передачей дельты и повторном использовании | 07-11C | `internal/folder/{clone,delta,reuse}.go`, тесты | L2 / luna | in_progress | task_8a6a3a8aa38d | ctx_6c2b67810828 |
+| 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | done | task_5ef40b3a8f00 | ctx_0074e49459ca |
+| 07-11CF | Защита при подмене файла перед передачей дельты и повторном использовании | 07-11C | `internal/folder/{clone,delta,reuse}.go`, тесты | L2 / luna | done | task_8a6a3a8aa38d | ctx_6c2b67810828 |
+| 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | in_progress | task_6f830516c540 | ctx_ed1dde77b073 |
 | 07-11 | Счётчики записи и исходные замеры | 07-11A/B, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
 | 07-13 | Настройка служебных записей по замерам | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
