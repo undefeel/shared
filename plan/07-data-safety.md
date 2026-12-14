@@ -50,7 +50,8 @@
 | 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | done | task_5af15bd7e18d | ctx_d50e24d6d218 |
 | 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | in_progress | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
-| 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | in_progress | task_9cb28d069161 | ctx_62e4e3875d3d |
+| 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | review | task_9cb28d069161 | ctx_62e4e3875d3d |
+| 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | in_progress | task_0f4b16d3dcac | ctx_f38fc5b8594e |
 | 07-07B | Клиент control и CLI истории и решений | Контракт 07-control | `internal/app/control.go`, `cmd/sharedir/`, `internal/i18n/` | L3 / luna | in_progress | task_fdcf888a8881 | ctx_f303336717b2 |
 | 07-07 | Сервер управления версиями и интеграция CLI | 07-06, 07-07A/B | `internal/folder/`, `internal/app/control.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | done | task_2a4a620f0e41 | ctx_7daf371e9008 |
@@ -61,7 +62,7 @@
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | in_progress | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-09F | Актуальность статуса перед действием и сверка ответов | 07-09 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L2 / luna | in_progress | task_6de9c7a9879e | ctx_df724ec2ba99 |
 | 07-10 | История и подтверждения в Linux | 07-08 при интеграции | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / luna | in_progress | task_9a5489832a3c | ctx_c33dfad0e64b |
-| 07-10F | Поколение страницы, привязки QML и результат восстановления | 07-10 | `omarchy/sharedir/` | L2 / luna | in_progress | task_d5198934e043 | ctx_d204a54f15b2 |
+| 07-10F | Поколение страницы, привязки QML и результат восстановления | 07-10 | `omarchy/sharedir/` | L2 / luna | done | task_d5198934e043 | ctx_d204a54f15b2 |
 | 07-11A | Воспроизводимые сценарии замеров без изменения продукта | 07-05 | `internal/app/perf_write_workloads_test.go` | L2 / luna | done | task_443cd6fd71df | ctx_9ac96ea954f9 |
 | 07-11B | Учёт служебных записей и сбросов | 07-11A | `internal/folder/{index,write_stats}.go`, `internal/app/activity.go` | L3 / luna | done | task_5e923cab2921 | ctx_13a0927bfe96 |
 | 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | done | task_4ea7cf325450 | ctx_32842e43dda8 |
