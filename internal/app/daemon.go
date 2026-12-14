@@ -94,12 +94,15 @@ type Status struct {
 }
 
 type peerRunner struct {
-	cancel   context.CancelFunc // nil, пока синхронизация на паузе
-	lan      chan struct{}      // пир появился в LAN: пора уходить с relay
-	massWake chan struct{}      // локальный wake для revalidation конкретного полного peer ID
-	mu       sync.Mutex
-	done     chan struct{}
-	st       PeerStatus
+	cancel             context.CancelFunc // nil, пока синхронизация на паузе
+	lan                chan struct{}      // пир появился в LAN: пора уходить с relay
+	massWake           chan struct{}      // локальный wake для revalidation конкретного полного peer ID
+	runnerGeneration   uint64             // under Daemon.mu; changes at each runner lifetime boundary
+	massWakeRequestID  string             // last durable inbound request routed to this runner generation
+	massWakeGeneration uint64             // runner generation recorded in massWakeRequestID
+	mu                 sync.Mutex
+	done               chan struct{}
+	st                 PeerStatus
 }
 
 func (p *peerRunner) name() string {
@@ -236,7 +239,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.mu.Unlock()
 	}()
 	if err := d.folder.SetPeers(peerIDs(cfg.Peers)); err != nil {
+		d.lifecycle.Lock()
 		_ = d.folder.Close()
+		d.lifecycle.Unlock()
 		return err
 	}
 	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
@@ -245,8 +250,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.stopMassDispatcher(d.folder)
 		d.lifecycle.Lock()
 		d.stopFolder()
-		d.lifecycle.Unlock()
 		_ = d.folder.Close()
+		d.lifecycle.Unlock()
 	}()
 	d.startMassDispatcher(ctx, d.folder)
 	d.Log.Printf("устройство %q, ID %s", cfg.Name, identity.Pretty(d.ID.ID))
@@ -689,6 +694,7 @@ func (d *Daemon) syncPeersLocked() {
 		case (d.cfg.Paused || blocked) && pr.cancel != nil:
 			pr.cancel()
 			pr.cancel = nil
+			pr.runnerGeneration++
 			pr.set(func(s *PeerStatus) { s.Connected, s.Syncing, s.Progress, s.State = false, false, nil, StatePaused })
 		case d.cfg.Paused || blocked:
 			pr.set(func(s *PeerStatus) { s.State = StatePaused })
@@ -697,6 +703,7 @@ func (d *Daemon) syncPeersLocked() {
 		case pr.cancel == nil:
 			ctx, cancel := context.WithCancel(d.ctx)
 			pr.cancel = cancel
+			pr.runnerGeneration++
 			pr.done = make(chan struct{})
 			pr.set(func(s *PeerStatus) { s.State = StateSearching })
 			runDone := pr.done
@@ -1603,6 +1610,7 @@ func (d *Daemon) stopFolder() {
 		if p.cancel != nil {
 			p.cancel()
 			p.cancel = nil
+			p.runnerGeneration++
 		}
 	}
 	d.mu.Unlock()

@@ -73,7 +73,38 @@ func (d *Daemon) reconcileMassDecisionRequest() {
 	if !ok || request.Direction != folder.MassChangeInbound || request.PeerID == "" {
 		return
 	}
-	d.wakeInboundMassChange(request.PeerID)
+	d.wakeInboundMassChangeRequest(request.PeerID, request.RequestID)
+}
+
+type massDeadlineRetry struct {
+	deadline time.Time
+	retryAt  time.Time
+	delay    time.Duration
+}
+
+func (r *massDeadlineRetry) reset() {
+	*r = massDeadlineRetry{delay: massDispatchRetryMin}
+}
+
+func (r *massDeadlineRetry) resetIfSuperseded(deadline time.Time) {
+	if !r.deadline.IsZero() && !r.deadline.Equal(deadline) {
+		r.reset()
+	}
+}
+
+func (r *massDeadlineRetry) ready(deadline, now time.Time) bool {
+	r.resetIfSuperseded(deadline)
+	return !deadline.IsZero() && !now.Before(deadline) &&
+		(r.retryAt.IsZero() || !now.Before(r.retryAt))
+}
+
+func (r *massDeadlineRetry) failed(deadline, now time.Time) {
+	if r.deadline.IsZero() || !r.deadline.Equal(deadline) {
+		r.delay = massDispatchRetryMin
+	}
+	r.deadline = deadline
+	r.retryAt = now.Add(r.delay)
+	r.delay = min(r.delay*2, massDispatchRetryMax)
 }
 
 func (d *Daemon) massDispatcherLoop(ctx context.Context, f *folder.Folder) {
@@ -116,14 +147,15 @@ func (d *Daemon) massDispatcherLoop(ctx context.Context, f *folder.Folder) {
 	}
 
 	var attemptedRequestID string
-	var retryRequestID string
-	var retryAt time.Time
-	retryDelay := massDispatchRetryMin
+	var requestRetryID string
+	var requestRetryAt time.Time
+	requestRetryDelay := massDispatchRetryMin
+	var deadlineRetry massDeadlineRetry
 
 	inspectRequest := func() (folder.MassChangeDecisionRequest, bool) {
 		request, ok := f.PendingMassChangeRequest()
 		if ok && request.Direction == folder.MassChangeInbound && request.PeerID != "" {
-			d.wakeInboundMassChange(request.PeerID)
+			d.wakeInboundMassChangeRequest(request.PeerID, request.RequestID)
 		}
 		return request, ok
 	}
@@ -144,25 +176,28 @@ func (d *Daemon) massDispatcherLoop(ctx context.Context, f *folder.Folder) {
 		if requestStillPending {
 			result, resultErr := f.MassChangeDecisionResult(requestID)
 			if resultErr == nil && result.State == "pending" {
-				retryRequestID = requestID
-				retryAt = time.Now().Add(retryDelay)
-				retryDelay = min(retryDelay*2, massDispatchRetryMax)
+				if requestRetryID != requestID {
+					requestRetryDelay = massDispatchRetryMin
+				}
+				requestRetryID = requestID
+				requestRetryAt = time.Now().Add(requestRetryDelay)
+				requestRetryDelay = min(requestRetryDelay*2, massDispatchRetryMax)
+				deadlineRetry.reset()
 				return
 			}
 		}
-		if requestID != "" && retryRequestID == requestID {
-			retryRequestID = ""
-			retryAt = time.Time{}
+
+		if requestRetryID != "" {
+			requestRetryID = ""
+			requestRetryAt = time.Time{}
+			requestRetryDelay = massDispatchRetryMin
 		}
-		if err != nil && !deadline.IsZero() && !deadline.After(time.Now()) {
-			retryRequestID = ""
-			retryAt = time.Now().Add(retryDelay)
-			retryDelay = min(retryDelay*2, massDispatchRetryMax)
+		now := time.Now()
+		if err != nil && !deadline.IsZero() && !deadline.After(now) {
+			deadlineRetry.failed(deadline, now)
 			return
 		}
-		retryRequestID = ""
-		retryAt = time.Time{}
-		retryDelay = massDispatchRetryMin
+		deadlineRetry.reset()
 	}
 
 	for ctx.Err() == nil {
@@ -170,34 +205,39 @@ func (d *Daemon) massDispatcherLoop(ctx context.Context, f *folder.Folder) {
 		if hasRequest && request.Direction == folder.MassChangeOutbound && request.RequestID != "" &&
 			request.RequestID != attemptedRequestID {
 			attemptedRequestID = request.RequestID
-			retryRequestID = ""
-			retryAt = time.Time{}
-			retryDelay = massDispatchRetryMin
+			requestRetryID = ""
+			requestRetryAt = time.Time{}
+			requestRetryDelay = massDispatchRetryMin
+			deadlineRetry.reset()
 			attemptRevalidation(request.RequestID)
 			continue
 		}
 
 		now := time.Now()
 		deadline := f.NextOutboundDeadline()
-		if !retryAt.IsZero() && !now.Before(retryAt) {
-			if hasRequest && request.Direction == folder.MassChangeOutbound &&
-				request.RequestID == retryRequestID {
-				attemptRevalidation(request.RequestID)
-				continue
-			}
-			retryRequestID = ""
-			retryAt = time.Time{}
-			retryDelay = massDispatchRetryMin
+		deadlineRetry.resetIfSuperseded(deadline)
+		requestRetryValid := hasRequest && request.Direction == folder.MassChangeOutbound &&
+			request.RequestID != "" && request.RequestID == requestRetryID
+		if !requestRetryAt.IsZero() && !requestRetryValid {
+			requestRetryID = ""
+			requestRetryAt = time.Time{}
+			requestRetryDelay = massDispatchRetryMin
 		}
-		if !deadline.IsZero() && !now.Before(deadline) &&
-			(retryAt.IsZero() || !now.Before(retryAt)) {
+		if requestRetryValid && !now.Before(requestRetryAt) {
+			attemptRevalidation(request.RequestID)
+			continue
+		}
+		if deadlineRetry.ready(deadline, now) {
 			attemptRevalidation("")
 			continue
 		}
 
 		wakeAt := deadline
-		if !retryAt.IsZero() && (wakeAt.IsZero() || retryAt.Before(wakeAt) || !now.Before(wakeAt)) {
-			wakeAt = retryAt
+		if !deadline.IsZero() && !now.Before(deadline) && !deadlineRetry.retryAt.IsZero() {
+			wakeAt = deadlineRetry.retryAt
+		}
+		if requestRetryValid && (wakeAt.IsZero() || requestRetryAt.Before(wakeAt)) {
+			wakeAt = requestRetryAt
 		}
 		arm(wakeAt)
 		select {

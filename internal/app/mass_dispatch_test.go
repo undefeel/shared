@@ -251,6 +251,98 @@ func TestMassDispatcherRoutesExactInboundPeerAndReassessesAfterClear(t *testing.
 		t.Fatal("pending inbound decision was routed by peer prefix")
 	default:
 	}
+	if !d.wakeInboundMassChangeRequest(peerID, request.RequestID) {
+		t.Fatal("request-specific wake did not find the full-ID runner")
+	}
+	select {
+	case <-runner.massWakeChannel():
+		t.Fatal("same request was woken twice in one runner lifetime")
+	default:
+	}
+
+	callbackEntered := make(chan struct{}, 2)
+	releaseCallback := make(chan struct{}, 2)
+	d.SetOnChange(func() {
+		select {
+		case callbackEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseCallback:
+		case <-d.ctx.Done():
+		}
+	})
+	if err := f.Scan(); err != nil && !errors.Is(err, folder.ErrScanHeld) {
+		t.Fatalf("unrelated status scan = %v", err)
+	}
+	select {
+	case <-callbackEntered:
+	case <-time.After(time.Second):
+		t.Fatal("dispatcher did not process the scheduler wake")
+	}
+	if err := f.Scan(); err != nil && !errors.Is(err, folder.ErrScanHeld) {
+		t.Fatalf("second unrelated status scan = %v", err)
+	}
+	releaseCallback <- struct{}{}
+	select {
+	case <-callbackEntered:
+	case <-time.After(time.Second):
+		t.Fatal("dispatcher did not consume the coalesced scheduler wake")
+	}
+	select {
+	case <-runner.massWakeChannel():
+		t.Fatal("unrelated scheduler wakes repeatedly interrupted the same peer poll")
+	default:
+	}
+	releaseCallback <- struct{}{}
+
+	d.mu.Lock()
+	d.cfg.Peers = nil
+	d.mu.Unlock()
+	d.lifecycle.Lock()
+	d.syncPeersLocked()
+	d.lifecycle.Unlock()
+	d.mu.Lock()
+	d.cfg.Peers = []config.Peer{{ID: peerID, Name: "remote"}}
+	d.mu.Unlock()
+	d.lifecycle.Lock()
+	d.syncPeersLocked()
+	d.lifecycle.Unlock()
+	d.mu.Lock()
+	replacement := d.peers[peerID]
+	d.mu.Unlock()
+	if replacement == nil || replacement == runner {
+		t.Fatal("peer membership replacement did not create a new runner lifetime")
+	}
+	select {
+	case <-replacement.massWakeChannel():
+	case <-time.After(time.Second):
+		t.Fatal("pending inbound decision was not reconciled to the replacement runner")
+	}
+	runner = replacement
+
+	d.SetOnChange(nil)
+	d.mu.Lock()
+	previousGeneration := runner.runnerGeneration
+	d.cfg.Paused = false
+	d.mu.Unlock()
+	d.lifecycle.Lock()
+	d.syncPeersLocked()
+	d.lifecycle.Unlock()
+	d.mu.Lock()
+	currentGeneration := runner.runnerGeneration
+	d.mu.Unlock()
+	if currentGeneration <= previousGeneration {
+		t.Fatalf("resume did not create a new runner lifetime: %d -> %d", previousGeneration, currentGeneration)
+	}
+	select {
+	case <-runner.massWakeChannel():
+	case <-time.After(time.Second):
+		t.Fatal("pending inbound decision was not reconciled after runner resume")
+	}
+	d.lifecycle.Lock()
+	d.stopFolder()
+	d.lifecycle.Unlock()
 
 	admission, evidence, err := f.AssessInboundSnapshot(
 		peerID, "remote", decisionPeer, remoteEpoch, remoteCursor, true, true, false, candidate,
@@ -274,6 +366,179 @@ func TestMassDispatcherRoutesExactInboundPeerAndReassessesAfterClear(t *testing.
 	})
 	if result, err := f.MassChangeDecisionResult(request.RequestID); err != nil || result.State != "approved" {
 		t.Fatalf("inbound request result = %+v, %v", result, err)
+	}
+}
+
+func TestMassDeadlineRetryBackoffAndSupersede(t *testing.T) {
+	due := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	now := due.Add(time.Second)
+	retry := massDeadlineRetry{}
+	wantDelays := []time.Duration{
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for i, want := range wantDelays {
+		retry.failed(due, now)
+		if got := retry.retryAt.Sub(now); got != want {
+			t.Fatalf("failure %d retry delay = %s, want %s", i+1, got, want)
+		}
+		if retry.ready(due, retry.retryAt.Add(-time.Nanosecond)) {
+			t.Fatalf("failure %d retry became ready before its deadline", i+1)
+		}
+		if !retry.ready(due, retry.retryAt) {
+			t.Fatalf("failure %d retry did not become ready at its deadline", i+1)
+		}
+		now = retry.retryAt
+	}
+
+	nextDue := due.Add(time.Minute)
+	if !retry.ready(nextDue, now) {
+		t.Fatal("superseding overdue work did not become immediately eligible")
+	}
+	retry.failed(nextDue, now)
+	if got := retry.retryAt.Sub(now); got != massDispatchRetryMin {
+		t.Fatalf("superseding work retry delay = %s, want reset %s", got, massDispatchRetryMin)
+	}
+}
+
+func TestMassDispatcherRetriesFailedDueScanWithExponentialBackoff(t *testing.T) {
+	d, f, root := newEnabledMassDispatcherFixture(t)
+	writeMassDispatcherFiles(t, root, 5)
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Add(-30 * time.Second)
+	f.SetPersistenceProbe(folder.PersistenceProbe{
+		ClockNow: func() time.Time { return now },
+	})
+	if err := os.Remove(filepath.Join(root, "item-4")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); !errors.Is(err, folder.ErrScanHeld) {
+		t.Fatalf("scan = %v, want held outbound candidate", err)
+	}
+	if deadline := f.NextOutboundDeadline(); deadline.IsZero() || deadline.After(time.Now()) {
+		t.Fatalf("deadline = %s, want overdue work", deadline)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".sharedirignore"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+
+	var observationMu sync.Mutex
+	var lastScanError time.Time
+	attempts := make(chan time.Time, 4)
+	d.SetOnChange(func() {
+		scanErr := f.LastScanError()
+		if scanErr == nil {
+			return
+		}
+		observationMu.Lock()
+		isNew := scanErr.Time.After(lastScanError)
+		if isNew {
+			lastScanError = scanErr.Time
+		}
+		observationMu.Unlock()
+		if isNew {
+			select {
+			case attempts <- time.Now():
+			default:
+			}
+		}
+	})
+	d.startMassDispatcher(d.ctx, f)
+	readAttempt := func() time.Time {
+		t.Helper()
+		select {
+		case at := <-attempts:
+			return at
+		case <-time.After(4 * time.Second):
+			t.Fatal("dispatcher did not retry the due full scan")
+			return time.Time{}
+		}
+	}
+	first, second, third := readAttempt(), readAttempt(), readAttempt()
+	if delay := second.Sub(first); delay < 200*time.Millisecond {
+		t.Fatalf("first retry delay = %s, want at least the 250ms base backoff", delay)
+	}
+	if delay := third.Sub(second); delay < 400*time.Millisecond {
+		t.Fatalf("second retry delay = %s, want exponential backoff near 500ms", delay)
+	}
+	d.stopMassDispatcher(f)
+	if f.Stats().Files != 5 || f.Blocked() != nil {
+		t.Fatalf("failed scans changed accepted state: files=%d blocked=%+v", f.Stats().Files, f.Blocked())
+	}
+}
+
+func TestMassDispatcherCancelJoinsBlockedRevalidation(t *testing.T) {
+	d, f, root := newEnabledMassDispatcherFixture(t)
+	writeMassDispatcherFiles(t, root, 5)
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var blockClock atomic.Bool
+	now := time.Now().Add(-30 * time.Second)
+	f.SetPersistenceProbe(folder.PersistenceProbe{
+		ClockNow: func() time.Time {
+			if blockClock.Load() {
+				once.Do(func() {
+					close(entered)
+					select {
+					case <-release:
+					case <-d.ctx.Done():
+					}
+				})
+			}
+			return now
+		},
+	})
+	if err := os.Remove(filepath.Join(root, "item-4")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); !errors.Is(err, folder.ErrScanHeld) {
+		t.Fatalf("scan = %v, want held outbound candidate", err)
+	}
+	now = now.Add(10 * time.Second)
+	blockClock.Store(true)
+	d.startMassDispatcher(d.ctx, f)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatcher did not enter the blocked full revalidation")
+	}
+
+	d.massMu.Lock()
+	cancel, done := d.massCancel, d.massDone
+	d.massMu.Unlock()
+	if cancel == nil || done == nil {
+		t.Fatal("dispatcher lifecycle was not installed")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("dispatcher exited before blocked revalidation was released")
+	default:
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatcher did not join after blocked revalidation returned")
+	}
+	d.stopMassDispatcher(f)
+	if f.Stats().Files != 5 {
+		t.Fatalf("canceled revalidation published held candidate: files=%d", f.Stats().Files)
 	}
 }
 
