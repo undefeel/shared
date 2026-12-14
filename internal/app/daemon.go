@@ -957,13 +957,26 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 func (d *Daemon) Status() Status {
 	cfg := d.Config()
 	st := Status{Running: true, ID: d.ID.ID, Name: cfg.Name, Folder: cfg.Folder, Paused: cfg.Paused, Peers: []PeerStatus{}, Candidates: []Candidate{}, Kinds: []folder.Kind{}}
-	if d.folder != nil {
-		fs := d.folder.Stats()
+	folderRef := d.folder
+	if folderRef != nil {
+		fs := folderRef.Stats()
 		st.Files, st.Bytes, st.LastScan = fs.Files, fs.Bytes, fs.LastScan
-		st.FolderError = d.folder.Blocked()
-		st.ScanError = d.folder.LastScanError()
+		st.FolderError = folderRef.Blocked()
+		st.ScanError = folderRef.LastScanError()
 		if fs.Kinds != nil {
 			st.Kinds = fs.Kinds
+		}
+		if mass := folderRef.MassChangeStatus(); mass != nil {
+			projected := *mass
+			projected.DeleteExamples = append([]string{}, mass.DeleteExamples...)
+			projected.ReplaceExamples = append([]string{}, mass.ReplaceExamples...)
+			if projected.State == "awaiting_decision" && projected.Token == "" {
+				projected.State = "stale"
+				projected.Token = ""
+				projected.ReasonCode = folder.MassChangeCodePersistence
+				projected.Reason = "Mass-change persistence is uncertain; refresh status before deciding."
+			}
+			st.MassChange = &projected
 		}
 	}
 	st.Days, st.Recent = d.act.snapshot(7, 20)
@@ -1004,6 +1017,16 @@ func (d *Daemon) Status() Status {
 		}
 	}
 	d.mu.Unlock()
+	if mass := st.MassChange; mass != nil && massChangeStatusBlocksSync(mass.State) {
+		for i := range st.Peers {
+			if mass.Direction == string(folder.MassChangeInbound) && st.Peers[i].ID != mass.PeerID {
+				continue
+			}
+			if st.Peers[i].State == StateSynced {
+				st.Peers[i].State = StateRetry
+			}
+		}
+	}
 	sort.Slice(st.Peers, func(i, j int) bool { return st.Peers[i].Name < st.Peers[j].Name })
 	// Кандидаты идут из map'ов в случайном порядке; сортируем по ID, чтобы
 	// список в UI не прыгал и слоты трея мапились на одно устройство.
