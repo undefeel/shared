@@ -116,6 +116,95 @@ func TestOutboundScanCannotBypassInboundMassGate(t *testing.T) {
 	}
 }
 
+func TestInboundMassGateAllowsSafeLocalScans(t *testing.T) {
+	for _, state := range []string{"pending", "declined"} {
+		t.Run(state, func(t *testing.T) {
+			home := t.TempDir()
+			f, initialStatus, assessment := prepareInboundScanGate(t, home)
+			defer f.Close()
+			if state == "declined" {
+				if _, err := f.RequestMassChangeDecision(MassChangeInbound, initialStatus.PeerID, initialStatus.Token, MassChangeDecline); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.AssessRemoteSnapshot(assessment); !isMassChangeCode(err, MassChangeCodeDeclined) {
+					t.Fatalf("decline was not enforced: %v", err)
+				}
+			}
+			status := f.MassChangeStatus()
+			if status == nil {
+				t.Fatal("inbound gate disappeared before the scan checks")
+			}
+			beforeStatus := *status
+			_, beforeNoopCursor := f.DurableCursor()
+			if err := f.Scan(); err != nil {
+				t.Fatalf("no-op scan was blocked: %v", err)
+			}
+			_, afterNoopCursor := f.DurableCursor()
+			if afterNoopCursor != beforeNoopCursor {
+				t.Fatalf("no-op scan advanced durable cursor: %d -> %d", beforeNoopCursor, afterNoopCursor)
+			}
+			if !reflect.DeepEqual(f.MassChangeStatus(), &beforeStatus) {
+				t.Fatal("no-op scan changed the inbound proposal")
+			}
+			f.scanMu.Lock()
+			window := f.scanWindow
+			f.scanMu.Unlock()
+			if window != nil || !f.NextOutboundDeadline().IsZero() {
+				t.Fatalf("no-op scan retained an outbound window or deadline: window=%v deadline=%s", window != nil, f.NextOutboundDeadline())
+			}
+
+			added := addMassGateTestFile(t, f, "docs/local-safe-add.txt")
+			if added.Deleted {
+				t.Fatal("safe local addition was not published")
+			}
+			if fi, _, ok := f.Lookup(added.Name); !ok || fi.Deleted {
+				t.Fatalf("safe addition missing from accepted index: %+v, found=%v", fi, ok)
+			}
+			if !reflect.DeepEqual(f.MassChangeStatus(), &beforeStatus) {
+				t.Fatal("safe addition changed the inbound proposal")
+			}
+			if !f.NextOutboundDeadline().IsZero() {
+				t.Fatalf("safe addition retained outbound deadline %s", f.NextOutboundDeadline())
+			}
+
+			beforeHeld := captureScanMassAccepted(t, f)
+			deletedPath := filepath.Join(f.Root, "docs/item-00.txt")
+			if err := os.Remove(deletedPath); err != nil {
+				t.Fatal(err)
+			}
+			writeScanMassFile(t, f.Root, "docs/held-add.txt", []byte("held addition"))
+			requireScanHeld(t, f.Scan())
+			assertScanMassUnpublished(t, f, beforeHeld)
+			if !reflect.DeepEqual(f.MassChangeStatus(), &beforeStatus) {
+				t.Fatal("held delete-plus-add changed the inbound proposal")
+			}
+			if fi, _, ok := f.Lookup("docs/held-add.txt"); ok && !fi.Deleted {
+				t.Fatalf("addition accompanying a delete was published: %+v", fi)
+			}
+
+			writeScanMassFile(t, f.Root, "docs/item-00.txt", []byte("baseline-00"))
+			if err := f.Scan(); err != nil {
+				t.Fatalf("scan after destructive reversion: %v", err)
+			}
+			if fi, _, ok := f.Lookup("docs/item-00.txt"); !ok || fi.Deleted {
+				t.Fatalf("reverted path not live: %+v, found=%v", fi, ok)
+			}
+			if fi, _, ok := f.Lookup("docs/held-add.txt"); !ok || fi.Deleted {
+				t.Fatalf("safe addition did not publish after reversion: %+v, found=%v", fi, ok)
+			}
+			if !reflect.DeepEqual(f.MassChangeStatus(), &beforeStatus) {
+				t.Fatal("reversion scan changed the inbound proposal")
+			}
+			f.scanMu.Lock()
+			window = f.scanWindow
+			f.scanMu.Unlock()
+			if window != nil || !f.NextOutboundDeadline().IsZero() {
+				t.Fatalf("reversion retained destructive evidence: window=%v deadline=%s", window != nil, f.NextOutboundDeadline())
+			}
+		})
+	}
+}
+
 func TestScopedScanAtCapRevalidatesPreviouslyHeldPaths(t *testing.T) {
 	home := t.TempDir()
 	f := newMassGateTestFolder(t, home)

@@ -408,17 +408,22 @@ func TestOutboundScanWindowDeadlinesAndRevalidation(t *testing.T) {
 		requireScanHeld(t, <-result)
 		assertScanMassUnpublished(t, overlap, before)
 		requireScanHeld(t, overlap.RevalidateOutbound(context.Background()))
-		overlap.scanMu.Lock()
-		window := overlap.scanWindow
-		a, b := (*FileInfo)(nil), (*FileInfo)(nil)
-		if window != nil {
-			a, b = window.files["a/one.txt"], window.files["b/two.txt"]
+		deadline := overlap.NextOutboundDeadline()
+		if !deadline.Equal(clock.Add(massScanQuietPeriod)) {
+			t.Fatalf("full union revalidation did not retain the quiet deadline: %s", deadline)
 		}
-		if a == nil || b == nil || !a.Deleted || !b.Deleted {
-			overlap.scanMu.Unlock()
-			t.Fatalf("overlapped scopes were not merged into one candidate: %+v", window)
+		clock = deadline
+		if err := overlap.RevalidateOutbound(context.Background()); err != nil {
+			t.Fatalf("publish fully revalidated union candidate: %v", err)
 		}
-		overlap.scanMu.Unlock()
+		items, _ := overlap.Snapshot()
+		deleted := map[string]bool{}
+		for _, item := range items {
+			deleted[item.Name] = item.Deleted
+		}
+		if !deleted["a/one.txt"] || !deleted["b/two.txt"] {
+			t.Fatalf("full revalidation omitted a held scoped deletion: %+v", deleted)
+		}
 	})
 
 	t.Run("rename is a deletion plus an addition", func(t *testing.T) {

@@ -543,7 +543,7 @@ func (f *Folder) revalidateRootOutbound(ctx context.Context) error {
 	}
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
-	plan, err := makeScanPlan(baseline.files, baseline.clock, baseline.ignore, candidate, patterns, cache, nil, nil, true, f.me)
+	plan, err := makeScanPlan(baseline.files, baseline.clock, baseline.ignore, candidate, patterns, cache, true, f.me)
 	if err != nil {
 		return err
 	}
@@ -575,7 +575,7 @@ func (f *Folder) revalidateRootOutbound(ctx context.Context) error {
 	}
 	if admission.State == MassChangeAllowed {
 		if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
-			window := f.stageOutboundWindowAt(plan, prepared, admissionNow)
+			window := f.stageOutboundWindowAt(prepared, admissionNow)
 			if admissionNow.Before(window.scanDeadlineFor()) {
 				return ErrScanHeld
 			}

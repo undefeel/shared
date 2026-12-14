@@ -112,9 +112,13 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	f.scanMu.Lock()
 	scanPath = f.Root
 	b, err := f.snapshotScan()
-	// Scoped observations cannot validate earlier held paths; any active
-	// outbound window requires a full physical scan before publication.
-	fullRequired := err == nil && (f.scanWindow != nil || !f.scanWindowMatchesBaseline(b))
+	f.mu.Lock()
+	inboundOwnsGate := f.massEnabled && f.massRecord != nil &&
+		f.massRecord.Status.Direction == string(MassChangeInbound)
+	f.mu.Unlock()
+	// Scoped observations cannot validate earlier held paths or safely bypass
+	// the inbound admission gate; use a full physical scan in either case.
+	fullRequired := err == nil && (f.scanWindow != nil || inboundOwnsGate || !f.scanWindowMatchesBaseline(b))
 	f.scanMu.Unlock()
 	if err != nil {
 		return err

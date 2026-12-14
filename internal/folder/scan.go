@@ -623,18 +623,14 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		inboundOwnsGate = protection && f.massRecord != nil &&
 			f.massRecord.Status.Direction == string(MassChangeInbound)
 	}
-	var window *outboundScanWindow
-	if owner == f && protection && scopes != nil {
-		window = f.scanWindow
-		if window != nil {
-			// A scan that began before another window was staged may not
-			// publish its scoped observations alongside unvalidated held files.
-			f.mu.Unlock()
-			f.saveMu.Unlock()
-			return ErrScanHeld
-		}
+	if owner == f && protection && scopes != nil && (f.scanWindow != nil || inboundOwnsGate) {
+		// A scan that began before a window or inbound gate appeared may not
+		// publish scoped observations without a full physical revalidation.
+		f.mu.Unlock()
+		f.saveMu.Unlock()
+		return ErrScanHeld
 	}
-	plan, planErr := makeScanPlan(f.files, f.clock, f.ignore, found, patterns, hashCache, scopes, window, protection, f.me)
+	plan, planErr := makeScanPlan(f.files, f.clock, f.ignore, found, patterns, hashCache, protection, f.me)
 	f.mu.Unlock()
 	if planErr != nil {
 		f.saveMu.Unlock()
@@ -674,35 +670,47 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		}
 		owner.mu.Unlock()
 		if inboundOwnsGate {
-			// The inbound sidecar is exclusive. Keep only the private outbound
-			// candidate and arrange a full revalidation once inbound clears.
-			if gate == nil {
-				owner.stageOutboundWindowAt(plan, prepared, admissionNow)
+			if gate != nil {
+				// Root replacement still requires its independent confirmation.
+				owner.setOutboundDeadline(time.Time{})
+				f.saveMu.Unlock()
+				return ErrScanHeld
 			}
+			counts := prepared.evidence.counts
+			if counts.DeleteCount+counts.ReplaceCount > 0 {
+				owner.stageOutboundWindowAt(prepared, admissionNow)
+				owner.setOutboundDeadline(time.Time{})
+				f.saveMu.Unlock()
+				return ErrScanHeld
+			}
+			// The full scan found no destructive evidence, so any prior hold
+			// has reverted and safe additions or metadata may commit normally.
+			owner.scanWindow = nil
 			owner.setOutboundDeadline(time.Time{})
-			f.saveMu.Unlock()
-			return ErrScanHeld
+			admission.State = MassChangeAllowed
 		}
-		admission, planErr = owner.assessMassChangeLocked(prepared)
-		if planErr != nil && !isMassChangeCode(planErr, MassChangeCodeDeclined) {
-			f.saveMu.Unlock()
-			return planErr
-		}
-		if planErr != nil {
-			admission.State = MassChangeDeclinedState
-		}
-		if gate != nil && admission.State == MassChangeAwaitingRootConfirmation {
-			permit, planErr = owner.authorizeMassChangeRootRebindLocked(prepared, gate.rootToken)
-			if planErr != nil {
+		if !inboundOwnsGate {
+			admission, planErr = owner.assessMassChangeLocked(prepared)
+			if planErr != nil && !isMassChangeCode(planErr, MassChangeCodeDeclined) {
 				f.saveMu.Unlock()
 				return planErr
 			}
-			admission.State = MassChangePermitGranted
-		} else if admission.State == MassChangePermitGranted {
-			permit = admission.Permit
-		}
-		if gate != nil {
-			gate.permit = permit
+			if planErr != nil {
+				admission.State = MassChangeDeclinedState
+			}
+			if gate != nil && admission.State == MassChangeAwaitingRootConfirmation {
+				permit, planErr = owner.authorizeMassChangeRootRebindLocked(prepared, gate.rootToken)
+				if planErr != nil {
+					f.saveMu.Unlock()
+					return planErr
+				}
+				admission.State = MassChangePermitGranted
+			} else if admission.State == MassChangePermitGranted {
+				permit = admission.Permit
+			}
+			if gate != nil {
+				gate.permit = permit
+			}
 		}
 	}
 
@@ -711,7 +719,7 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 			admission.State == MassChangeInProgress || admission.State == MassChangeRevalidating ||
 			(gate != nil && admission.State == MassChangeAwaitingRootConfirmation) {
 			if gate == nil {
-				f.stageOutboundWindowAt(plan, prepared, admissionNow)
+				f.stageOutboundWindowAt(prepared, admissionNow)
 			} else {
 				owner.scanWindow = nil
 			}
@@ -721,7 +729,7 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		}
 		if admission.State == MassChangeAllowed {
 			if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
-				window := owner.stageOutboundWindowAt(plan, prepared, admissionNow)
+				window := owner.stageOutboundWindowAt(prepared, admissionNow)
 				if admissionNow.Before(window.scanDeadlineFor()) {
 					f.saveMu.Unlock()
 					return ErrScanHeld

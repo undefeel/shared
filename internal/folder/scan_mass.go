@@ -6,8 +6,6 @@ import (
 	"errors"
 	"sort"
 	"time"
-
-	"golang.org/x/text/unicode/norm"
 )
 
 // ErrScanHeld is a nonfailure outcome: the candidate remains private and a
@@ -37,13 +35,8 @@ type outboundScanWindow struct {
 	durable         uint64
 	baselineDigest  [32]byte
 	candidateDigest [32]byte
-	started         time.Time
 	quietUntil      time.Time
 	hardDeadline    time.Time
-	files           map[string]*FileInfo
-	ignore          []string
-	hashCache       map[string]scanHashCache
-	clock           uint64
 }
 
 type scanPlan struct {
@@ -144,32 +137,25 @@ func cloneScanFiles(files map[string]*FileInfo) map[string]*FileInfo {
 
 func makeScanPlan(baseline map[string]*FileInfo, acceptedClock uint64, acceptedIgnore []string,
 	found map[string]*FileInfo, patterns []string, cache map[string]scanHashCache,
-	scopes []string, window *outboundScanWindow, assess bool, device string) (*scanPlan, error) {
+	assess bool, device string) (*scanPlan, error) {
 	plan := &scanPlan{patterns: append([]string(nil), patterns...), ignoreChanged: !equalStrings(acceptedIgnore, patterns)}
 	if assess {
 		plan.baseline = visibleMassFiles(baseline, acceptedIgnore)
 		plan.contextDigest = scanIgnoreDigest(patterns)
 	}
 
-	if window != nil && scopes != nil {
-		plan.files = window.files
-		plan.hashCache = window.hashCache
-		mergeScopedScan(plan.files, baseline, found, patterns, scopes)
-		mergeScopedCache(plan.hashCache, cache, scopes)
-	} else {
-		plan.files = cloneScanFiles(baseline)
-		plan.hashCache = cache
-		for name, fi := range found {
-			copy := *fi
-			copy.Version = fi.Version.Copy()
-			plan.files[name] = &copy
+	plan.files = cloneScanFiles(baseline)
+	plan.hashCache = cache
+	for name, fi := range found {
+		copy := *fi
+		copy.Version = fi.Version.Copy()
+		plan.files[name] = &copy
+	}
+	for name, fi := range baseline {
+		if fi.Deleted || found[name] != nil || ignoredWith(patterns, name) {
+			continue
 		}
-		for name, fi := range baseline {
-			if fi.Deleted || found[name] != nil || ignoredWith(patterns, name) {
-				continue
-			}
-			plan.files[name] = &FileInfo{Name: name, Deleted: true, Version: fi.Version.Copy()}
-		}
+		plan.files[name] = &FileInfo{Name: name, Deleted: true, Version: fi.Version.Copy()}
 	}
 
 	names := make([]string, 0, len(plan.files))
@@ -244,59 +230,6 @@ func sameScannedFile(a, b *FileInfo) bool {
 	return true
 }
 
-func mergeScopedScan(next, baseline, found map[string]*FileInfo, patterns, scopes []string) {
-	for name := range next {
-		if scopeCovered(scopes, name) {
-			delete(next, name)
-		}
-	}
-	for name, old := range baseline {
-		if !scopeCovered(scopes, name) {
-			continue
-		}
-		if old.Deleted {
-			copy := *old
-			copy.Version = old.Version.Copy()
-			next[name] = &copy
-			continue
-		}
-		if fi := found[name]; fi != nil {
-			copy := *fi
-			copy.Version = fi.Version.Copy()
-			next[name] = &copy
-		} else if ignoredWith(patterns, name) {
-			copy := *old
-			copy.Version = old.Version.Copy()
-			next[name] = &copy
-		} else {
-			next[name] = &FileInfo{Name: name, Deleted: true, Version: old.Version.Copy()}
-		}
-	}
-	for name, fi := range found {
-		if !scopeCovered(scopes, name) {
-			continue
-		}
-		if baseline[name] == nil {
-			copy := *fi
-			copy.Version = fi.Version.Copy()
-			next[name] = &copy
-		}
-	}
-}
-
-func mergeScopedCache(dst, src map[string]scanHashCache, scopes []string) {
-	for disk := range dst {
-		if scopeCovered(scopes, norm.NFC.String(disk)) {
-			delete(dst, disk)
-		}
-	}
-	for disk, value := range src {
-		if scopeCovered(scopes, norm.NFC.String(disk)) {
-			dst[disk] = value
-		}
-	}
-}
-
 func scanIgnoreDigest(patterns []string) [32]byte {
 	canonical := append([]string(nil), patterns...)
 	sort.Strings(canonical)
@@ -330,7 +263,7 @@ func combineScanCandidateDigest(recordDigest, contextDigest [32]byte) [32]byte {
 	return digest
 }
 
-func (f *Folder) stageOutboundWindowAt(plan *scanPlan, prepared preparedMassAssessment, now time.Time) *outboundScanWindow {
+func (f *Folder) stageOutboundWindowAt(prepared preparedMassAssessment, now time.Time) *outboundScanWindow {
 	e := prepared.evidence
 	w := f.scanWindow
 	if w == nil || w.binding != e.binding || w.storeID != e.storeID ||
@@ -339,13 +272,12 @@ func (f *Folder) stageOutboundWindowAt(plan *scanPlan, prepared preparedMassAsse
 		w = &outboundScanWindow{
 			storeID: e.storeID, binding: e.binding, confirmed: e.confirmedGeneration,
 			durable: e.baselineGeneration, baselineDigest: e.baselineDigest,
-			started: now, quietUntil: now.Add(massScanQuietPeriod), hardDeadline: now.Add(massScanHardCap),
+			quietUntil: now.Add(massScanQuietPeriod), hardDeadline: now.Add(massScanHardCap),
 		}
 	} else if w.candidateDigest != e.candidateDigest {
 		w.quietUntil = now.Add(massScanQuietPeriod)
 	}
 	w.candidateDigest = e.candidateDigest
-	w.files, w.ignore, w.hashCache, w.clock = plan.files, append([]string(nil), plan.patterns...), plan.hashCache, plan.clock
 	f.scanWindow = w
 	f.setOutboundDeadline(w.scanDeadlineFor())
 	return w
