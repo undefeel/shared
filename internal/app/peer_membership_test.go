@@ -104,7 +104,8 @@ func TestPeerMembershipSaveFailuresKeepLiveAndDurableDecision(t *testing.T) {
 func TestUnpairMembershipFailureDrainsAndRetryConverges(t *testing.T) {
 	d := folderDaemon(t)
 	id := membershipTestID(3)
-	peers := []config.Peer{{ID: id, Name: "remove-me"}}
+	keepID := membershipTestID(6)
+	peers := []config.Peer{{ID: id, Name: "remove-me"}, {ID: keepID, Name: "keep-me"}}
 	installMembershipConfig(t, d, peers)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -148,7 +149,7 @@ func TestUnpairMembershipFailureDrainsAndRetryConverges(t *testing.T) {
 	if d.isPeer(id) {
 		t.Fatal("removed peer remained authorized while runner drained")
 	}
-	if got, err := config.Load(d.Home); err != nil || len(got.Peers) != 0 {
+	if got, err := config.Load(d.Home); err != nil || len(got.Peers) != 1 || got.Peers[0].ID != keepID {
 		t.Fatalf("saved config during drain = %#v, err=%v", got, err)
 	}
 	d.mu.Lock()
@@ -170,6 +171,25 @@ func TestUnpairMembershipFailureDrainsAndRetryConverges(t *testing.T) {
 		t.Fatal("peer was reauthorized after persisted removal")
 	}
 
+	// An unrelated missing ID must not repair this removal or sync kept peers.
+	d.mu.Lock()
+	delete(d.peers, keepID)
+	d.mu.Unlock()
+	unrelatedID := membershipTestID(5)
+	if err := d.Unpair(unrelatedID); err == nil {
+		t.Fatal("Unpair of an unrelated absent ID succeeded")
+	}
+	d.mu.Lock()
+	_, keepRunnerStarted := d.peers[keepID]
+	d.mu.Unlock()
+	if keepRunnerStarted {
+		t.Fatal("no-op Unpair started a runner for a kept peer")
+	}
+	_, _, members := d.folder.PeerACKState()
+	if !contains(members, id) {
+		t.Fatalf("unrelated Unpair changed stale membership: %v", members)
+	}
+
 	// Repeated Unpair repairs the stale durable superset without restoring access.
 	d.peerMembershipHook = nil
 	if err := d.Unpair(id); err != nil {
@@ -178,9 +198,12 @@ func TestUnpairMembershipFailureDrainsAndRetryConverges(t *testing.T) {
 	if d.isPeer(id) {
 		t.Fatal("retry reauthorized removed peer")
 	}
-	_, _, members := d.folder.PeerACKState()
-	if len(members) != 0 {
+	_, _, members = d.folder.PeerACKState()
+	if len(members) != 1 || members[0] != keepID {
 		t.Fatalf("durable membership after retry = %v", members)
+	}
+	if d.isPeer(id) || !d.isPeer(keepID) {
+		t.Fatalf("authorization after retry: removed=%v kept=%v", d.isPeer(id), d.isPeer(keepID))
 	}
 }
 

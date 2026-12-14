@@ -1048,6 +1048,18 @@ func (d *Daemon) Pair(id, name, addr string) error {
 	if id == d.ID.ID {
 		return errors.New("that is this device's own ID")
 	}
+	if name == "" {
+		d.mu.Lock()
+		disc := d.disc
+		d.mu.Unlock()
+		if disc != nil {
+			for _, dev := range disc.Devices() {
+				if dev.ID == id {
+					name = dev.Name
+				}
+			}
+		}
+	}
 	if d.peerMembershipAttemptHook != nil {
 		d.peerMembershipAttemptHook()
 	}
@@ -1088,16 +1100,15 @@ func (d *Daemon) Unpair(id string) error {
 	}
 	candidate := d.Config()
 	if !candidate.RemovePeer(id) {
-		needsRepair := !d.peerMembershipMatchesConfigLocked()
+		_, _, durable := d.folder.PeerACKState()
+		if !contains(durable, id) {
+			return errors.New("no such paired device")
+		}
 		if err := d.reconcilePeerMembershipLocked(); err != nil {
 			return err
 		}
-		d.syncPeersLocked()
-		if needsRepair {
-			d.changed()
-			return nil
-		}
-		return errors.New("no such paired device")
+		d.changed()
+		return nil
 	}
 	if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
 		return err
