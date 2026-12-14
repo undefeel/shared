@@ -137,6 +137,74 @@ func testSaveFailure(t *testing.T, hook string) {
 		t.Fatal(p)
 	}
 }
+func TestLegacySaveDurabilityBarrier(t *testing.T) {
+	f := persistFolder(t)
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+	before := readPersisted(t, f)
+	durableBefore := f.durableGeneration
+
+	f.mu.Lock()
+	f.files["a"].Version["me"]++
+	f.mu.Unlock()
+
+	boom := errors.New("injected full-sync failure")
+	var flushes []string
+	f.SetPersistenceProbe(PersistenceProbe{
+		Flush: func(kind, phase string, _, _ uint64) {
+			flushes = append(flushes, fmt.Sprintf("%s:%s", phase, kind))
+		},
+		Fault: func(kind, _ string, _, _ uint64) error {
+			if kind == "FULLFSYNC" {
+				return boom
+			}
+			return nil
+		},
+	})
+	err := f.save()
+	if platformOps().fullSync != nil {
+		if !errors.Is(err, boom) {
+			t.Fatalf("save error=%v, want injected FULLFSYNC failure", err)
+		}
+		after := readPersisted(t, f)
+		if after.Generation != before.Generation || after.Files[0].Version["me"] != before.Files[0].Version["me"] {
+			t.Fatalf("failed full sync renamed new index: before=%+v after=%+v", before, after)
+		}
+		if f.durableGeneration != durableBefore {
+			t.Fatalf("failed full sync advanced durable generation: %d -> %d", durableBefore, f.durableGeneration)
+		}
+		if len(flushes) != 2 || flushes[0] != "index:fsync" || flushes[1] != "index:FULLFSYNC" {
+			t.Fatalf("flush sequence before failed rename: %v", flushes)
+		}
+		temps, globErr := filepath.Glob(filepath.Join(filepath.Dir(f.statePath), ".sharedir-index-*"))
+		if globErr != nil || len(temps) != 0 {
+			t.Fatalf("temporary files after failed full sync: %v %v", temps, globErr)
+		}
+
+		f.SetPersistenceProbe(PersistenceProbe{})
+		if err := f.save(); err != nil {
+			t.Fatalf("save after full-sync retry: %v", err)
+		}
+		after = readPersisted(t, f)
+		if after.Generation <= before.Generation || after.Files[0].Version["me"] != 2 {
+			t.Fatalf("successful retry did not persist index: %+v", after)
+		}
+		return
+	}
+
+	if err != nil {
+		t.Fatalf("Linux fsync-only save failed: %v", err)
+	}
+	if len(flushes) != 2 || flushes[0] != "index:fsync" || flushes[1] != "index-dir:fsync" {
+		t.Fatalf("Linux flush sequence=%v, want file and directory fsync only", flushes)
+	}
+	after := readPersisted(t, f)
+	if f.durableGeneration <= durableBefore || after.Files[0].Version["me"] != 2 {
+		t.Fatalf("Linux fsync did not persist index: generation=%d state=%+v", f.durableGeneration, after)
+	}
+}
+
 func TestSaveFailures(t *testing.T) {
 	for _, fault := range []string{"marshal", "rename", "file sync", "dir sync"} {
 		t.Run(fault, func(t *testing.T) { testSaveFailure(t, fault) })

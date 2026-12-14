@@ -110,16 +110,6 @@ func (h *persistHooks) counterPointer() *PersistenceCounters {
 	return &h.counters
 }
 
-// The override wrappers account for the configured sync hook as one attempt,
-// without changing the existing probe path. Production hooks use fsyncOnly or
-// durableFile directly, which already account each actual syscall separately.
-func (h *persistHooks) fsyncOnlyWithOverride(file *os.File, phase string) error {
-	if h.syncFile != nil {
-		return h.flushOverride(file, "fsync", h.syncFile)
-	}
-	return h.fsyncOnly(file, phase)
-}
-
 func (h *persistHooks) durableFileWithOverride(file *os.File, phase string) error {
 	if h.syncFile != nil {
 		return h.flushOverride(file, "fsync", h.syncFile)

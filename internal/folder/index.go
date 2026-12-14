@@ -442,7 +442,7 @@ func (f *Folder) persistLocked(p persisted) error {
 	} else if n != len(data) {
 		return io.ErrShortWrite
 	}
-	if err := f.persistHooks.fsyncOnlyWithOverride(tmp, "index"); err != nil {
+	if err := f.persistHooks.durableFileWithOverride(tmp, "index"); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
