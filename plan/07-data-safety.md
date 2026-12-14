@@ -60,6 +60,7 @@
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | in_progress | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-10 | История и подтверждения в Linux | 07-08 при интеграции | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / luna | in_progress | task_9a5489832a3c | ctx_c33dfad0e64b |
+| 07-10F | Поколение страницы, привязки QML и результат восстановления | 07-10 | `omarchy/sharedir/` | L2 / luna | in_progress | task_d5198934e043 | ctx_d204a54f15b2 |
 | 07-11A | Воспроизводимые сценарии замеров без изменения продукта | 07-05 | `internal/app/perf_write_workloads_test.go` | L2 / luna | done | task_443cd6fd71df | ctx_9ac96ea954f9 |
 | 07-11B | Учёт служебных записей и сбросов | 07-11A | `internal/folder/{index,write_stats}.go`, `internal/app/activity.go` | L3 / luna | review | task_5e923cab2921 | ctx_13a0927bfe96 |
 | 07-11BF | Сохранить аппаратный сброс индекса macOS при учёте записи | 07-11B | `internal/folder/{index,write_stats}.go`, тесты | L2 / luna | in_progress | task_4ea7cf325450 | ctx_32842e43dda8 |
