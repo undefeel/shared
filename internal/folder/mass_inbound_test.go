@@ -182,9 +182,231 @@ func TestMassInboundSnapshotSelectionMatchesApplyDecisions(t *testing.T) {
 	if completed, err := f.CompleteInboundSnapshot(evidence, true, true, false, candidate); err != nil || !completed {
 		t.Fatalf("durable completion after all actual effects = %v, %v", completed, err)
 	}
+	if candidate[0].Disk != "untrusted/local-only/path" || candidate[0].StoreDeletedAt != 123 {
+		t.Fatal("assessment mutated caller-owned disk-only fields")
+	}
 	if f.MassChangeStatus() != nil {
 		t.Fatal("ordinary admission created durable mass-change state")
 	}
+}
+
+func TestMassInboundSnapshotRejectsMalformedTombstonesBeforeGateTransitions(t *testing.T) {
+	home := t.TempDir()
+	f := newMassGateTestFolder(t, home)
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	peerID := testMassPeerID()
+	decisionPeer := identity.ShortID(peerID)
+	if err := os.WriteFile(filepath.Join(f.Root, ignoreFile), []byte("ignored/*\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	retired := retireInboundFixture(t, f, peerID)
+	for i := range 10 {
+		addMassGateTestFile(t, f, fmt.Sprintf("files/item-%02d", i))
+	}
+	candidate := inboundSnapshotWithDeletes(t, f, "files/item-00", "files/item-01", "files/item-02")
+	ignored := FileInfo{Name: "ignored/base", Size: 1, Hash: strings.Repeat("a", 64), Version: Vector{"remote": 1}}
+	candidate = append(candidate, ignored, retired)
+
+	admission, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 41, true, true, false, candidate)
+	if err != nil || admission.State != MassChangeDecisionRequired || admission.Counts.DeleteCount != 3 {
+		t.Fatalf("initial assessment = %+v, %v; want pending proposal for three deletions", admission, err)
+	}
+	pending := f.MassChangeStatus()
+	if pending == nil || pending.State != "awaiting_decision" || pending.Token == "" {
+		t.Fatalf("pending proposal = %+v", pending)
+	}
+
+	cloneCandidate := func() []FileInfo {
+		return append([]FileInfo(nil), candidate...)
+	}
+	overlongPeer := Vector{strings.Repeat("x", 257): 1}
+	replaceRetired := func(version Vector) []FileInfo {
+		records := cloneCandidate()
+		for i := range records {
+			if records[i].Name == retired.Name {
+				records[i].Version = version
+				return records
+			}
+		}
+		t.Fatal("retired tombstone missing from full snapshot")
+		return nil
+	}
+	invalid := []struct {
+		name    string
+		records []FileInfo
+	}{
+		{name: "ignored empty vector", records: append(cloneCandidate(), FileInfo{Name: "ignored/bad-empty", Deleted: true})},
+		{name: "ignored overlong component", records: append(cloneCandidate(), FileInfo{Name: "ignored/bad-peer", Deleted: true, Version: overlongPeer})},
+		{name: "retired empty vector", records: replaceRetired(nil)},
+		{name: "retired overlong component", records: replaceRetired(overlongPeer)},
+	}
+	liveEmpty := cloneCandidate()
+	for i := range liveEmpty {
+		if liveEmpty[i].Name == "files/item-00" {
+			liveEmpty[i].Deleted = true
+			liveEmpty[i].Hash = ""
+			liveEmpty[i].Size = 0
+			liveEmpty[i].Version = nil
+			break
+		}
+	}
+	invalid = append(invalid, struct {
+		name    string
+		records []FileInfo
+	}{name: "live empty deletion vector", records: liveEmpty})
+
+	assertPending := func(where string) {
+		t.Helper()
+		got := f.MassChangeStatus()
+		if got == nil || got.State != pending.State || got.Token != pending.Token {
+			t.Fatalf("%s changed pending proposal: got %+v, want token %q", where, got, pending.Token)
+		}
+	}
+	for _, test := range invalid {
+		if _, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 41, true, true, false, test.records); !isMassChangeCode(err, MassChangeCodeInvalid) {
+			t.Fatalf("%s assessment error = %v; want invalid", test.name, err)
+		}
+		assertPending(test.name)
+	}
+
+	if _, err := f.RequestMassChangeDecision(MassChangeInbound, peerID, pending.Token, MassChangeApprove); err != nil {
+		t.Fatal(err)
+	}
+	admission, evidence, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 41, true, true, false, candidate)
+	if err != nil || admission.State != MassChangePermitGranted || evidence.Permit() == nil {
+		t.Fatalf("approved assessment = %+v, %v", admission, err)
+	}
+	for _, test := range invalid {
+		if completed, err := f.CompleteInboundSnapshot(evidence, true, true, false, test.records); completed || !isMassChangeCode(err, MassChangeCodeInvalid) {
+			t.Fatalf("%s completion = %v, %v; want invalid", test.name, completed, err)
+		}
+		if got := f.MassChangeStatus(); got == nil || got.State != "applying" {
+			t.Fatalf("%s completion changed applying gate: %+v", test.name, got)
+		}
+	}
+
+	root, statePath := f.Root, f.statePath
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = nil
+	reopened, err := Open(root, statePath, "local", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f = fastFolder(reopened)
+	defer f.Close()
+	if err := f.EnableMassProtection(); err != nil {
+		t.Fatal(err)
+	}
+	assertInterrupted := func(where string) {
+		t.Helper()
+		if got := f.MassChangeStatus(); got == nil || got.State != "interrupted_apply" {
+			t.Fatalf("%s changed interrupted provenance: %+v", where, got)
+		}
+	}
+	assertInterrupted("restart")
+	for _, test := range invalid {
+		if _, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 41, true, true, false, test.records); !isMassChangeCode(err, MassChangeCodeInvalid) {
+			t.Fatalf("%s interrupted assessment error = %v; want invalid", test.name, err)
+		}
+		assertInterrupted(test.name)
+	}
+
+	// With no otherwise-selected work, an empty vector loses to the live local
+	// version. It must still be rejected before the interrupted gate can clear.
+	noWork, _ := f.Snapshot()
+	noWork = append(noWork, ignored, retired)
+	for i := range noWork {
+		if noWork[i].Name == "files/item-00" {
+			noWork[i].Deleted = true
+			noWork[i].Hash = ""
+			noWork[i].Size = 0
+			noWork[i].Version = nil
+			break
+		}
+	}
+	if _, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 41, true, true, false, noWork); !isMassChangeCode(err, MassChangeCodeInvalid) {
+		t.Fatalf("no-work live deletion assessment error = %v; want invalid", err)
+	}
+	assertInterrupted("empty-vector no-work candidate")
+}
+
+func TestMassInboundSnapshotAcceptsAckBoundaryVectors(t *testing.T) {
+	f := newMassGateTestFolder(t, t.TempDir())
+	defer f.Close()
+	peerID := testMassPeerID()
+	decisionPeer := identity.ShortID(peerID)
+	boundaryID := strings.Repeat("x", 256)
+	deletionVector := make(Vector, 64)
+	deletionVector[boundaryID] = 1
+	for i := 1; i < 64; i++ {
+		deletionVector[fmt.Sprintf("peer-%02d", i)] = uint64(i + 1)
+	}
+	longLivePeer := strings.Repeat("q", 257)
+	candidate := []FileInfo{
+		{Name: "deleted/boundary", Deleted: true, Version: deletionVector},
+		{Name: "live/empty-version", Size: 1, Hash: strings.Repeat("a", 64), Version: Vector{}},
+		{Name: "live/long-peer", Size: 1, Hash: strings.Repeat("b", 64), Version: Vector{longLivePeer: 1}},
+	}
+	admission, evidence, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 0, true, true, false, candidate)
+	if err != nil || admission.State != MassChangeAllowed || evidence == nil {
+		t.Fatalf("boundary assessment = %+v, %v; want allowed", admission, err)
+	}
+	for _, fi := range candidate {
+		if !evidence.Allows(peerID, decisionPeer, massGateTestEpoch, 0, fi) {
+			t.Errorf("valid boundary record %q was not admitted", fi.Name)
+		}
+	}
+}
+
+func retireInboundFixture(t *testing.T, f *Folder, peerID string) FileInfo {
+	t.Helper()
+	retired := addMassGateTestFile(t, f, "retired/item")
+	if err := os.Remove(filepath.Join(f.Root, retired.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	var tombstone FileInfo
+	files, _ := f.Snapshot()
+	for _, fi := range files {
+		if fi.Name == retired.Name && fi.Deleted {
+			tombstone = fi
+			break
+		}
+	}
+	if tombstone.Name == "" {
+		t.Fatal("retired fixture did not produce a tombstone")
+	}
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
+	storeEpoch, membershipEpoch := f.PeerACKEpoch()
+	baselineEpoch, cursor := f.DurableCursor()
+	if baselineEpoch != storeEpoch {
+		t.Fatalf("store epoch changed during retired fixture setup: %q != %q", baselineEpoch, storeEpoch)
+	}
+	challenge, err := f.BeginPeerBaseline(peerID, massGateTestEpoch, storeEpoch, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Acknowledge(peerID, storeEpoch, massGateTestEpoch, membershipEpoch, []FileInfo{tombstone}, challenge); err != nil {
+		t.Fatal(err)
+	}
+	collected, err := f.CollectTombstones(time.Now().Add(tombstoneRetention + time.Hour))
+	if err != nil || collected != 1 {
+		t.Fatalf("retired fixture collection = %d, %v; want one", collected, err)
+	}
+	return tombstone
 }
 
 func TestMassInboundSnapshotUsesFullResetBeyondQueueWindow(t *testing.T) {
@@ -205,14 +427,25 @@ func TestMassInboundSnapshotUsesFullResetBeyondQueueWindow(t *testing.T) {
 			candidate[i].Version = Vector{"local": 1, "remote": 1}
 		}
 	}
+	for i, j := 0, len(candidate)-1; i < j; i, j = i+1, j-1 {
+		candidate[i], candidate[j] = candidate[j], candidate[i]
+	}
 	first, _, err := f.AssessInboundSnapshot(peerID, "large peer", decisionPeer, massGateTestEpoch, 0, true, true, false, candidate)
 	if err != nil || first.State != MassChangeAllowed || first.Counts.DeleteCount != 1000 || first.Counts.BaselineFiles != 10001 {
 		t.Fatalf("first complete snapshot = %+v, %v; want 1,000/10,001 ordinary", first, err)
 	}
-	candidate[len(candidate)-1].Deleted = true
-	candidate[len(candidate)-1].Hash = ""
-	candidate[len(candidate)-1].Size = 0
-	candidate[len(candidate)-1].Version = Vector{"local": 1, "remote": 1}
+	if len(first.Counts.DeleteExamples) != 10 {
+		t.Fatalf("delete examples = %v; want first ten sorted names", first.Counts.DeleteExamples)
+	}
+	for i, name := range first.Counts.DeleteExamples {
+		if want := fmt.Sprintf("docs/item-%05d", i); name != want {
+			t.Fatalf("delete example %d = %q; want %q", i, name, want)
+		}
+	}
+	candidate[0].Deleted = true
+	candidate[0].Hash = ""
+	candidate[0].Size = 0
+	candidate[0].Version = Vector{"local": 1, "remote": 1}
 	full, _, err := f.AssessInboundSnapshot(peerID, "large peer", decisionPeer, massGateTestEpoch, 1, true, true, false, candidate)
 	if err != nil || full.State != MassChangeDecisionRequired || full.Counts.DeleteCount != 1001 || full.Counts.BaselineFiles != 10001 {
 		t.Fatalf("full snapshot = %+v, %v; want 1,001/10,001 decision", full, err)

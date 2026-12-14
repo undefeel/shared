@@ -176,11 +176,10 @@ func (f *Folder) AssessInboundSnapshot(
 		decisionPeer != identity.ShortID(peerID) {
 		return MassChangeAdmission{}, nil, massChangeError(MassChangeCodeInvalid)
 	}
-	remote, err := canonicalInboundSnapshot(records)
-	if err != nil {
+	if err := validateInboundSnapshot(records); err != nil {
 		return MassChangeAdmission{}, nil, err
 	}
-	remoteRecordDigest, err := massDigest(remote)
+	remoteRecordDigest, err := massDigest(records)
 	if err != nil {
 		return MassChangeAdmission{}, nil, massChangeError(MassChangeCodeInvalid)
 	}
@@ -191,7 +190,7 @@ func (f *Folder) AssessInboundSnapshot(
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
 
-	state, err := f.inboundSnapshotLocked(peerID, peerName, decisionPeer, remoteEpoch, remoteCursor, remote, candidateDigest)
+	state, err := f.inboundSnapshotLocked(peerID, peerName, decisionPeer, remoteEpoch, remoteCursor, records, candidateDigest)
 	if err != nil {
 		return MassChangeAdmission{}, nil, err
 	}
@@ -221,11 +220,10 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	if evidence.admissionState == MassChangePermitGranted && evidence.permit == nil {
 		return false, massChangeError(MassChangeCodeStale)
 	}
-	remote, err := canonicalInboundSnapshot(records)
-	if err != nil {
+	if err := validateInboundSnapshot(records); err != nil {
 		return false, err
 	}
-	remoteRecordDigest, err := massDigest(remote)
+	remoteRecordDigest, err := massDigest(records)
 	if err != nil {
 		return false, massChangeError(MassChangeCodeInvalid)
 	}
@@ -235,7 +233,7 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	f.saveMu.Lock()
 	state, snapshotErr := f.inboundSnapshotLocked(
 		evidence.peerID, evidence.peerName, evidence.decisionPeer,
-		evidence.remoteEpoch, evidence.remoteCursor, remote, candidateDigest,
+		evidence.remoteEpoch, evidence.remoteCursor, records, candidateDigest,
 	)
 	f.saveMu.Unlock()
 	f.scanMu.Unlock()
@@ -282,34 +280,49 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	return true, nil
 }
 
-func canonicalInboundSnapshot(records []FileInfo) ([]FileInfo, error) {
+func validateInboundSnapshot(records []FileInfo) error {
 	if len(records) == 0 {
-		return nil, nil
+		return nil
 	}
-	remote := make([]FileInfo, len(records))
-	for i, fi := range records {
+	seen := make(map[string]struct{}, len(records))
+	for _, fi := range records {
 		if len(fi.Name) > 4096 || len(fi.Version) > 64 || !validName(fi.Name) || fi.Size < 0 {
-			return nil, massChangeError(MassChangeCodeInvalid)
+			return massChangeError(MassChangeCodeInvalid)
 		}
+		if _, ok := seen[fi.Name]; ok {
+			return massChangeError(MassChangeCodeInvalid)
+		}
+		seen[fi.Name] = struct{}{}
 		if !fi.Deleted && !validSHA256(fi.Hash) {
-			return nil, massChangeError(MassChangeCodeInvalid)
+			return massChangeError(MassChangeCodeInvalid)
+		}
+		if fi.Deleted && len(fi.Version) == 0 {
+			return massChangeError(MassChangeCodeInvalid)
 		}
 		for peer, counter := range fi.Version {
-			if peer == "" || counter == 0 {
-				return nil, massChangeError(MassChangeCodeInvalid)
+			if peer == "" || counter == 0 || (fi.Deleted && len(peer) > 256) {
+				return massChangeError(MassChangeCodeInvalid)
 			}
 		}
-		fi.Disk = ""
-		fi.StoreDeletedAt = 0
-		remote[i] = fi
 	}
-	sort.Slice(remote, func(i, j int) bool { return remote[i].Name < remote[j].Name })
-	for i := 1; i < len(remote); i++ {
-		if remote[i-1].Name == remote[i].Name {
-			return nil, massChangeError(MassChangeCodeInvalid)
-		}
+	return nil
+}
+
+func addInboundExample(examples []string, name string) []string {
+	index := sort.SearchStrings(examples, name)
+	if index == len(examples) && len(examples) == 10 {
+		return examples
 	}
-	return remote, nil
+	if index < len(examples) && examples[index] == name {
+		return examples
+	}
+	examples = append(examples, "")
+	copy(examples[index+1:], examples[index:])
+	examples[index] = name
+	if len(examples) > 10 {
+		examples = examples[:10]
+	}
+	return examples
 }
 
 // inboundSnapshotLocked requires scanMu → saveMu and takes mu only while
@@ -360,6 +373,8 @@ func (f *Folder) inboundSnapshotLocked(
 		if act == skip && !concurrentDeleteMerge {
 			continue
 		}
+		r.Disk = ""
+		r.StoreDeletedAt = 0
 		selected = append(selected, r)
 		if local == nil || local.Deleted {
 			continue
@@ -367,15 +382,11 @@ func (f *Folder) inboundSnapshotLocked(
 		if r.Deleted {
 			if act != skip { // concurrent delete losing to a live local file is vector reconciliation only
 				counts.DeleteCount++
-				if len(counts.DeleteExamples) < 10 {
-					counts.DeleteExamples = append(counts.DeleteExamples, r.Name)
-				}
+				counts.DeleteExamples = addInboundExample(counts.DeleteExamples, r.Name)
 			}
 		} else if r.Hash != local.Hash && (act == take || act == takeWithConflict) {
 			counts.ReplaceCount++
-			if len(counts.ReplaceExamples) < 10 {
-				counts.ReplaceExamples = append(counts.ReplaceExamples, r.Name)
-			}
+			counts.ReplaceExamples = addInboundExample(counts.ReplaceExamples, r.Name)
 		}
 	}
 	f.mu.Unlock()
@@ -424,7 +435,6 @@ func (f *Folder) inboundSnapshotLocked(
 		},
 		selectedCount: len(selected),
 	}
-	state.prepared.evidence.counts = counts
 	return state, nil
 }
 
