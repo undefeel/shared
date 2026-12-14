@@ -35,6 +35,7 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 			r := incoming("body", Vector{"B": 2}, 200e9)
 			r.Exec = true
 			calls := 0
+			beforeWrites := n.f.WriteStats()
 			a, b := n.f.ApplyRemote(context.Background(), "B", []FileInfo{r}, func(_ context.Context, _ FileInfo, w io.Writer) error {
 				calls++
 				_, e := io.WriteString(w, "body")
@@ -49,6 +50,16 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 			}
 			if calls != want {
 				t.Fatalf("fetch=%d want=%d", calls, want)
+			}
+			afterWrites := n.f.WriteStats()
+			cloneBytes := afterWrites.CloneFallbackBytes - beforeWrites.CloneFallbackBytes +
+				afterWrites.CoWCloneBytes - beforeWrites.CoWCloneBytes
+			wantClones := uint64(len("body"))
+			if !changed {
+				wantClones *= 2 // donor reuse plus apply staging
+			}
+			if cloneBytes != wantClones {
+				t.Fatalf("clone bytes=%d want=%d stats before=%+v after=%+v", cloneBytes, wantClones, beforeWrites, afterWrites)
 			}
 			body, _ := os.ReadFile(filepath.Join(n.f.Root, "x"))
 			if string(body) != "body" {
@@ -83,6 +94,52 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 				t.Fatalf("permissions=%o", st.Mode().Perm())
 			}
 		})
+	}
+}
+
+func TestReuseValidationPreservesSubstitutedLeaf(t *testing.T) {
+	n := reuseSeed(t)
+	r := incoming("body", Vector{"B": 1}, 200e9)
+	fetchCalls := 0
+	var replacedPath string
+	tmp, err := n.f.downloadOrReuseWith(context.Background(), r, func(_ context.Context, _ FileInfo, w io.Writer) error {
+		fetchCalls++
+		_, err := io.WriteString(w, "body")
+		return err
+	}, func(src *os.File, name string, size int64) (*os.File, error) {
+		dst, err := n.f.root.cloneFile(src, name, size)
+		if err != nil {
+			return dst, err
+		}
+		replacedPath = filepath.Join(n.f.Root, name)
+		if err := os.Remove(replacedPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(replacedPath, []byte("replacement"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return dst, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.f.root.unlink(tmp, false)
+	if fetchCalls != 1 {
+		t.Fatalf("fetch calls=%d, want fallback once", fetchCalls)
+	}
+	if tmp == filepath.Base(replacedPath) {
+		t.Fatal("returned substituted staging leaf")
+	}
+	got, err := os.ReadFile(filepath.Join(n.f.Root, tmp))
+	if err != nil || string(got) != "body" {
+		t.Fatalf("returned body=%q err=%v", got, err)
+	}
+	got, err = os.ReadFile(replacedPath)
+	if err != nil || string(got) != "replacement" {
+		t.Fatalf("replacement=%q err=%v", got, err)
+	}
+	if stats := n.f.WriteStats(); stats.DeltaNetworkBytesAvoided != 0 {
+		t.Fatalf("rejected reuse reported delta savings: %+v", stats)
 	}
 }
 

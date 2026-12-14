@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync/atomic"
 )
 
 const (
@@ -92,28 +93,51 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 		return "", false, nil
 	}
 	name = tmpPrefix + captureToken()
-	dst, e := f.root.cloneFile(src, name, base.Size)
+	parent, leaf, e := f.root.parent(name, false)
 	if e != nil {
+		return "", false, e
+	}
+	dst, e := f.cloneFile(src, name, base.Size)
+	if e != nil {
+		_ = parent.Close()
 		if errors.Is(e, errCloneChanged) {
 			return "", false, nil
 		}
 		return "", false, e
 	}
+	cleanupExpected := dst
+	var identity *os.File
 	keep := false
 	defer func() {
 		if !keep {
-			if e := f.root.unlink(name, false); e != nil && !os.IsNotExist(e) {
-				err = e
+			if cleanupErr := removeHistoryClone(parent, leaf, cleanupExpected); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
 			}
 			name = ""
 		}
+		if dst != nil {
+			_ = dst.Close()
+		}
+		if identity != nil {
+			_ = identity.Close()
+		}
+		_ = parent.Close()
 	}()
+	identity, e = duplicateCloseOnExec(dst)
+	if e != nil {
+		return name, false, e
+	}
+	cleanupExpected = identity
 	req := DeltaRequest{Protocol: 2, Name: fi.Name, TargetHash: fi.Hash, TargetSize: fi.Size, BaseHash: hash, BaseSize: base.Size, BlockSize: DeltaBlockSize, Blocks: blocks}
+	var received atomic.Uint64
 	e = fetch(ctx, req, func(b DeltaBlock) error {
+		received.Add(uint64(len(b.Data)))
+		f.persistHooks.writeAccounting.addDeltaPayloadBytes(len(b.Data))
 		if b.Offset < 0 || b.Offset > fi.Size || int64(len(b.Data)) > fi.Size-b.Offset {
 			return errors.New("invalid delta block")
 		}
 		n, e := dst.WriteAt(b.Data, b.Offset)
+		f.persistHooks.writeAccounting.addDeltaPatchBytes(n)
 		if e == nil && n != len(b.Data) {
 			e = io.ErrShortWrite
 		}
@@ -147,10 +171,14 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 	if closeErr := dst.Close(); e == nil {
 		e = closeErr
 	}
+	dst = nil
 	if closeErr := src.Close(); e == nil {
 		e = closeErr
 	}
 	src = nil
+	if e == nil {
+		e = verifyCloneLeaf(parent, leaf, identity)
+	}
 	if e != nil {
 		if ctx.Err() != nil {
 			return name, false, ctx.Err()
@@ -161,5 +189,6 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 		return name, false, ctx.Err()
 	}
 	keep = true
+	f.persistHooks.writeAccounting.addDeltaNetworkBytesAvoided(fi.Size, received.Load())
 	return name, true, nil
 }

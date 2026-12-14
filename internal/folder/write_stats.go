@@ -5,37 +5,46 @@ import (
 	"sync/atomic"
 )
 
-// WriteStats is an immutable snapshot of persistence I/O observed by one
-// Folder lifetime. Bytes are positive counts returned by hooked Write calls;
-// flush attempts are observed at persistence hooks, not inferred from file
-// sizes, renames, serialization lengths, or external open descriptors.
+// WriteStats is an immutable snapshot of persistence and staging activity
+// observed by one Folder lifetime. Persistence bytes count hooked writes;
+// clone and delta totals count their actual operations and payloads.
 type WriteStats struct {
-	IndexBytes           uint64 `json:"index_bytes"`
-	JournalBytes         uint64 `json:"journal_bytes"`
-	IntentBytes          uint64 `json:"intent_bytes"`
-	HistoryMetadataBytes uint64 `json:"history_metadata_bytes"`
-	MassDecisionBytes    uint64 `json:"mass_decision_bytes"`
-	DurableGroups        uint64 `json:"durable_groups"`
-	FsyncAttempts        uint64 `json:"fsync_attempts"`
-	FullSyncAttempts     uint64 `json:"full_sync_attempts"`
-	BarrierFsyncAttempts uint64 `json:"barrier_fsync_attempts"`
-	FlushFailures        uint64 `json:"flush_failures"`
+	IndexBytes               uint64 `json:"index_bytes"`
+	JournalBytes             uint64 `json:"journal_bytes"`
+	IntentBytes              uint64 `json:"intent_bytes"`
+	HistoryMetadataBytes     uint64 `json:"history_metadata_bytes"`
+	MassDecisionBytes        uint64 `json:"mass_decision_bytes"`
+	CloneFallbackBytes       uint64 `json:"clone_fallback_bytes"`
+	CoWCloneBytes            uint64 `json:"cow_clone_bytes"`
+	DeltaPatchBytes          uint64 `json:"delta_patch_bytes"`
+	DeltaPayloadBytes        uint64 `json:"delta_payload_bytes"`
+	DeltaNetworkBytesAvoided uint64 `json:"delta_network_bytes_avoided"`
+	DurableGroups            uint64 `json:"durable_groups"`
+	FsyncAttempts            uint64 `json:"fsync_attempts"`
+	FullSyncAttempts         uint64 `json:"full_sync_attempts"`
+	BarrierFsyncAttempts     uint64 `json:"barrier_fsync_attempts"`
+	FlushFailures            uint64 `json:"flush_failures"`
 }
 
 // folderWriteAccounting keeps a bounded set of per-Folder atomic totals.
 // A pointer is shared across candidate Folder copies during reset/rebind;
 // individual atomic values are never copied after use.
 type folderWriteAccounting struct {
-	indexBytes           atomic.Uint64
-	journalBytes         atomic.Uint64
-	intentBytes          atomic.Uint64
-	historyMetadataBytes atomic.Uint64
-	massDecisionBytes    atomic.Uint64
-	durableGroups        atomic.Uint64
-	fsyncAttempts        atomic.Uint64
-	fullSyncAttempts     atomic.Uint64
-	barrierFsyncAttempts atomic.Uint64
-	flushFailures        atomic.Uint64
+	indexBytes               atomic.Uint64
+	journalBytes             atomic.Uint64
+	intentBytes              atomic.Uint64
+	historyMetadataBytes     atomic.Uint64
+	massDecisionBytes        atomic.Uint64
+	cloneFallbackBytes       atomic.Uint64
+	cowCloneBytes            atomic.Uint64
+	deltaPatchBytes          atomic.Uint64
+	deltaPayloadBytes        atomic.Uint64
+	deltaNetworkBytesAvoided atomic.Uint64
+	durableGroups            atomic.Uint64
+	fsyncAttempts            atomic.Uint64
+	fullSyncAttempts         atomic.Uint64
+	barrierFsyncAttempts     atomic.Uint64
+	flushFailures            atomic.Uint64
 }
 
 func newPersistHooks() persistHooks {
@@ -64,6 +73,40 @@ func (a *folderWriteAccounting) addBytes(kind string, n int) {
 	}
 }
 
+func (a *folderWriteAccounting) addCloneFallbackBytes(n int64) {
+	if a != nil && n > 0 {
+		a.cloneFallbackBytes.Add(uint64(n))
+	}
+}
+
+func (a *folderWriteAccounting) addCoWCloneBytes(n int64) {
+	if a != nil && n > 0 {
+		a.cowCloneBytes.Add(uint64(n))
+	}
+}
+
+func (a *folderWriteAccounting) addDeltaPatchBytes(n int) {
+	if a != nil && n > 0 {
+		a.deltaPatchBytes.Add(uint64(n))
+	}
+}
+
+func (a *folderWriteAccounting) addDeltaPayloadBytes(n int) {
+	if a != nil && n > 0 {
+		a.deltaPayloadBytes.Add(uint64(n))
+	}
+}
+
+func (a *folderWriteAccounting) addDeltaNetworkBytesAvoided(targetSize int64, received uint64) {
+	if a == nil || targetSize <= 0 {
+		return
+	}
+	target := uint64(targetSize)
+	if received < target {
+		a.deltaNetworkBytesAvoided.Add(target - received)
+	}
+}
+
 func (a *folderWriteAccounting) flushAttempt(kind string) {
 	if a == nil {
 		return
@@ -83,16 +126,21 @@ func (a *folderWriteAccounting) snapshot() WriteStats {
 		return WriteStats{}
 	}
 	return WriteStats{
-		IndexBytes:           a.indexBytes.Load(),
-		JournalBytes:         a.journalBytes.Load(),
-		IntentBytes:          a.intentBytes.Load(),
-		HistoryMetadataBytes: a.historyMetadataBytes.Load(),
-		MassDecisionBytes:    a.massDecisionBytes.Load(),
-		DurableGroups:        a.durableGroups.Load(),
-		FsyncAttempts:        a.fsyncAttempts.Load(),
-		FullSyncAttempts:     a.fullSyncAttempts.Load(),
-		BarrierFsyncAttempts: a.barrierFsyncAttempts.Load(),
-		FlushFailures:        a.flushFailures.Load(),
+		IndexBytes:               a.indexBytes.Load(),
+		JournalBytes:             a.journalBytes.Load(),
+		IntentBytes:              a.intentBytes.Load(),
+		HistoryMetadataBytes:     a.historyMetadataBytes.Load(),
+		MassDecisionBytes:        a.massDecisionBytes.Load(),
+		CloneFallbackBytes:       a.cloneFallbackBytes.Load(),
+		CoWCloneBytes:            a.cowCloneBytes.Load(),
+		DeltaPatchBytes:          a.deltaPatchBytes.Load(),
+		DeltaPayloadBytes:        a.deltaPayloadBytes.Load(),
+		DeltaNetworkBytesAvoided: a.deltaNetworkBytesAvoided.Load(),
+		DurableGroups:            a.durableGroups.Load(),
+		FsyncAttempts:            a.fsyncAttempts.Load(),
+		FullSyncAttempts:         a.fullSyncAttempts.Load(),
+		BarrierFsyncAttempts:     a.barrierFsyncAttempts.Load(),
+		FlushFailures:            a.flushFailures.Load(),
 	}
 }
 

@@ -470,7 +470,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		if err != nil {
 			return st, err
 		}
-		incoming, err = f.root.cloneFile(source, staged, r.Size)
+		incoming, err = f.cloneFile(source, staged, r.Size)
 		if tmp != "" {
 			source.Close()
 		}

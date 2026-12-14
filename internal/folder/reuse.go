@@ -51,7 +51,11 @@ func (f *Folder) hasReusableContent(fi FileInfo) bool {
 }
 
 func (f *Folder) downloadOrReuse(ctx context.Context, fi FileInfo, fetch Fetcher) (string, error) {
-	return f.downloadOrReuseWith(ctx, fi, fetch, f.root.cloneFile)
+	return f.downloadOrReuseWith(ctx, fi, fetch, f.cloneFile)
+}
+
+func (f *Folder) cloneFile(src *os.File, name string, size int64) (*os.File, error) {
+	return f.root.cloneFileWithAccounting(src, name, size, f.persistHooks.writeAccounting)
 }
 
 func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fetcher, clone func(*os.File, string, int64) (*os.File, error)) (string, error) {
@@ -72,14 +76,31 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			continue
 		}
 		name := tmpPrefix + captureToken()
+		parent, leaf, err := f.root.parent(name, false)
+		if err != nil {
+			_ = src.Close()
+			return "", err
+		}
 		dst, err := clone(src, name, fi.Size)
 		if err != nil {
 			now, e := src.Stat()
-			src.Close()
+			_ = src.Close()
+			_ = parent.Close()
 			if errors.Is(err, errCloneChanged) || (e == nil && scanStatFromInfo(st) != scanStatFromInfo(now)) {
 				continue
 			}
 			return "", err
+		}
+		identity, identityErr := duplicateCloseOnExec(dst)
+		if identityErr != nil {
+			cleanupErr := removeHistoryClone(parent, leaf, dst)
+			_ = dst.Close()
+			_ = src.Close()
+			_ = parent.Close()
+			if cleanupErr != nil {
+				identityErr = errors.Join(identityErr, cleanupErr)
+			}
+			return "", identityErr
 		}
 		_, err = src.Seek(0, 0)
 		if err == nil {
@@ -100,16 +121,30 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			}
 		}
 
-		src.Close()
-		ce := dst.Close()
+		_ = src.Close()
+		closeErr := dst.Close()
 		if err == nil {
-			err = ce
+			err = closeErr
 		}
 		if err == nil {
+			err = verifyCloneLeaf(parent, leaf, identity)
+		}
+		if err == nil {
+			_ = identity.Close()
+			_ = parent.Close()
 			return name, nil
 		}
-		_ = f.root.unlink(name, false)
-		if !errors.Is(err, errCloneChanged) {
+		retryChanged := errors.Is(err, errCloneChanged)
+		cleanupErr := removeHistoryClone(parent, leaf, identity)
+		if cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+			if !errors.Is(cleanupErr, errCloneChanged) {
+				retryChanged = false
+			}
+		}
+		_ = identity.Close()
+		_ = parent.Close()
+		if !retryChanged {
 			return "", err
 		}
 	}

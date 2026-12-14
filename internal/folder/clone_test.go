@@ -101,6 +101,108 @@ func TestCloneCopyRejectsLengthMismatch(t *testing.T) {
 	}
 }
 
+func TestCloneCleanupPreservesSubstitutedLeaves(t *testing.T) {
+	dir := t.TempDir()
+	r, err := openRootFS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := os.WriteFile(filepath.Join(dir, "source"), []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src, err := r.openRead("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	createClone := func(_ *os.File, parent *os.File, leaf string) (bool, error) {
+		fd, err := unix.Openat(int(parent.Fd()), leaf, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return false, err
+		}
+		if _, err := unix.Write(fd, []byte("clone")); err != nil {
+			_ = unix.Close(fd)
+			return false, err
+		}
+		if err := unix.Close(fd); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	defaultOps := func(open func(*os.File, string, int, uint32) (*os.File, error)) cloneFileOps {
+		return cloneFileOps{cloneAt: createClone, clone: platformClone, openRegularAt: open}
+	}
+
+	t.Run("replacement after pin", func(t *testing.T) {
+		path := filepath.Join(dir, "pinned-substitution")
+		openCalls := 0
+		ops := defaultOps(func(parent *os.File, leaf string, flags int, mode uint32) (*os.File, error) {
+			openCalls++
+			if openCalls == 2 {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return openRegularAt(parent, leaf, flags, mode)
+		})
+		_, err := r.cloneFileWithOps(src, "pinned-substitution", 5, ops, nil)
+		if !errors.Is(err, errCloneChanged) {
+			t.Fatalf("clone error=%v, want changed destination", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "replacement" {
+			t.Fatalf("replacement=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("un-pinned open failure", func(t *testing.T) {
+		path := filepath.Join(dir, "unpinned-substitution")
+		openErr := errors.New("injected open failure")
+		ops := defaultOps(func(_ *os.File, _ string, _ int, _ uint32) (*os.File, error) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return nil, openErr
+		})
+		_, err := r.cloneFileWithOps(src, "unpinned-substitution", 5, ops, nil)
+		if !errors.Is(err, openErr) {
+			t.Fatalf("clone error=%v, want injected open failure", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "replacement" {
+			t.Fatalf("replacement=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("owned failed stage is removed", func(t *testing.T) {
+		path := filepath.Join(dir, "owned-failure")
+		openErr := errors.New("injected destination open failure")
+		openCalls := 0
+		ops := defaultOps(func(parent *os.File, leaf string, flags int, mode uint32) (*os.File, error) {
+			openCalls++
+			if openCalls == 2 {
+				return nil, openErr
+			}
+			return openRegularAt(parent, leaf, flags, mode)
+		})
+		_, err := r.cloneFileWithOps(src, "owned-failure", 5, ops, nil)
+		if !errors.Is(err, openErr) {
+			t.Fatalf("clone error=%v, want injected open failure", err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("failed owned stage still exists: %v", err)
+		}
+	})
+}
+
 func TestPlatformCloneWhenSupported(t *testing.T) {
 	dir := t.TempDir()
 	r, e := openRootFS(dir)
