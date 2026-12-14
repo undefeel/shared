@@ -10,7 +10,8 @@ Run: run_438020aaedf8 (этап 07). Архив: run_8e7366dcb679 (05), run_af61
 
 ## Реализация
 07 «Сохранность данных и запись на SSD» — [план утверждён](07-data-safety.md). Хранить удалённые и заменённые версии; подтверждать массовые изменения на обеих сторонах. 07-04 интегрировать после 07-03. Перед 07-02 принять 07-01 и проект 07-06D.
-Активные: 07-03 ctx_a8f9ea265df3; 07-06D ctx_10309e3c4116; 07-08D ctx_7daf371e9008; 07-11A ctx_9ac96ea954f9.
+Активные: 07-03F ctx_6e0568e9a663; 07-06D ctx_10309e3c4116; 07-08D ctx_7daf371e9008; 07-11A ctx_9ac96ea954f9.
+07-03 `af8f82d`: профильные тесты воркера прошли, приёмка вернула два замечания в тот же worktree: восстановить выбор имени из LAN в Pair; Unpair неизвестного ID не должен сообщать об успехе из-за другой незавершённой операции.
 07-04 `fb51458`: diff проверен, воркер сообщил об успешном `go test -race -count=1 -run 'Watch|ScanQueue|ScanDeadline' ./internal/app`. Dispatch released. Ветка и worktree `sharedir-07-04` сохранены до интеграции после 07-03. Затем проверить совместно и удалить через Orca.
 07-01 и 07-05: отчёты Orca failed из-за отсутствия Git identity. Координатор проверил и зафиксировал патчи в дочерних ветках (`d27b7f2`, `3fb4151`), интегрировал в локальную main. Совместная проверка `go test -race -count=1 -run 'GroupCommit|GroupRecovery|GroupCrash|Cleanup|Prune|ControlAppend|ApplyGroup|Watch|RelativeWatchEventScopesRootAndOutsidePaths' ./internal/folder` прошла. Linux только кросс-компиляция. Оба dispatch released, worktree и ветки удалены.
 На время Run локально заданы ранее отсутствовавшие user.name и user.email по `git var GIT_COMMITTER_IDENT`; при завершении убрать только эти временные значения, если не изменены. Принимать по сообщениям Orca, без polling. Не публиковать базу 06 без разрешения.
