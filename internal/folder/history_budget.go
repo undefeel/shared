@@ -26,12 +26,13 @@ type historyUsage struct {
 	Counts map[string]int
 }
 
-// historyDemand is the logical byte size of one destructive version. Name must
-// be a canonical path, and Bytes must include the original and any divergent
-// snapshot bytes as computed by historyLogicalBytes.
+// historyDemand reserves one destructive version. Name is the canonical path,
+// Before is the exact current FileInfo expected in the eventual manifest, and
+// Bytes includes original plus any divergent snapshot bytes.
 type historyDemand struct {
-	Name  string
-	Bytes int64
+	Name   string
+	Bytes  int64
+	Before FileInfo
 }
 
 // historyBudget tracks outstanding reservations for one folder. Its zero value
@@ -40,32 +41,31 @@ type historyDemand struct {
 type historyBudget struct {
 	mu sync.Mutex
 
-	reservedLogicalBytes   uint64
-	reservedDownloadBytes  uint64
-	reservedVersionsByPath map[string]int
+	reservedLogicalBytes                uint64
+	reservedUnmaterializedDownloadBytes uint64
+	reservedVersionsByPath              map[string]int
 }
 
 // historyReservation owns the capacity reserved by one successful call to
 // historyBudget.reserve. release is idempotent.
 type historyReservation struct {
-	budget        *historyBudget
-	logicalBytes  uint64
-	downloadBytes uint64
-	pathCounts    map[string]int
-	released      bool // guarded by budget.mu
+	budget                    *historyBudget
+	logicalBytes              uint64
+	downloadBytes             uint64
+	materializedDownloadBytes uint64
+	pathCounts                map[string]int
+	released                  bool // guarded by budget.mu
 }
 
 // reserve atomically admits logical history and incoming-download capacity.
-// History demand consumes the 10 GiB logical quota, while downloadBytes alone
-// consumes the volume free-space budget: retained history already occupies
-// the sampled free-space state, and rename/CoW does not reserve a second body.
+// History demand consumes the 10 GiB logical quota; only unmaterialized
+// downloadBytes consume additional free-space capacity. Already-materialized
+// bytes are represented by statfs and must not be charged a second time.
 //
 // The caller must hold its stable admission boundary while it reads committed
 // usage and pinned-volume free/total bytes and calls reserve. Keep the reservation
-// until G5 is durable. Release it only while that same boundary is held and once
-// the committed snapshot includes its history; subsequent snapshots must be
-// taken after release. This prevents a stale usage snapshot from double-admitting
-// work after an earlier reservation has been released. No I/O occurs here.
+// through G5; settlement releases it only after the committed snapshot includes
+// its history. Cancellation releases after rollback cleanup. No I/O occurs here.
 func (b *historyBudget) reserve(used historyUsage, demand []historyDemand, downloadBytes int64, availableBytes, totalBytes uint64) (*historyReservation, error) {
 	if b == nil || used.Bytes < 0 || downloadBytes < 0 || totalBytes == 0 || availableBytes > totalBytes {
 		return nil, errInvalidHistoryBudget
@@ -128,8 +128,8 @@ func (b *historyBudget) reserve(used historyUsage, demand []historyDemand, downl
 	}
 	freeForReservations := availableBytes - floor
 	requestedDownloadBytes := uint64(downloadBytes)
-	if b.reservedDownloadBytes > freeForReservations ||
-		requestedDownloadBytes > freeForReservations-b.reservedDownloadBytes {
+	if b.reservedUnmaterializedDownloadBytes > freeForReservations ||
+		requestedDownloadBytes > freeForReservations-b.reservedUnmaterializedDownloadBytes {
 		return nil, errHistoryFreeFloor
 	}
 
@@ -140,7 +140,7 @@ func (b *historyBudget) reserve(used historyUsage, demand []historyDemand, downl
 		b.reservedVersionsByPath[name] += count
 	}
 	b.reservedLogicalBytes += logicalBytes
-	b.reservedDownloadBytes += requestedDownloadBytes
+	b.reservedUnmaterializedDownloadBytes += requestedDownloadBytes
 
 	return &historyReservation{
 		budget:        b,
@@ -164,7 +164,7 @@ func (r *historyReservation) release() {
 	}
 	r.released = true
 	b.reservedLogicalBytes -= r.logicalBytes
-	b.reservedDownloadBytes -= r.downloadBytes
+	b.reservedUnmaterializedDownloadBytes -= historyUnmaterializedBytes(r.downloadBytes, r.materializedDownloadBytes)
 	for name, count := range r.pathCounts {
 		remaining := b.reservedVersionsByPath[name] - count
 		if remaining == 0 {
@@ -173,6 +173,68 @@ func (r *historyReservation) release() {
 			b.reservedVersionsByPath[name] = remaining
 		}
 	}
+}
+
+// revalidate updates this receipt's unmaterialized obligation from its verified
+// staged size, then checks the real statfs availability against the floor plus
+// every receipt's remaining obligation. Materialized bytes are never credited
+// back to physical availability; statfs already accounts for them.
+func (b *historyBudget) revalidate(r *historyReservation, materializedDownloadBytes uint64, used historyUsage, availableBytes, totalBytes uint64) error {
+	if b == nil || r == nil || r.budget != b || totalBytes == 0 || availableBytes > totalBytes || used.Bytes < 0 {
+		return errInvalidHistoryBudget
+	}
+	if uint64(used.Bytes) > historyMaxLogicalBytes {
+		return errHistoryTotalLimit
+	}
+	for name, count := range used.Counts {
+		if !validName(name) || count < 0 {
+			return errInvalidHistoryBudget
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r.released {
+		return errInvalidHistoryBudget
+	}
+
+	committedBytes := uint64(used.Bytes)
+	if b.reservedLogicalBytes > historyMaxLogicalBytes-committedBytes {
+		return errHistoryTotalLimit
+	}
+	for name, reserved := range b.reservedVersionsByPath {
+		committed := used.Counts[name]
+		if committed > historyMaxVersionsPerPath || reserved > historyMaxVersionsPerPath-committed {
+			return errHistoryPathLimit
+		}
+	}
+	oldObligation := historyUnmaterializedBytes(r.downloadBytes, r.materializedDownloadBytes)
+	newObligation := historyUnmaterializedBytes(r.downloadBytes, materializedDownloadBytes)
+	if oldObligation > b.reservedUnmaterializedDownloadBytes {
+		return errInvalidHistoryBudget
+	}
+	otherObligations := b.reservedUnmaterializedDownloadBytes - oldObligation
+	if newObligation > ^uint64(0)-otherObligations {
+		return errInvalidHistoryBudget
+	}
+	b.reservedUnmaterializedDownloadBytes = otherObligations + newObligation
+	r.materializedDownloadBytes = materializedDownloadBytes
+
+	floor := totalBytes / 10
+	if totalBytes%10 != 0 {
+		floor++
+	}
+	if availableBytes < floor || b.reservedUnmaterializedDownloadBytes > availableBytes-floor {
+		return errHistoryFreeFloor
+	}
+	return nil
+}
+
+func historyUnmaterializedBytes(reserved, materialized uint64) uint64 {
+	if materialized >= reserved {
+		return 0
+	}
+	return reserved - materialized
 }
 
 // historyLogicalBytes computes the logical bytes occupied by one retained
