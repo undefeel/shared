@@ -27,6 +27,7 @@ Item {
     historyNextCursor = ""
     historyCursorStack = [""]
     historyCursor = ""
+    historyRequestSerial += 1
     historyRequested = false
     massCompletedIdentity = ""
     massDecisionResult = ""
@@ -66,6 +67,7 @@ Item {
   property string historyCursor: ""
   property string historyNextCursor: ""
   property string historyFilter: ""
+  property int historyRequestSerial: 0
   property string historySelectedId: ""
   property string historySelectedIdentity: ""
   property bool historyRequested: false
@@ -99,8 +101,6 @@ Item {
   property var controlGeneration: -1
   property string controlToken: ""
   property string controlDecision: ""
-  property string controlStdoutText: ""
-  property string controlStderrText: ""
   property string massCompletedIdentity: ""
   property string massDecisionResult: ""
   property string massDecisionError: ""
@@ -138,6 +138,7 @@ Item {
       var newMassIdentity = Logic.massChangeIdentity(status)
       var newHistory = Logic.historySummary(status)
       if (!oldHistory || !newHistory || oldHistory.generation !== newHistory.generation) {
+        historyRequestSerial += 1
         historyEntries = []
         historySelectedId = ""
         historySelectedIdentity = ""
@@ -168,8 +169,6 @@ Item {
 
   function startControl(argv, operation, identity, generation, token) {
     if (controlProcess.running) return false
-    controlStdoutText = ""
-    controlStderrText = ""
     controlOperation = operation || "command"
     if (controlOperation === "mass-decision") massDecisionResult = ""
     controlIdentity = identity || ""
@@ -221,8 +220,6 @@ Item {
     historyRequested = true
     historyCursor = pageCursor
     historyMessage = ""
-    historyResult = ""
-    historyRestoredName = ""
     historyEntries = []
     clearHistorySelection()
     return startControl(argv, "history-list",
@@ -237,6 +234,7 @@ Item {
         : "History is unavailable on this daemon")
       return false
     }
+    historyRequestSerial += 1
     historyResult = ""
     historyRestoredName = ""
     historyFilter = String(filterName || "")
@@ -247,6 +245,9 @@ Item {
 
   function nextHistoryPage() {
     if (controlProcess.running || historyNextCursor === "") return false
+    historyRequestSerial += 1
+    historyResult = ""
+    historyRestoredName = ""
     var next = historyNextCursor
     if (!requestHistoryPage(next)) return false
     historyCursorStack = historyCursorStack.concat([next])
@@ -255,6 +256,9 @@ Item {
 
   function previousHistoryPage() {
     if (controlProcess.running || historyCursorStack.length <= 1) return false
+    historyRequestSerial += 1
+    historyResult = ""
+    historyRestoredName = ""
     var previousStack = historyCursorStack.slice(0, historyCursorStack.length - 1)
     if (!requestHistoryPage(previousStack[previousStack.length - 1])) return false
     historyCursorStack = previousStack
@@ -270,6 +274,7 @@ Item {
       if (historyEntries[i].id === entry.id && Logic.historyEntryIdentity(historyEntries[i], historySummary.generation) === identity)
         found = true
     if (!found) return false
+    historyRequestSerial += 1
     historySelectedId = entry.id
     historySelectedIdentity = identity
     historyResult = ""
@@ -292,8 +297,10 @@ Item {
       historyMessage = S.t(lang, "History generation changed; reload before acting")
       return false
     }
+    historyRequestSerial += 1
     historyMessage = ""
     historyResult = ""
+    historyRestoredName = ""
     return startControl(argv, "history-restore", historySelectedIdentity, historySummary.generation, "")
   }
 
@@ -312,8 +319,10 @@ Item {
       historyMessage = S.t(lang, "History generation changed; reload before acting")
       return false
     }
+    historyRequestSerial += 1
     historyMessage = ""
     historyResult = ""
+    historyRestoredName = ""
     return startControl(argv, "history-delete", historySelectedIdentity, historySummary.generation, "")
   }
 
@@ -370,8 +379,8 @@ Item {
     var generation = controlGeneration
     var token = controlToken
     var decision = controlDecision
-    var stdout = controlStdoutText
-    var stderr = Logic.redactToken(controlStderrText, token).trim()
+    var stdout = controlStdout.text
+    var stderr = Logic.redactToken(controlStderr.text, token).trim()
     controlOperation = ""
     controlIdentity = ""
     controlCandidateIdentity = ""
@@ -399,7 +408,7 @@ Item {
         historyMessage = operationErrorText(stderr, "History list could not be read")
         return
       }
-      var page = Logic.parseHistoryPage(stdout)
+      var page = Logic.parseHistoryPage(stdout, generation)
       if (!page) {
         historyMessage = S.t(lang, "History list could not be read")
         return
@@ -436,7 +445,20 @@ Item {
         historyResult = "history-deleted"
       }
       clearHistorySelection()
-      Qt.callLater(function() { root.requestHistoryPage("") })
+      historyEntries = []
+      historyCursorStack = [""]
+      historyCursor = ""
+      historyNextCursor = ""
+      historyMessage = ""
+      var refreshSerial = historyRequestSerial
+      var refreshGeneration = currentHistory.generation
+      var refreshFilter = historyFilter
+      Qt.callLater(function() {
+        if (root.historyRequestSerial !== refreshSerial ||
+            root.historyFilter !== refreshFilter ||
+            !root.historySummary || root.historySummary.generation !== refreshGeneration) return
+        root.requestHistoryPage("")
+      })
       return
     }
 
@@ -496,8 +518,8 @@ Item {
     id: controlProcess
     running: false
     command: []
-    stdout: SplitParser { onRead: function(data) { root.controlStdoutText += String(data) + "\n" } }
-    stderr: SplitParser { onRead: function(data) { root.controlStderrText += String(data) + "\n" } }
+    stdout: StdioCollector { id: controlStdout; waitForEnd: true }
+    stderr: StdioCollector { id: controlStderr; waitForEnd: true }
     onExited: function(exitCode) { root.finishControl(exitCode) }
   }
 }

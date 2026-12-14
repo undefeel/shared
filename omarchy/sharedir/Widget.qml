@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -425,11 +425,13 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.tr(sync.massChange.direction === "inbound" ? "Inbound" : "Outbound") +
-                (sync.massChange.direction === "inbound"
-                  ? " · " + root.tr("Peer: %1", [
-                    sync.massChange.peer_name !== "" ? sync.massChange.peer_name : sync.massChange.peer_id
-                  ]) : "")
+              text: sync.massChange
+                ? root.tr(sync.massChange.direction === "inbound" ? "Inbound" : "Outbound") +
+                  (sync.massChange.direction === "inbound"
+                    ? " · " + root.tr("Peer: %1", [
+                      sync.massChange.peer_name !== "" ? sync.massChange.peer_name : sync.massChange.peer_id
+                    ]) : "")
+                : ""
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -438,32 +440,38 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.tr("Baseline files: %1", [
-                sync.massChange.baseline_files === null ? "—" : String(sync.massChange.baseline_files)
-              ]) + "\n" + root.tr("Deletes: %1 · replacements: %2", [
-                sync.massChange.delete_count === null ? "—" : String(sync.massChange.delete_count),
-                sync.massChange.replace_count === null ? "—" : String(sync.massChange.replace_count)
-              ])
+              text: sync.massChange
+                ? root.tr("Baseline files: %1", [
+                  sync.massChange.baseline_files === null ? "—" : String(sync.massChange.baseline_files)
+                ]) + "\n" + root.tr("Deletes: %1 · replacements: %2", [
+                  sync.massChange.delete_count === null ? "—" : String(sync.massChange.delete_count),
+                  sync.massChange.replace_count === null ? "—" : String(sync.massChange.replace_count)
+                ])
+                : ""
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
             }
             Text {
-              visible: sync.massChange.delete_examples.length > 0
+              visible: sync.massChange && sync.massChange.delete_examples.length > 0
               width: parent.width
               textFormat: Text.PlainText
-              text: root.tr("Delete examples") + ":\n" + sync.massChange.delete_examples.join("\n")
+              text: sync.massChange
+                ? root.tr("Delete examples") + ":\n" + sync.massChange.delete_examples.join("\n")
+                : ""
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WrapAnywhere
             }
             Text {
-              visible: sync.massChange.replace_examples.length > 0
+              visible: sync.massChange && sync.massChange.replace_examples.length > 0
               width: parent.width
               textFormat: Text.PlainText
-              text: root.tr("Replacement examples") + ":\n" + sync.massChange.replace_examples.join("\n")
+              text: sync.massChange
+                ? root.tr("Replacement examples") + ":\n" + sync.massChange.replace_examples.join("\n")
+                : ""
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -473,7 +481,7 @@ Panel {
               width: parent.width
               textFormat: Text.PlainText
               text: root.massStateText(sync.massChange)
-              color: sync.massChange.state === "awaiting_decision" ? root.foreground : root.urgent
+              color: sync.massChange && sync.massChange.state === "awaiting_decision" ? root.foreground : root.urgent
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
               wrapMode: Text.WordWrap
@@ -766,7 +774,8 @@ Panel {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.tr("History usage: %1 / %2", [
-                  S.bytes(sync.historySummary.logical_bytes), S.bytes(sync.historySummary.limit_bytes)
+                  sync.historySummary ? S.bytes(sync.historySummary.logical_bytes) : "",
+                  sync.historySummary ? S.bytes(sync.historySummary.limit_bytes) : ""
                 ])
                 color: root.foreground
                 font.family: root.fontFamily
@@ -776,20 +785,22 @@ Panel {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: root.tr("Versions: %1", [sync.historySummary.versions]) + "\n" +
-                  root.tr("Free: %1 · reserve: %2", [
-                    S.bytes(sync.historySummary.free_bytes), S.bytes(sync.historySummary.reserve_bytes)
-                  ])
+                text: sync.historySummary
+                  ? root.tr("Versions: %1", [sync.historySummary.versions]) + "\n" +
+                    root.tr("Free: %1 · reserve: %2", [
+                      S.bytes(sync.historySummary.free_bytes), S.bytes(sync.historySummary.reserve_bytes)
+                    ])
+                  : ""
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.WordWrap
               }
               Text {
-                visible: sync.historySummary.blocked
+                visible: sync.historySummary !== null && sync.historySummary.blocked
                 width: parent.width
                 textFormat: Text.PlainText
-                text: root.historyReasonText(sync.historySummary)
+                text: sync.historySummary ? root.historyReasonText(sync.historySummary) : ""
                 color: root.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -797,7 +808,7 @@ Panel {
               }
             }
 
-            TextField {
+            Controls.TextField {
               visible: sync.historySummary !== null
               width: parent.width
               text: root.historyFilterText
@@ -984,7 +995,7 @@ Panel {
                 wrapMode: Text.WordWrap
               }
               Text {
-                visible: sync.historySelected && !(sync.historySelected.changed && sync.historySelected.has_snapshot)
+                visible: sync.historySelected !== null
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.tr("This creates a new synchronized sibling. It never overwrites the current path or consumes this version.")

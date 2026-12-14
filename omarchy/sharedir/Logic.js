@@ -59,10 +59,12 @@ function historyEntry(value) {
   }
 }
 
-function parseHistoryPage(value) {
+function parseHistoryPage(value, expectedGeneration) {
   try {
     var page = typeof value === "string" ? JSON.parse(value) : value
-    if (!page || typeof page !== "object" || Array.isArray(page) ||
+    if (!nonnegativeInteger(expectedGeneration) || !page ||
+        typeof page !== "object" || Array.isArray(page) ||
+        !nonnegativeInteger(page.generation) || page.generation !== expectedGeneration ||
         !Array.isArray(page.entries) || page.entries.length > 50 ||
         typeof page.next_cursor !== "string" ||
         (page.next_cursor !== "" && !/^[A-Za-z0-9_-]+$/.test(page.next_cursor))) return null
@@ -72,7 +74,7 @@ function parseHistoryPage(value) {
       if (!entry) return null
       entries.push(entry)
     }
-    return { entries: entries, next_cursor: page.next_cursor }
+    return { generation: page.generation, entries: entries, next_cursor: page.next_cursor }
   } catch (e) {
     return null
   }

@@ -42,8 +42,19 @@ test('history uses generation zero, exact argv, bounded JSON and per-entry ident
     '/path with spaces/sharedir', 'history', 'list', '--generation', '0', '--limit', '50',
     '--name', 'docs/long file.txt', '--json'
   ])
-  const page = logic.parseHistoryPage(JSON.stringify({entries: [historyFixture], next_cursor: 'cursor_2'}))
-  assert.deepEqual(page.entries, [historyFixture])
+  const pageJson = JSON.stringify({generation: 0, entries: [historyFixture], next_cursor: 'cursor_2'})
+  const page = logic.parseHistoryPage(pageJson, 0)
+  assert.deepEqual(page, {generation: 0, entries: [historyFixture], next_cursor: 'cursor_2'})
+  assert.equal(logic.parseHistoryPage(pageJson, 1), null)
+  assert.equal(logic.parseHistoryPage(JSON.stringify({
+    generation: 1, entries: [historyFixture], next_cursor: 'cursor_2'
+  }), status.history.generation), null)
+  assert.equal(logic.parseHistoryPage(JSON.stringify({
+    entries: [historyFixture], next_cursor: 'cursor_2'
+  }), 0), null)
+  assert.equal(logic.parseHistoryPage(JSON.stringify({
+    generation: -1, entries: [historyFixture], next_cursor: ''
+  }), 0), null)
   const identity = logic.historyEntryIdentity(historyFixture, 0)
   assert.deepEqual(logic.historyRestoreArgv('sharedir', status, historyFixture, 'snapshot', identity), [
     'sharedir', 'history', 'restore', '--generation', '0', '--id', historyFixture.id,
@@ -60,8 +71,8 @@ test('history uses generation zero, exact argv, bounded JSON and per-entry ident
   assert.equal(logic.historyDeleteSucceeded('{"deleted":true}', 0), true)
   assert.equal(logic.historyDeleteSucceeded('{"deleted":true}', 1), false)
   assert.equal(logic.parseHistoryPage(JSON.stringify({
-    entries: [Object.assign({}, historyFixture, { id: 'bad' })], next_cursor: ''
-  })), null)
+    generation: 0, entries: [Object.assign({}, historyFixture, { id: 'bad' })], next_cursor: ''
+  }), 0), null)
 })
 
 test('mass decision argv binds the currently displayed status and omits unavailable actions', () => {
