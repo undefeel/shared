@@ -175,6 +175,14 @@ type Folder struct {
 	clock        uint64
 	seq          uint64
 	changed      chan struct{}
+	massEnabled  bool
+	massRecord   *massRecord
+	massFault    bool
+	massPermit   *MassChangePermit
+	massWake     chan struct{}
+	massResults  map[string]MassChangeDecisionResult
+	massTokens   map[[32]byte]massRequestMeta
+	massOrder    []string
 	lastScan     time.Time
 	ignore       []string
 	hashCache    map[string]scanHashCache
