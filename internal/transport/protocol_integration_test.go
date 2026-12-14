@@ -32,6 +32,21 @@ func (s testState) Index(ctx context.Context, epoch string, since uint64, wait t
 	}
 	return IndexResponse{Protocol: 2, StoreEpoch: "store", Cursor: seq, Reset: epoch != "store", Files: files}, nil
 }
+
+type emptyIndexState struct{}
+
+func (emptyIndexState) Hello() Hello {
+	return Hello{Protocol: ProtocolVersion, StoreEpoch: "store", PeerSetEpoch: "peers"}
+}
+
+func (emptyIndexState) Index(_ context.Context, epoch string, _ uint64, _ time.Duration, name string) (IndexResponse, error) {
+	return IndexResponse{
+		Protocol:   ProtocolVersion,
+		StoreEpoch: "store",
+		Reset:      name == "" && epoch != "store",
+	}, nil
+}
+
 func v2Request(method, target string, body io.Reader) *http.Request {
 	r := httptest.NewRequest(method, target, body)
 	r.Header.Set(ProtocolHeader, "2")
@@ -218,5 +233,57 @@ func testNamedIndexRefresh(t *testing.T, f *folder.Folder, fi folder.FileInfo) {
 	requireNoError(t, err)
 	if out.Reset || out.StoreEpoch != "store" || len(out.Files) != 1 || out.Files[0].Hash != fi.Hash || out.Cursor == 999 {
 		t.Fatalf("%+v", out)
+	}
+}
+
+func TestIndexServerClientResetEvidence(t *testing.T) {
+	f, fi := fileFixture(t)
+	emptyServer := &Server{Folder: f, State: emptyIndexState{}}
+	addressCases := []struct {
+		epoch, name string
+		reset       bool
+	}{
+		{"old", "", true},
+		{"store", "", false},
+		{"old", "missing", false},
+	}
+
+	// Verify Server.index writes [] in full, unchanged, and named responses.
+	for _, tc := range addressCases {
+		target := "/index?epoch=" + tc.epoch + "&since=0"
+		if tc.name != "" {
+			target += "&name=" + tc.name
+		}
+		w := httptest.NewRecorder()
+		readyHandler(emptyServer).ServeHTTP(w, v2Request("GET", target, nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"files":[]`) {
+			t.Fatalf("wire response for %q: %d %s", target, w.Code, w.Body.String())
+		}
+	}
+
+	emptyHTTP := httptest.NewTLSServer(emptyServer.Handler())
+	defer emptyHTTP.Close()
+	emptyClientHTTP := emptyHTTP.Client()
+	emptyClientHTTP.Transport = &helloTransport{base: emptyClientHTTP.Transport}
+	emptyClient := &Client{http: emptyClientHTTP}
+	addr := strings.TrimPrefix(emptyHTTP.URL, "https://")
+	for _, tc := range addressCases {
+		out, err := emptyClient.IndexSince(context.Background(), addr, tc.epoch, 0, tc.name)
+		requireNoError(t, err)
+		if out.Protocol != ProtocolVersion || out.StoreEpoch != "store" || out.Cursor != 0 || out.Reset != tc.reset || out.Files == nil || len(out.Files) != 0 {
+			t.Fatalf("response for epoch %q name %q: %+v", tc.epoch, tc.name, out)
+		}
+	}
+
+	populatedServer := &Server{Folder: f, State: testState{f}, PollTimeout: time.Millisecond}
+	populatedHTTP := httptest.NewTLSServer(populatedServer.Handler())
+	defer populatedHTTP.Close()
+	populatedHTTPClient := populatedHTTP.Client()
+	populatedHTTPClient.Transport = &helloTransport{base: populatedHTTPClient.Transport}
+	populatedClient := &Client{http: populatedHTTPClient}
+	out, err := populatedClient.IndexSince(context.Background(), strings.TrimPrefix(populatedHTTP.URL, "https://"), "", 0, "")
+	requireNoError(t, err)
+	if out.Protocol != ProtocolVersion || !out.Reset || out.StoreEpoch == "" || out.Files == nil || len(out.Files) != 1 || out.Files[0].Hash != fi.Hash {
+		t.Fatalf("nonempty reset response: %+v", out)
 	}
 }

@@ -99,6 +99,71 @@ func TestIndexStreamingRejectsLimitAndMalformedRecords(t *testing.T) {
 	}
 }
 
+func TestIndexStreamingAcceptsExactLimit(t *testing.T) {
+	body := `{"seq":1,"files":[]}`
+	c, addr, closeServer := indexClient(body, int64(len(body)))
+	defer closeServer()
+
+	out, err := c.Index(context.Background(), addr, 0)
+	requireNoError(t, err)
+	if out.Seq != 1 || out.Files == nil || len(out.Files) != 0 {
+		t.Fatalf("unexpected exact-limit index: %+v", out)
+	}
+}
+
+func TestIndexLegacyNullFilesRequiresCompleteEnvelope(t *testing.T) {
+	var out IndexResponse
+	body := `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":null}`
+	requireNoError(t, decodeIndex(&out, strings.NewReader(body)))
+	if out.Protocol != ProtocolVersion || out.StoreEpoch != "store" || out.Cursor != 0 || !out.Reset || out.Files == nil || len(out.Files) != 0 {
+		t.Fatalf("legacy null reset was not normalized: %+v", out)
+	}
+}
+
+func TestIndexRejectsAmbiguousResetEnvelopes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError bool
+	}{
+		{"missing protocol", `{"storeEpoch":"store","cursor":0,"reset":true,"files":[]}`, true},
+		{"missing store epoch", `{"protocol":2,"cursor":0,"reset":true,"files":[]}`, true},
+		{"missing cursor despite seq alias", `{"protocol":2,"storeEpoch":"store","seq":0,"reset":true,"files":[]}`, true},
+		{"missing reset", `{"protocol":2,"storeEpoch":"store","cursor":0,"files":[]}`, false},
+		{"missing files", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true}`, true},
+		{"duplicate protocol case folded", `{"protocol":2,"Protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[]}`, true},
+		{"duplicate store epoch case folded", `{"protocol":2,"storeEpoch":"store","STOREepoch":"store","cursor":0,"reset":true,"files":[]}`, true},
+		{"duplicate cursor case folded", `{"protocol":2,"storeEpoch":"store","cursor":0,"CURSOR":0,"reset":true,"files":[]}`, true},
+		{"duplicate reset case folded", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"RESET":true,"files":[]}`, true},
+		{"duplicate files override", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[{"name":"first"}],"files":[]}`, true},
+		{"duplicate files case folded", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[{"name":"first"}],"Files":[]}`, true},
+		{"null protocol", `{"protocol":null,"storeEpoch":"store","cursor":0,"reset":true,"files":[]}`, true},
+		{"null store epoch", `{"protocol":2,"storeEpoch":null,"cursor":0,"reset":true,"files":[]}`, true},
+		{"null cursor", `{"protocol":2,"storeEpoch":"store","cursor":null,"reset":true,"files":[]}`, true},
+		{"null reset", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":null,"files":[]}`, true},
+		{"wrong protocol", `{"protocol":1,"storeEpoch":"store","cursor":0,"reset":true,"files":[]}`, true},
+		{"null files without cursor", `{"protocol":2,"storeEpoch":"store","reset":true,"files":null}`, true},
+		{"truncated reset", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out IndexResponse
+			err := decodeIndex(&out, strings.NewReader(tc.body))
+			if tc.wantError && err == nil {
+				t.Fatalf("malformed reset accepted: %+v", out)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("legacy non-reset response rejected: %v", err)
+			}
+			if !tc.wantError && out.Reset {
+				t.Fatalf("missing reset field became full-reset evidence: %+v", out)
+			}
+			if err == nil && out.Reset && (out.Protocol != ProtocolVersion || out.StoreEpoch == "" || out.Files == nil) {
+				t.Fatalf("incomplete response became full-reset evidence: %+v", out)
+			}
+		})
+	}
+}
+
 // Окно indexHeaderTimeout ограничивает только ожидание заголовков: сервер,
 // молчащий дольше окна, получает отмену запроса.
 func TestIndexHeaderTimeout(t *testing.T) {
