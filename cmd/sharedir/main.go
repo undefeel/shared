@@ -47,13 +47,19 @@ const usage = `sharedir — синхронизация папки между м�
 Каталог настроек: %s (переопределяется SHAREDIR_HOME)
 `
 
+func showUsage(home string) {
+	fmt.Printf(usage, home)
+	fmt.Println("  " + i18n.T("Manage retained local file history with an explicit generation."))
+	fmt.Println("  " + i18n.T("Approve or decline one exact pending mass-change set."))
+}
+
 func main() {
 	home, err := config.Home()
 	if err != nil {
 		fatal(err)
 	}
 	if len(os.Args) < 2 {
-		fmt.Printf(usage, home)
+		showUsage(home)
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
@@ -72,6 +78,10 @@ func main() {
 		err = app.NewCtl(home).SetPaused(cmd == "pause")
 	case "folder-confirm":
 		err = cmdFolderConfirm(home, args)
+	case "history":
+		err = cmdHistory(home, args)
+	case "mass-change":
+		err = cmdMassChange(home, args)
 	case "id":
 		err = cmdID(home)
 	case "pair":
@@ -83,10 +93,10 @@ func main() {
 	case "uninstall":
 		err = app.UninstallService()
 	case "help", "-h", "--help":
-		fmt.Printf(usage, home)
+		showUsage(home)
 	default:
 		fmt.Fprintf(os.Stderr, "неизвестная команда %q\n\n", cmd)
-		fmt.Printf(usage, home)
+		showUsage(home)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -95,6 +105,11 @@ func main() {
 }
 
 func fatal(err error) {
+	var diagnostic *commandDiagnostic
+	if errors.As(err, &diagnostic) {
+		fmt.Fprintf(os.Stderr, "sharedir: %s: %s\n", diagnostic.Code, diagnostic.Message)
+		os.Exit(1)
+	}
 	fmt.Fprintln(os.Stderr, "sharedir:", i18n.T(err.Error()))
 	os.Exit(1)
 }
@@ -210,6 +225,8 @@ func cmdStatus(home string, args []string) error {
 	if st.ScanError != nil {
 		fmt.Printf("⚠️  %s\n", i18n.T("Last scan failed (%s): %s", st.ScanError.Path, st.ScanError.Message))
 	}
+	printHistoryStatus(st.History)
+	printMassChangeStatus(st.MassChange)
 	if st.Paused {
 		fmt.Println(i18n.T("Sync is paused (sharedir resume)"))
 	}

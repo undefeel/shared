@@ -72,23 +72,25 @@ type Candidate struct {
 }
 
 type Status struct {
-	ScanError   *folder.ScanError `json:"scan_error,omitempty"`
-	FolderError *folder.RootError `json:"folder_error,omitempty"`
-	Running     bool              `json:"running"`
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Folder      string            `json:"folder"`
-	Files       int               `json:"files"`
-	Bytes       int64             `json:"bytes"`
-	LastScan    time.Time         `json:"last_scan,omitzero"`
-	Paused      bool              `json:"paused"`
-	Syncing     bool              `json:"syncing"`
-	Relay       *RelayStatus      `json:"relay,omitempty"`
-	Peers       []PeerStatus      `json:"peers"`
-	Candidates  []Candidate       `json:"candidates"`
-	Kinds       []folder.Kind     `json:"kinds"`
-	Days        []Day             `json:"days"`   // последние 7 дней, старые первыми
-	Recent      []Event           `json:"recent"` // новые первыми
+	ScanError   *folder.ScanError        `json:"scan_error,omitempty"`
+	FolderError *folder.RootError        `json:"folder_error,omitempty"`
+	History     *HistoryStatus           `json:"history,omitempty"`
+	MassChange  *folder.MassChangeStatus `json:"mass_change,omitempty"`
+	Running     bool                     `json:"running"`
+	ID          string                   `json:"id"`
+	Name        string                   `json:"name"`
+	Folder      string                   `json:"folder"`
+	Files       int                      `json:"files"`
+	Bytes       int64                    `json:"bytes"`
+	LastScan    time.Time                `json:"last_scan,omitzero"`
+	Paused      bool                     `json:"paused"`
+	Syncing     bool                     `json:"syncing"`
+	Relay       *RelayStatus             `json:"relay,omitempty"`
+	Peers       []PeerStatus             `json:"peers"`
+	Candidates  []Candidate              `json:"candidates"`
+	Kinds       []folder.Kind            `json:"kinds"`
+	Days        []Day                    `json:"days"`   // последние 7 дней, старые первыми
+	Recent      []Event                  `json:"recent"` // новые первыми
 }
 
 type peerRunner struct {
