@@ -75,6 +75,9 @@ func (f *Folder) Watch(ctx context.Context, onChange func()) (func(), <-chan str
 }
 
 func (f *Folder) addWatchTree(root, start string, add func(string) error) error {
+	if _, inTree, _ := relativeWatchEvent(root, start); !inTree {
+		return nil
+	}
 	return filepath.WalkDir(start, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
