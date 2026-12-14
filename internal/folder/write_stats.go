@@ -66,7 +66,7 @@ func (a *folderWriteAccounting) addBytes(kind string, n int) {
 		a.journalBytes.Add(amount)
 	case "intent":
 		a.intentBytes.Add(amount)
-	case "history-owner", "history-manifest":
+	case "history-owner", "history-manifest", historyGCCursorPhase, historyDeletePersistPhase:
 		a.historyMetadataBytes.Add(amount)
 	case "mass-change":
 		a.massDecisionBytes.Add(amount)
