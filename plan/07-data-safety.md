@@ -34,7 +34,7 @@
 | 07-01 | Повтор очистки G5 без потери родителя | 06 | `internal/folder/{group_commit,apply_group,group_recovery}.go` | L3 / luna | done (интеграция координатором) | task_33948889e7a8 | ctx_e7134d67f3e6 |
 | 07-02 | Сохранение поздней правки при замене и удалении | 07-01 | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / sol | todo | — | — |
 | 07-03 | Согласованные Pair, Unpair и Reload | 06 | `internal/app/daemon.go`, `internal/config/config.go`, `internal/folder/peerstate.go` | L3 / luna | in_progress | task_663118048c9c | ctx_a8f9ea265df3 |
-| 07-04 | Восстановление watcher и честный лог | 07-03 при интеграции | `internal/app/{daemon,scan_schedule,daemon_watch_test}.go` | L2 / luna | in_progress | task_cac3df5971d1 | ctx_fe0b5c6590dd |
+| 07-04 | Восстановление watcher и честный лог | 07-03 при интеграции | `internal/app/{daemon,scan_schedule,daemon_watch_test}.go` | L2 / luna | review | task_cac3df5971d1 | ctx_fe0b5c6590dd |
 | 07-05 | Подписка Linux только внутри корня | 06 | `internal/folder/{watch_linux,watch_events,watch_test}.go` | L2 / luna | done (интеграция координатором) | task_0a162f515960 | ctx_07ecbd0cf15b |
 | 07-06D | Дизайн передачи захвата в историю | 06 | `plan/specs/07-06.plan.md` | L4 / luna | in_progress | task_b68e8bfebb07 | ctx_10309e3c4116 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
