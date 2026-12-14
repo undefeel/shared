@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"sharedir/internal/folder"
@@ -11,6 +12,19 @@ import (
 )
 
 func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress) (int, int) {
+	applied, failed, _ := d.applyPeerDueWithEvidence(ctx, client, addr, peerID, short, epoch, cursor, due, queue, progress, nil)
+	return applied, failed
+}
+
+func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress, evidence *folder.InboundSnapshotEvidence) (int, int, bool) {
+	if evidence != nil {
+		for _, fi := range due {
+			if !evidence.Allows(peerID, short, epoch, cursor, fi) {
+				return 0, 0, true
+			}
+		}
+		ctx = folder.WithInboundSnapshot(ctx, evidence)
+	}
 	var small, singles []folder.FileInfo
 	var bytes int64
 	for _, fi := range due {
@@ -22,6 +36,7 @@ func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, add
 		}
 	}
 	applied, failed := 0, 0
+	var invalidated atomic.Bool
 	if len(small) > 0 {
 		items := make([]transport.BatchItem, 0, len(small))
 		byID := make(map[string]folder.FileInfo, len(small))
@@ -41,22 +56,32 @@ func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, add
 					bodies[byID[id].Name] = result.Body
 				}
 				if result.Header.Status == "version_changed" || result.Header.Status == "not_found" {
-					changed = append(changed, byID[id])
+					if evidence != nil {
+						invalidated.Store(true)
+					} else {
+						changed = append(changed, byID[id])
+					}
 				}
 			}
 			return bodies, err
 		}, progress, func(fi folder.FileInfo, err error) {
 			qe := queue.activeEpoch(peerID)
 			if err != nil {
-				queue.failed(peerID, qe, fi, time.Now())
+				if evidence != nil && isMassGateError(err) {
+					invalidated.Store(true)
+				} else {
+					queue.failed(peerID, qe, fi, time.Now())
+				}
 			} else {
 				queue.applied(peerID, qe, fi)
 			}
 		})
 		applied += a
 		failed += f
-		for _, old := range changed {
-			refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
+		if evidence == nil {
+			for _, old := range changed {
+				refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
+			}
 		}
 	}
 	if len(singles) > 0 {
@@ -64,10 +89,20 @@ func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, add
 		a, f := d.folder.ApplyRemoteResults(folder.WithDeltaFetcher(ctx, client.DeltaFetcher(addr)), short, singles, client.Fetcher(addr), progress, func(fi folder.FileInfo, err error) {
 			qe := queue.activeEpoch(peerID)
 			if err != nil {
-				queue.failed(peerID, qe, fi, time.Now())
+				if evidence != nil && isMassGateError(err) {
+					invalidated.Store(true)
+				} else {
+					queue.failed(peerID, qe, fi, time.Now())
+				}
 				// A known unavailable/stale response can race the index snapshot.
 				// An exact refresh is harmless: only a returned record replaces work.
-				if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) || errors.Is(err, transport.ErrPeerPaused) {
+				if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) {
+					if evidence != nil {
+						invalidated.Store(true)
+					} else {
+						changed = append(changed, fi)
+					}
+				} else if evidence == nil && errors.Is(err, transport.ErrPeerPaused) {
 					changed = append(changed, fi)
 				}
 			} else {
@@ -76,11 +111,13 @@ func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, add
 		})
 		applied += a
 		failed += f
-		for _, old := range changed {
-			refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
+		if evidence == nil {
+			for _, old := range changed {
+				refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
+			}
 		}
 	}
-	return applied, failed
+	return applied, failed, invalidated.Load()
 }
 
 func refreshPeerName(ctx context.Context, client *transport.Client, addr, peerID, epoch string, cursor uint64, old folder.FileInfo, queue *peerQueue) {

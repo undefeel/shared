@@ -1,0 +1,141 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"sharedir/internal/folder"
+	"sharedir/internal/transport"
+)
+
+type peerPollInterrupt uint8
+
+const (
+	peerPollNoInterrupt peerPollInterrupt = iota
+	peerPollLAN
+	peerPollMassDecision
+)
+
+type peerMassSnapshot struct {
+	index    *transport.IndexResponse
+	evidence *folder.InboundSnapshotEvidence
+}
+
+func (p *peerRunner) massWakeChannel() chan struct{} {
+	p.mu.Lock()
+	if p.massWake == nil {
+		p.massWake = make(chan struct{}, 1)
+	}
+	wake := p.massWake
+	p.mu.Unlock()
+	return wake
+}
+
+func (p *peerRunner) wakeMassDecision() {
+	select {
+	case p.massWakeChannel() <- struct{}{}:
+	default:
+	}
+}
+
+// wakeInboundMassChange routes the folder-wide decision notification to the
+// runner with the matching authenticated full peer ID. It succeeds for an
+// offline or paused runner too; its buffered wake survives until reconnect.
+func (d *Daemon) wakeInboundMassChange(peerID string) bool {
+	if d == nil || peerID == "" {
+		return false
+	}
+	d.mu.Lock()
+	pr := d.peers[peerID]
+	d.mu.Unlock()
+	if pr == nil {
+		return false
+	}
+	pr.wakeMassDecision()
+	return true
+}
+
+func (d *Daemon) pendingInboundMassRequest(pr *peerRunner) string {
+	if d == nil || d.folder == nil || pr == nil {
+		return ""
+	}
+	request, ok := d.folder.PendingMassChangeRequest()
+	if !ok || request.Direction != folder.MassChangeInbound || request.PeerID != pr.st.ID {
+		return ""
+	}
+	return request.RequestID
+}
+
+func pollPeerIndex(ctx context.Context, pr *peerRunner, client *transport.Client, addr, epoch string, since uint64, watchLAN bool) (*transport.IndexResponse, error, peerPollInterrupt) {
+	pollCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	interrupted := make(chan peerPollInterrupt, 1)
+	var lan <-chan struct{}
+	if watchLAN {
+		lan = pr.lan
+	}
+	massWake := (<-chan struct{})(pr.massWakeChannel())
+	go func() {
+		var reason peerPollInterrupt
+		select {
+		case <-lan:
+			reason = peerPollLAN
+		case <-massWake:
+			reason = peerPollMassDecision
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		}
+		select {
+		case interrupted <- reason:
+		default:
+		}
+		cancel()
+	}()
+	idx, err := client.IndexSince(pollCtx, addr, epoch, since, "")
+	close(done)
+	cancel()
+	select {
+	case reason := <-interrupted:
+		return idx, err, reason
+	default:
+		return idx, err, peerPollNoInterrupt
+	}
+}
+
+func waitPeerMassOrLAN(ctx context.Context, pr *peerRunner, watchLAN bool, delay time.Duration) peerPollInterrupt {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var lan <-chan struct{}
+	if watchLAN {
+		lan = pr.lan
+	}
+	select {
+	case <-ctx.Done():
+		return peerPollNoInterrupt
+	case <-lan:
+		return peerPollLAN
+	case <-pr.massWakeChannel():
+		return peerPollMassDecision
+	case <-timer.C:
+		return peerPollNoInterrupt
+	}
+}
+
+func completeInboundIndex(idx *transport.IndexResponse) bool {
+	return idx != nil && idx.Protocol == transport.ProtocolVersion && idx.StoreEpoch != "" && idx.Reset && idx.Files != nil
+}
+func isMassGateError(err error) bool {
+	var gateErr *folder.MassChangeError
+	return errors.As(err, &gateErr)
+}
+
+func (d *Daemon) massChangeBlocksCollection() bool {
+	if d == nil || d.folder == nil {
+		return false
+	}
+	status := d.folder.MassChangeStatus()
+	return status != nil && massChangeStatusBlocksSync(status.State)
+}
