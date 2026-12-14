@@ -165,22 +165,16 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "restore staging failed", err)
 	}
-	stageOwned, published := true, false
+	var stageFence scanStat
 	defer func() {
-		if !stageOwned || stage == nil {
+		if stage == nil {
 			return
 		}
-		if !published {
-			if cleanupErr := removeHistoryClone(parent, stageLeaf, stage); cleanupErr != nil {
-				retErr = errors.Join(retErr, historyError(HistoryUnavailable, "private restore stage could not be removed", cleanupErr))
-			}
+		if cleanupErr := removeHistoryClone(parent, stageLeaf, stage); cleanupErr != nil {
+			retErr = errors.Join(retErr, historyError(HistoryUnavailable, "private restore stage could not be removed", cleanupErr))
 		}
 		if closeErr := stage.Close(); closeErr != nil {
-			if published {
-				retErr = errors.Join(retErr, historyError(HistoryUnavailable, "restored file is visible but its descriptor close was uncertain", closeErr))
-			} else {
-				retErr = errors.Join(retErr, historyError(HistoryUnavailable, "restore stage close failed", closeErr))
-			}
+			retErr = errors.Join(retErr, historyError(HistoryUnavailable, "restore stage close failed", closeErr))
 		}
 	}()
 
@@ -194,8 +188,9 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if err = stage.Chmod(incomingMode(0, false, outputExec)); err != nil {
 		return "", historyError(HistoryUnavailable, "restore executable mode could not be applied", err)
 	}
-	if err = verifyHistoryLeaf(parent, stageLeaf, stage); err != nil {
-		return "", historyError(HistoryUnavailable, "restore stage identity changed", err)
+	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, scanStat{})
+	if err != nil {
+		return "", historyError(HistoryUnavailable, "restore stage failed post-mode verification", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return "", historyError(HistoryUnavailable, "history restore was canceled", err)
@@ -203,33 +198,9 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if err = f.persistHooks.durableFile(stage, "history-restore"); err != nil {
 		return "", historyError(HistoryUnavailable, "restore stage could not be durably flushed", err)
 	}
-
-	// Recheck the source after the complete body write and after the flush hook;
-	// an open writable descriptor can still modify a retained carrier.
-	if err = ctx.Err(); err != nil {
-		return "", historyError(HistoryUnavailable, "history restore was canceled", err)
-	}
-	if err = f.CheckRead(generation); err != nil {
-		return "", historyReadError(err)
-	}
-	if err = f.guardRootWithSaveLock(true); err != nil {
-		return "", historyError(HistoryUnavailable, "active root changed before restore publish", err)
-	}
-	if err = f.pendingHistoryIntentLocked(); err != nil {
-		return "", historyError(HistoryUnavailable, "pending recovery blocks restore publish", err)
-	}
-	currentManifest, err := f.readHistoryManifest(historyDir, parsedID)
-	if err != nil || !sameHistoryManifest(currentManifest, manifest) {
-		return "", historyError(HistoryStale, "history entry changed before restore publish", err)
-	}
-	if err = verifyHistoryLeaf(historyDir, sourceLeaf, source); err != nil {
-		return "", historyError(HistoryUnavailable, "retained source identity changed before restore publish", err)
-	}
-	if err = verifyHistoryDirStillActive(f, historyDir); err != nil {
-		return "", historyError(HistoryUnavailable, "history directory changed before restore publish", err)
-	}
-	if err = verifyHistoryLeaf(parent, stageLeaf, stage); err != nil {
-		return "", historyError(HistoryUnavailable, "restore stage identity changed before publish", err)
+	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence)
+	if err != nil {
+		return "", historyError(HistoryUnavailable, "restore stage changed during durable flush", err)
 	}
 
 	for attempt := 0; attempt < historyRestoreNameAttempts; attempt++ {
@@ -254,25 +225,23 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err = ctx.Err(); err != nil {
 			return "", historyError(HistoryUnavailable, "history restore was canceled", err)
 		}
-		if err = f.CheckRead(generation); err != nil {
-			return "", historyReadError(err)
-		}
-		if err = f.guardRootWithSaveLock(true); err != nil {
-			return "", historyError(HistoryUnavailable, "active root changed before restore publish", err)
-		}
-		if err = f.pendingHistoryIntentLocked(); err != nil {
-			return "", historyError(HistoryUnavailable, "pending recovery blocks restore publish", err)
-		}
-		currentManifest, manifestErr := f.readHistoryManifest(historyDir, parsedID)
-		if manifestErr != nil || !sameHistoryManifest(currentManifest, manifest) {
-			return "", historyError(HistoryStale, "history entry changed before restore publish", manifestErr)
-		}
 		if err = verifyHistoryLeaf(historyDir, sourceLeaf, source); err != nil {
-			return "", historyError(HistoryUnavailable, "retained source identity changed before restore publish", err)
+			return "", historyError(HistoryUnavailable, "retained source identity changed before restore verification", err)
 		}
 		sourceAfter, sourceErr := observeHistoryFile(ctx, source, expectedIdentity)
 		if sourceErr != nil || sourceAfter.hash != observation.hash || sourceAfter.state != observation.state {
 			return "", historyError(HistoryUnavailable, "retained source changed during restore", sourceErr)
+		}
+		if err = verifyHistoryLeaf(historyDir, sourceLeaf, source); err != nil {
+			return "", historyError(HistoryUnavailable, "retained source identity changed during final verification", err)
+		}
+		stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence)
+		if err != nil {
+			return "", historyError(HistoryUnavailable, "restore stage changed during final source verification", err)
+		}
+		currentManifest, manifestErr := f.readHistoryManifest(historyDir, parsedID)
+		if manifestErr != nil || !sameHistoryManifest(currentManifest, manifest) {
+			return "", historyError(HistoryStale, "history entry changed before restore publish", manifestErr)
 		}
 		if err = verifyHistoryRestoreParent(f.root, parents, f.binding); err != nil {
 			return "", historyError(HistoryUnavailable, "restore parent changed before publish", err)
@@ -283,6 +252,21 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err = verifyHistoryLeaf(parent, stageLeaf, stage); err != nil {
 			return "", historyError(HistoryUnavailable, "restore stage identity changed before publish", err)
 		}
+		if err = ctx.Err(); err != nil {
+			return "", historyError(HistoryUnavailable, "history restore was canceled", err)
+		}
+		if err = f.CheckRead(generation); err != nil {
+			return "", historyReadError(err)
+		}
+		if err = f.pendingHistoryIntentLocked(); err != nil {
+			return "", historyError(HistoryUnavailable, "pending recovery blocks restore publish", err)
+		}
+		if err = f.guardRootWithSaveLock(true); err != nil {
+			return "", historyError(HistoryUnavailable, "active root changed before restore publish", err)
+		}
+		if err = ctx.Err(); err != nil {
+			return "", historyError(HistoryUnavailable, "history restore was canceled", err)
+		}
 		err = renameNoReplace(parent, stageLeaf, parent, diskLeaf)
 		if errors.Is(err, unix.EEXIST) {
 			continue
@@ -290,12 +274,12 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err != nil {
 			return "", historyError(HistoryUnavailable, "restore file could not be published without replacement", err)
 		}
-		published, stageOwned = true, false
 		name = canonicalName
-		if closeErr := stage.Close(); closeErr != nil {
+		closeErr := stage.Close()
+		stage = nil
+		if closeErr != nil {
 			return name, historyError(HistoryUnavailable, "restored file is visible but descriptor close was uncertain", closeErr)
 		}
-		stage = nil
 		if err = syncHistoryRestoreParents(f, parents); err != nil {
 			return name, historyError(HistoryUnavailable, "restored file is visible but directory durability is uncertain", err)
 		}
@@ -304,7 +288,44 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	return "", historyErrorf(HistoryUnavailable, "no collision-free restore name was available")
 }
 
+func verifyHistoryRestoreStage(ctx context.Context, parent *os.File, leaf string, stage *os.File, expectedIdentity captureIdentity, expectedSize int64, expectedHash string, exec bool, previous scanStat) (scanStat, error) {
+	if err := ctx.Err(); err != nil {
+		return scanStat{}, err
+	}
+	if err := verifyHistoryLeaf(parent, leaf, stage); err != nil {
+		return scanStat{}, err
+	}
+	info, err := stage.Stat()
+	if err != nil {
+		return scanStat{}, err
+	}
+	state := scanStatFromInfo(info)
+	identity := captureIdentity{Device: state.dev, Inode: state.ino}
+	wantMode := incomingMode(0, false, exec)
+	if !info.Mode().IsRegular() || identity != expectedIdentity || info.Size() != expectedSize ||
+		info.Mode().Perm() != wantMode || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return scanStat{}, errors.New("restore stage identity, size, or executable mode is invalid")
+	}
+	if previous != (scanStat{}) && state == previous {
+		return state, nil
+	}
+	observation, err := observeHistoryFile(ctx, stage, expectedIdentity)
+	if err != nil {
+		return scanStat{}, err
+	}
+	if observation.info.Size() != expectedSize || observation.hash != expectedHash ||
+		observation.info.Mode().Perm() != wantMode ||
+		observation.info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return scanStat{}, errors.New("restore stage bytes or executable mode differ from expected content")
+	}
+	if err := verifyHistoryLeaf(parent, leaf, stage); err != nil {
+		return scanStat{}, err
+	}
+	return observation.state, nil
+}
+
 func (f *Folder) historyRestorePreflight(ctx context.Context, generation uint64, id historyID, variant string) (historyRestorePreflight, error) {
+
 	var result historyRestorePreflight
 	unlock, err := f.lockHistoryRequest(ctx, generation)
 	if err != nil {

@@ -444,6 +444,66 @@ func TestHistoryRestoreInterruptionAndStability(t *testing.T) {
 		}
 	})
 
+	t.Run("same-size stage edit during flush does not publish", func(t *testing.T) {
+		fx := newHistoryAPIFixture(t)
+		id := historyID{24}
+		_, carrierPath, _ := fx.add(t, id, "docs/file.txt", "original", "original", true, false, "retained", time.Now().UnixNano())
+		fired := false
+		fx.folder.persistHooks.probe.Flush = func(kind, phase string, _, _ uint64) {
+			if kind != "fsync" || phase != "history-restore" || fired {
+				return
+			}
+			entries, err := os.ReadDir(filepath.Join(fx.folder.Root, "docs"))
+			if err != nil {
+				t.Errorf("reading restore parent at flush barrier: %v", err)
+				return
+			}
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), tmpPrefix+"history-restore-") {
+					continue
+				}
+				stage, err := os.OpenFile(filepath.Join(fx.folder.Root, "docs", entry.Name()), os.O_WRONLY, 0)
+				if err != nil {
+					t.Errorf("opening restore stage at flush barrier: %v", err)
+					return
+				}
+				n, writeErr := stage.WriteAt([]byte("tampered"), 0)
+				closeErr := stage.Close()
+				if writeErr != nil || closeErr != nil || n != len("tampered") {
+					t.Errorf("editing stage = %d bytes, write %v, close %v", n, writeErr, closeErr)
+					return
+				}
+				fired = true
+				return
+			}
+			t.Error("restore stage was absent at flush barrier")
+		}
+		name, err := fx.folder.RestoreHistory(context.Background(), 0, id.String(), "original")
+		if !fired {
+			t.Fatal("flush barrier did not edit the private stage")
+		}
+		if err == nil || name != "" {
+			t.Fatalf("restore = %q, %v; wanted changed-stage failure", name, err)
+		}
+		requireHistoryError(t, err, HistoryUnavailable)
+		if _, err := os.Lstat(filepath.Join(fx.folder.Root, "docs", "file-restored-"+id.String()[:12]+".txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("changed stage exposed a public file: %v", err)
+		}
+		if got, err := os.ReadFile(carrierPath); err != nil || string(got) != "original" {
+			t.Fatalf("source changed: %q err=%v", got, err)
+		}
+		leftovers, err := os.ReadDir(filepath.Join(fx.folder.Root, "docs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range leftovers {
+			if strings.HasPrefix(entry.Name(), tmpPrefix+"history-restore-") {
+				t.Fatalf("private stage leaked after rejected edit: %q", entry.Name())
+			}
+		}
+
+	})
+
 	t.Run("cancellation and changing carrier do not publish", func(t *testing.T) {
 		for _, changeSource := range []bool{false, true} {
 			name := "cancel"
