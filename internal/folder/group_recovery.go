@@ -120,6 +120,8 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 			defer c.Close()
 			if committed {
 				switch {
+				case e.History != nil && e.Conflict != "":
+					return historyEvidenceError("committed rollback conflict unexpectedly has a history ticket")
 				case e.History != nil:
 					return f.handoffHistoryCapture(g, i, *e, c, e.History, false)
 				case e.Conflict != "":
@@ -142,7 +144,11 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 			file, err := f.root.openRead(e.Capture)
 			if errors.Is(err, os.ErrNotExist) {
 				if e.History != nil {
-					if err = f.checkRecoveryIdentity(e.Target, e.Identity); err != nil {
+					protected := e.Target
+					if e.Conflict != "" {
+						protected = e.Conflict
+					}
+					if err = f.checkRecoveryIdentity(protected, e.Identity); err != nil {
 						return err
 					}
 					return flush(c.parent)
@@ -186,9 +192,8 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 			for {
 				if e.Conflict == "" {
 					e.Conflict = path.Join(path.Dir(e.Target), conflictLeaf(e.Target, "recovery", "", captureToken()))
-					// Once rollback protects the captured inode as a visible
-					// conflict, the ordinary history ticket no longer applies.
-					e.History = nil
+					// Keep the ticket durable until the protected original and
+					// its unused private stage are both accounted for.
 					if err = f.writeGroupRecovery(g); err != nil {
 						return err
 					}

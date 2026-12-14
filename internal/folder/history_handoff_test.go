@@ -464,3 +464,256 @@ func TestHistoryHandoffCompatibilityAndMalformedTicket(t *testing.T) {
 		}
 	})
 }
+
+func TestHistoryUnreferencedStageBlocksAndPreservesSubstitution(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	id, err := newHistoryID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := fixture.f.openHistoryDir(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stagePath := filepath.Join(fixture.root, historyDir, id.stageLeaf())
+	if err = os.WriteFile(stagePath, []byte("first stage"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(stagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(stagePath); err != nil {
+		old.Close()
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(stagePath, []byte("substituted object"), 0600); err != nil {
+		old.Close()
+		t.Fatal(err)
+	}
+	substituted, err := os.Stat(stagePath)
+	if err != nil {
+		old.Close()
+		t.Fatal(err)
+	}
+	if err = old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = fixture.closeFolder(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(fixture.root, fixture.statePath, "A", nil)
+	if err != nil {
+		t.Fatal("open with ambiguous stage:", err)
+	}
+	defer reopened.Close()
+	blocked := reopened.Blocked()
+	if blocked == nil || blocked.Code != "history_stage_ambiguous" || !strings.Contains(blocked.Message, "preserved") {
+		t.Fatalf("ambiguous stage did not persist an actionable block: %+v", blocked)
+	}
+	after, err := os.Stat(stagePath)
+	if err != nil || !os.SameFile(substituted, after) {
+		t.Fatalf("substituted stage was removed or replaced: %v", err)
+	}
+	body, err := os.ReadFile(stagePath)
+	if err != nil || string(body) != "substituted object" {
+		t.Fatalf("substituted stage changed: %q %v", body, err)
+	}
+}
+
+func TestHistoryCancellationRemovesOwnedStage(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	st := step{l: &fixture.before, r: fixture.remote, act: take}
+	staged, err := fixture.f.stageApply(context.Background(), st, bodyFetch("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.history == nil {
+		staged.close(fixture.f)
+		t.Fatal("live replacement did not retain its history ticket")
+	}
+	stagePath := filepath.Join(fixture.root, historyDir, staged.history.ID.stageLeaf())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err = fixture.f.submitApply(ctx, "peer", fixture.f.ConfirmedGeneration(), st, staged); !errors.Is(err, context.Canceled) {
+		staged.close(fixture.f)
+		fixture.f.DrainApply()
+		t.Fatalf("canceled submission returned %v", err)
+	}
+	staged.close(fixture.f)
+	fixture.f.DrainApply()
+	if staged.history.Snapshot != (captureIdentity{}) {
+		if _, err = os.Lstat(stagePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("canceled stage remains: %v", err)
+		}
+	}
+}
+
+func TestHistoryEqualContentDoesNotCreateSnapshot(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	remote := fixture.before
+	remote.Version = fixture.before.Version.Copy()
+	remote.Version["peer"]++
+	remote.ModTime++
+	local, err := fixture.f.root.openRead("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := local.Stat()
+	if err != nil {
+		local.Close()
+		t.Fatal(err)
+	}
+	ticket, err := fixture.f.stageHistorySnapshot(step{l: &fixture.before, r: remote, act: take}, "x", fixture.before.Hash, local, info)
+	local.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ticket == nil {
+		t.Fatal("expected an ordinary capture ticket")
+	}
+	if ticket.Snapshot != (captureIdentity{}) || ticket.stage != nil {
+		t.Fatalf("equal-content update created a CoW snapshot: %+v", ticket.Snapshot)
+	}
+	stagePath := filepath.Join(fixture.root, historyDir, ticket.ID.stageLeaf())
+	if _, err = os.Lstat(stagePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("equal-content update left a stage: %v", err)
+	}
+	ticket.close(fixture.f)
+}
+
+func TestHistoryRollbackConflictRetainsTicketForReplayCleanup(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	f := fixture.f
+	local, err := f.root.openRead("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := local.Stat()
+	if err != nil {
+		local.Close()
+		t.Fatal(err)
+	}
+	ticket, err := f.stageHistorySnapshot(step{l: &fixture.before, r: fixture.remote, act: take}, "x", fixture.before.Hash, local, info)
+	if err != nil {
+		local.Close()
+		t.Fatal(err)
+	}
+	identity, err := historyFileIdentity(local)
+	local.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if ticket.stage != nil {
+			_ = ticket.stage.Close()
+		}
+		if ticket.dir != nil {
+			_ = ticket.dir.Close()
+		}
+	}()
+	held, err := os.OpenFile(filepath.Join(fixture.root, "x"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if held != nil {
+			_ = held.Close()
+		}
+	}()
+	c, err := f.root.prepareCapture("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.savedIdentity = &identity
+	state := f.store.state
+	g := groupIntent{
+		Schema: groupIntentHistorySchema, StoreID: state.StoreID, TxID: [16]byte{91},
+		BaseGeneration: state.Generation, Generation: state.Generation + 1,
+		ConfirmedGeneration: f.confirmedGeneration, Binding: f.binding, Clock: state.Clock,
+		Entries: []groupIntentEntry{{
+			Target: "x", Capture: c.Recovery, Before: &fixture.before, After: &fixture.remote,
+			Identity: identity, History: ticket,
+		}},
+	}
+	if err = f.writeGroupRecovery(g); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.take(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(fixture.root, "x"), []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	syncCalls := 0
+	f.persistHooks.syncDir = func(dir *os.File) error {
+		syncCalls++
+		if syncCalls == 2 {
+			return errors.New("interrupt after rollback conflict rename")
+		}
+		return syncDir(dir)
+	}
+	if err = f.recoverGroup(g, state, nil); err == nil {
+		t.Fatal("recovery ignored the injected post-rename interruption")
+	}
+	f.persistHooks.syncDir = nil
+	pending := readGroupIntent(t, f)
+	if pending.Entries[0].History == nil || pending.Entries[0].Conflict == "" {
+		t.Fatalf("rollback conflict lost its durable ticket: %+v", pending.Entries[0])
+	}
+	conflictPath := filepath.Join(fixture.root, filepath.FromSlash(pending.Entries[0].Conflict))
+	if _, err = os.Stat(conflictPath); err != nil {
+		t.Fatalf("rollback did not protect the captured original: %v", err)
+	}
+	if ticket.stage != nil {
+		_ = ticket.stage.Close()
+		ticket.stage = nil
+	}
+	if ticket.dir != nil {
+		_ = ticket.dir.Close()
+		ticket.dir = nil
+	}
+	if err = fixture.closeFolder(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(fixture.root, fixture.statePath, "A", nil)
+	if err != nil {
+		t.Fatal("replay of rollback conflict:", err)
+	}
+	defer reopened.Close()
+	if blocked := reopened.Blocked(); blocked != nil {
+		t.Fatalf("rollback replay blocked the root: %+v", blocked)
+	}
+	if ticket.Snapshot != (captureIdentity{}) {
+		stagePath := filepath.Join(fixture.root, historyDir, ticket.ID.stageLeaf())
+		if _, err = os.Lstat(stagePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rollback replay left a valid private stage: %v", err)
+		}
+		for _, leaf := range []string{ticket.ID.snapshotLeaf(), ticket.ID.manifestLeaf(), ticket.ID.carrierLeaf()} {
+			if _, err = os.Lstat(filepath.Join(fixture.root, historyDir, leaf)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rollback replay finalized ordinary history %q: %v", leaf, err)
+			}
+		}
+	}
+	if n, writeErr := held.WriteAt([]byte("late"), 0); writeErr != nil || n != 4 {
+		t.Fatalf("late write through captured descriptor: %d %v", n, writeErr)
+	}
+	if err = held.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err = held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	held = nil
+	if body, readErr := os.ReadFile(conflictPath); readErr != nil || string(body) != "late" {
+		t.Fatalf("rollback conflict lost late writes: %q %v", body, readErr)
+	}
+	if body, readErr := os.ReadFile(filepath.Join(fixture.root, "x")); readErr != nil || string(body) != "new" {
+		t.Fatalf("rollback changed the replacement target: %q %v", body, readErr)
+	}
+}

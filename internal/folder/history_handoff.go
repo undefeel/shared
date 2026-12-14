@@ -73,9 +73,12 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 	if st.l != nil {
 		before.Version = st.l.Version.Copy()
 	}
-	stage, err := cloneHistorySnapshot(local, dir, id.stageLeaf(), before)
-	if err != nil {
-		return nil, err
+	var stage *os.File
+	if st.r.Deleted || hash != st.r.Hash {
+		stage, err = cloneHistorySnapshot(local, dir, id.stageLeaf(), before)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ticket := &historyTicket{
 		ID: id, CreatedAt: createdAt, Event: "replaced",
@@ -213,9 +216,13 @@ func (f *Folder) historyTicketReferenced(id historyID) (bool, error) {
 	return false, nil
 }
 
-func historyEligible(e groupIntentEntry) bool {
-	return e.Capture != "" && e.Conflict == "" && e.Before != nil && !e.Before.Deleted &&
+func historyTicketEligible(e groupIntentEntry) bool {
+	return e.Capture != "" && e.Before != nil && !e.Before.Deleted &&
 		e.Identity.Device != 0 && e.Identity.Inode != 0
+}
+
+func historyEligible(e groupIntentEntry) bool {
+	return e.Conflict == "" && historyTicketEligible(e)
 }
 
 func historyEvent(e groupIntentEntry) string {
@@ -747,9 +754,10 @@ func parseHistoryStageLeaf(leaf string) (historyID, bool) {
 	return id, err == nil
 }
 
-// recoverOrphanHistoryStages removes only strict, private stage artifacts after
-// intent recovery. Unknown names, nonregular objects, and objects associated
-// with any retained history identity are preserved as untrusted evidence.
+// recoverOrphanHistoryStages cannot infer ownership from a stage-shaped leaf:
+// a crash may have left an owned stage, or another object may have replaced it.
+// The durable intent is the only recovery ownership evidence; unreferenced
+// stages are preserved and reported as an actionable root block.
 func (f *Folder) recoverOrphanHistoryStages() error {
 	dir, err := f.openHistoryDir(false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -773,45 +781,12 @@ func (f *Folder) recoverOrphanHistoryStages() error {
 		return closeErr
 	}
 	for _, entry := range entries {
-		id, ok := parseHistoryStageLeaf(entry.Name())
-		if !ok || id == (historyID{}) {
-			continue
-		}
-		associated := false
-		for _, leaf := range []string{id.carrierLeaf(), id.snapshotLeaf(), id.manifestLeaf()} {
-			_, exists, e := historyLeafIdentity(dir, leaf)
-			if e != nil {
-				associated = true
-				break
+		if strings.HasPrefix(entry.Name(), "stage-") {
+			return &RootError{
+				Code:    "history_stage_ambiguous",
+				Message: fmt.Sprintf("preserved unreferenced history stage %q; inspect and remove only after verifying ownership", entry.Name()),
+				Token:   captureToken(),
 			}
-			associated = associated || exists
-		}
-		if associated {
-			continue
-		}
-		identity, exists, e := historyLeafIdentity(dir, entry.Name())
-		if e != nil || !exists || identity.Device != f.binding.Device {
-			continue
-		}
-		stage, e := openHistoryIdentity(dir, entry.Name(), identity)
-		if e != nil {
-			continue
-		}
-		info, e := stage.Stat()
-		if e != nil || info.Mode().Perm() != 0o600 {
-			stage.Close()
-			continue
-		}
-		if e = removeHistoryClone(dir, entry.Name(), stage); e != nil {
-			stage.Close()
-			return e
-		}
-		if e = f.syncHistoryDirectory(dir); e != nil {
-			stage.Close()
-			return e
-		}
-		if e = stage.Close(); e != nil {
-			return e
 		}
 	}
 	return nil

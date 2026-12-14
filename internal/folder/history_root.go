@@ -284,7 +284,20 @@ func (f *Folder) latchHistoryCollision(err error) error {
 	return f.blockRoot("history_collision", rootErr.Message)
 }
 
+func (f *Folder) latchHistoryStageAmbiguous(err error) error {
+	var rootErr *RootError
+	if !errors.As(err, &rootErr) || rootErr.Code != "history_stage_ambiguous" {
+		return err
+	}
+	blocked := f.blockRoot(rootErr.Code, rootErr.Message)
+	var saved *RootError
+	if errors.As(blocked, &saved) && saved.Code == rootErr.Code {
+		return nil
+	}
+	return blocked
+}
+
 func (f *Folder) historyBlocked() bool {
 	blocked := f.Blocked()
-	return blocked != nil && blocked.Code == "history_collision"
+	return blocked != nil && (blocked.Code == "history_collision" || blocked.Code == "history_stage_ambiguous")
 }
