@@ -5,14 +5,11 @@ import SwiftUI
 enum Snapshot {
     @MainActor
     static func render(to url: URL) async {
-        // manageDaemon: false — рендер не поднимает настоящего демона,
-        // только читает статус, если тот уже отвечает.
+        // Snapshot mode does not contact the user's daemon or launch a process.
         let store = Store(manageDaemon: false)
         try? await Task.sleep(for: .seconds(2))
-        await store.poll()
         let env = ProcessInfo.processInfo.environment
-        // SHAREDIR_SNAPSHOT_STATUS=file.json — подставить старый или новый status
-        // (включая folder_error / scan_error), SHAREDIR_SNAPSHOT_TAB=activity.
+        // SHAREDIR_SNAPSHOT_STATUS=file.json — render an isolated status sample.
         if let path = env["SHAREDIR_SNAPSHOT_STATUS"] {
             for file in path.split(separator: ",").map(String.init) {
                 if let data = FileManager.default.contents(atPath: file),
@@ -21,8 +18,16 @@ enum Snapshot {
                 }
                 try? await Task.sleep(for: .milliseconds(400))
             }
+        } else {
+            store.inject(DaemonStatus(running: false))
         }
         if let tab = env["SHAREDIR_SNAPSHOT_TAB"].flatMap(MenuTab.init(rawValue:)) { store.tab = tab }
+        // Optional isolated history-page fixture for layout checks; no action result is injected.
+        if let path = env["SHAREDIR_SNAPSHOT_HISTORY"],
+           let data = FileManager.default.contents(atPath: path),
+           let page = try? StatusDecoder.makeDecoder().decode(HistoryPage.self, from: data) {
+            store.injectHistoryPageForSnapshot(page, selectedID: env["SHAREDIR_SNAPSHOT_HISTORY_ID"])
+        }
         if ProcessInfo.processInfo.environment["SHAREDIR_SNAPSHOT_PAIR"] != nil {
             store.pairing = store.status.candidates.first?.id
         }
@@ -32,15 +37,17 @@ enum Snapshot {
         for (name, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light), ("dark", .darkAqua, .dark)] {
             NSApp.appearance = NSAppearance(named: appearance)
             let view = panel(store)
+                .frame(width: 360, height: 620)
                 .environment(\.colorScheme, scheme)
                 .padding(24)
                 .background(Color(red: 0.51, green: 0.59, blue: 0.67))
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = 2
+            let hostingView = NSHostingView(rootView: view)
+            hostingView.frame = NSRect(x: 0, y: 0, width: 408, height: 668)
+            hostingView.layoutSubtreeIfNeeded()
+            guard let bitmap = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) else { continue }
+            hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
             let out = url.deletingPathExtension().appendingPathExtension("\(name).png")
-            if let image = renderer.nsImage,
-               let tiff = image.tiffRepresentation,
-               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+            if let png = bitmap.representation(using: .png, properties: [:]) {
                 try? png.write(to: out)
             }
         }

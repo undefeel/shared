@@ -3,12 +3,13 @@ import SwiftUI
 
 @main
 struct SharedirBarApp: App {
-    @StateObject private var store = Store()
+    @StateObject private var store: Store
 
     init() {
-        // SHAREDIR_SNAPSHOT=/path.png — отрисовать панель с живыми данными
-        // демона в картинку и выйти (для проверки вёрстки без клика по меню).
-        if let out = ProcessInfo.processInfo.environment["SHAREDIR_SNAPSHOT"] {
+        let snapshotOutput = ProcessInfo.processInfo.environment["SHAREDIR_SNAPSHOT"]
+        _store = StateObject(wrappedValue: Store(manageDaemon: snapshotOutput == nil))
+        // Snapshot mode is isolated: it never polls or launches the user's daemon.
+        if let out = snapshotOutput {
             Task { @MainActor in await Snapshot.render(to: URL(fileURLWithPath: out)) }
         }
     }
