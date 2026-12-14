@@ -318,6 +318,7 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	var observed map[string]scanStat
 	var massPermit *MassChangePermit
 	var massAssessment MassChangeAssessment
+	var admissionNow time.Time
 	if action == "rebind" {
 		indexed := make(map[string]bool, len(c.files))
 		for name, fi := range c.files {
@@ -330,6 +331,7 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 		if err != nil {
 			return err
 		}
+		admissionNow = f.persistHooks.clockNow()
 	}
 	f.scanMu.Lock()
 	locked = true
@@ -402,7 +404,7 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 			c.wireStore()
 		}
 		massPermit, massAssessment, err = c.commitScanForRebind(candidate, patterns, cache, f,
-			&MassChangeRootBinding{Path: binding.Path, Device: binding.Device, Inode: binding.Inode}, token)
+			&MassChangeRootBinding{Path: binding.Path, Device: binding.Device, Inode: binding.Inode}, token, admissionNow)
 		if err == nil {
 			err = c.save()
 		}
@@ -519,6 +521,7 @@ func (f *Folder) revalidateRootOutbound(ctx context.Context) error {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	admissionNow := f.persistHooks.clockNow()
 
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
@@ -572,9 +575,8 @@ func (f *Folder) revalidateRootOutbound(ctx context.Context) error {
 	}
 	if admission.State == MassChangeAllowed {
 		if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
-			now := f.persistHooks.clockNow()
-			window := f.stageOutboundWindowAt(plan, prepared, now)
-			if now.Before(window.scanDeadlineFor()) {
+			window := f.stageOutboundWindowAt(plan, prepared, admissionNow)
+			if admissionNow.Before(window.scanDeadlineFor()) {
 				return ErrScanHeld
 			}
 			f.setOutboundDeadline(time.Time{})

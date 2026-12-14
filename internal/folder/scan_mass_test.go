@@ -407,6 +407,7 @@ func TestOutboundScanWindowDeadlinesAndRevalidation(t *testing.T) {
 		close(release)
 		requireScanHeld(t, <-result)
 		assertScanMassUnpublished(t, overlap, before)
+		requireScanHeld(t, overlap.RevalidateOutbound(context.Background()))
 		overlap.scanMu.Lock()
 		window := overlap.scanWindow
 		a, b := (*FileInfo)(nil), (*FileInfo)(nil)

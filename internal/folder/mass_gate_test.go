@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -72,21 +73,59 @@ func addMassGateTestFile(t *testing.T, f *Folder, name string) FileInfo {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("body:"+name), 0o600); err != nil {
+	body := []byte("body:" + name)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
+	info, err := os.Stat(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, _ := f.Snapshot()
-	for _, fi := range snapshot {
-		if fi.Name == name && !fi.Deleted {
-			fi.Version = fi.Version.Copy()
-			return fi
-		}
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	f.mu.Lock()
+	f.clock++
+	fi := FileInfo{
+		Name: name, Hash: fmt.Sprintf("%x", sha256.Sum256(body)), Size: int64(len(body)),
+		ModTime: info.ModTime().UnixNano(), Exec: info.Mode()&0o111 != 0,
+		Version: Vector{f.me: f.clock},
 	}
-	t.Fatalf("new file %q missing from folder snapshot", name)
-	return FileInfo{}
+	f.files[name] = &fi
+	f.mu.Unlock()
+	if err := f.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	fi.Version = fi.Version.Copy()
+	return fi
+}
+
+// These helpers model accepted index drift during inbound recovery without
+// calling the public scanner, which now correctly holds behind the exclusive gate.
+func persistMassGateTestTombstone(t *testing.T, f *Folder, name string) {
+	t.Helper()
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	f.mu.Lock()
+	current := f.files[name]
+	if current == nil {
+		f.mu.Unlock()
+		t.Fatalf("cannot persist test tombstone for missing file %q", name)
+	}
+	tombstone := *current
+	tombstone.Version = current.Version.Copy()
+	tombstone.Deleted = true
+	tombstone.ModTime = 0
+	f.clock++
+	tombstone.Version[f.me] = f.clock
+	f.files[name] = &tombstone
+	f.mu.Unlock()
+	if err := f.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func appendMassGateCandidate(records []FileInfo, additions ...FileInfo) []FileInfo {
@@ -281,9 +320,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	if err := os.Remove(firstPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	persistMassGateTestTombstone(t, f, candidate[0].Name)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -499,9 +536,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	if err := os.Remove(secondPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	persistMassGateTestTombstone(t, f, candidate[1].Name)
 	completedBaseline, _ := f.Snapshot()
 	completedBaseline = liveMassRecords(completedBaseline)
 	_, completedGeneration := f.DurableCursor()
@@ -573,9 +608,7 @@ func TestMassGateInterruptedNoWorkReopen(t *testing.T) {
 		if err := os.Remove(filepath.Join(root, filepath.FromSlash(selectedFile.Name))); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
+		persistMassGateTestTombstone(t, f, selectedFile.Name)
 	}
 	extra := addMassGateTestFile(t, f, "docs/benign-after-apply")
 	if err := f.Close(); err != nil {

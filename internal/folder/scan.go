@@ -549,21 +549,21 @@ func (f *Folder) buildScopedScan(ctx context.Context, ioops scanIO, r *rootFS, i
 	return candidate, patterns, newCache, observed, nil
 }
 
-func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool) error {
-	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, nil, nil)
+func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, admissionNow time.Time) error {
+	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, nil, nil, admissionNow)
 }
 
-func (f *Folder) commitScanScoped(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string) error {
-	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, scopes, nil)
+func (f *Folder) commitScanScoped(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string, admissionNow time.Time) error {
+	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, scopes, nil, admissionNow)
 }
 
-func (f *Folder) commitScanForRebind(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, owner *Folder, rootBinding *MassChangeRootBinding, rootToken string) (*MassChangePermit, MassChangeAssessment, error) {
+func (f *Folder) commitScanForRebind(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, owner *Folder, rootBinding *MassChangeRootBinding, rootToken string, admissionNow time.Time) (*MassChangePermit, MassChangeAssessment, error) {
 	gate := &scanCommitAdmission{owner: owner, source: MassChangeSourceRoot, rootBinding: rootBinding, rootToken: rootToken}
-	err := f.commitScanWithAdmission(found, patterns, hashCache, true, nil, gate)
+	err := f.commitScanWithAdmission(found, patterns, hashCache, true, nil, gate, admissionNow)
 	return gate.permit, gate.assessment, err
 }
 
-func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string, gate *scanCommitAdmission) error {
+func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string, gate *scanCommitAdmission, admissionNow time.Time) error {
 	owner := f
 	source := MassChangeSourceScan
 	if gate != nil {
@@ -598,10 +598,11 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		f.saveMu.Unlock()
 		return err
 	}
-	var protection bool
+	var protection, inboundOwnsGate bool
 	if owner != f {
 		owner.mu.Lock()
 		protection = owner.massEnabled
+		inboundOwnsGate = owner.massRecord != nil && owner.massRecord.Status.Direction == string(MassChangeInbound)
 		owner.mu.Unlock()
 	}
 	f.mu.Lock()
@@ -619,36 +620,18 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 	}
 	if owner == f {
 		protection = f.massEnabled
-		if protection && f.massRecord != nil && f.massRecord.Status.Direction == string(MassChangeInbound) {
-			// The inbound gate owns the sidecar until its existing apply/recovery
-			// protocol finishes. Keep ordinary local scans compatible and discard
-			// only the in-memory outbound debounce evidence.
-			protection = false
-			f.scanWindow = nil
-			f.outboundDeadline = time.Time{}
-		}
+		inboundOwnsGate = protection && f.massRecord != nil &&
+			f.massRecord.Status.Direction == string(MassChangeInbound)
 	}
 	var window *outboundScanWindow
 	if owner == f && protection && scopes != nil {
 		window = f.scanWindow
 		if window != nil {
-			storeID := [16]byte{}
-			if f.store != nil {
-				storeID = f.store.state.StoreID
-			}
-			baselineDigest, digestErr := massDigest(visibleMassFiles(f.files, f.ignore))
-			if digestErr != nil {
-				f.mu.Unlock()
-				f.saveMu.Unlock()
-				return massChangeError(MassChangeCodeInvalid)
-			}
-			if window.binding != f.binding || window.storeID != storeID ||
-				window.confirmed != f.confirmedGeneration || window.durable != f.durableGeneration ||
-				window.baselineDigest != baselineDigest {
-				f.mu.Unlock()
-				f.saveMu.Unlock()
-				return errScanFullRequired
-			}
+			// A scan that began before another window was staged may not
+			// publish its scoped observations alongside unvalidated held files.
+			f.mu.Unlock()
+			f.saveMu.Unlock()
+			return ErrScanHeld
 		}
 	}
 	plan, planErr := makeScanPlan(f.files, f.clock, f.ignore, found, patterns, hashCache, scopes, window, protection, f.me)
@@ -690,6 +673,16 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 			prepared.evidence.binding = owner.binding
 		}
 		owner.mu.Unlock()
+		if inboundOwnsGate {
+			// The inbound sidecar is exclusive. Keep only the private outbound
+			// candidate and arrange a full revalidation once inbound clears.
+			if gate == nil {
+				owner.stageOutboundWindowAt(plan, prepared, admissionNow)
+			}
+			owner.setOutboundDeadline(time.Time{})
+			f.saveMu.Unlock()
+			return ErrScanHeld
+		}
 		admission, planErr = owner.assessMassChangeLocked(prepared)
 		if planErr != nil && !isMassChangeCode(planErr, MassChangeCodeDeclined) {
 			f.saveMu.Unlock()
@@ -718,7 +711,7 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 			admission.State == MassChangeInProgress || admission.State == MassChangeRevalidating ||
 			(gate != nil && admission.State == MassChangeAwaitingRootConfirmation) {
 			if gate == nil {
-				f.stageOutboundWindow(owner, plan, prepared)
+				f.stageOutboundWindowAt(plan, prepared, admissionNow)
 			} else {
 				owner.scanWindow = nil
 			}
@@ -728,9 +721,8 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		}
 		if admission.State == MassChangeAllowed {
 			if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
-				now := owner.persistHooks.clockNow()
-				window := owner.stageOutboundWindowAt(plan, prepared, now)
-				if now.Before(window.scanDeadlineFor()) {
+				window := owner.stageOutboundWindowAt(plan, prepared, admissionNow)
+				if admissionNow.Before(window.scanDeadlineFor()) {
 					f.saveMu.Unlock()
 					return ErrScanHeld
 				}

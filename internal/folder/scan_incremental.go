@@ -112,7 +112,9 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	f.scanMu.Lock()
 	scanPath = f.Root
 	b, err := f.snapshotScan()
-	fullRequired := err == nil && !f.scanWindowMatchesBaseline(b)
+	// Scoped observations cannot validate earlier held paths; any active
+	// outbound window requires a full physical scan before publication.
+	fullRequired := err == nil && (f.scanWindow != nil || !f.scanWindowMatchesBaseline(b))
 	f.scanMu.Unlock()
 	if err != nil {
 		return err
@@ -160,6 +162,7 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	if ioops.beforeCommit != nil {
 		ioops.beforeCommit()
 	}
+	admissionNow := f.persistHooks.clockNow()
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -180,5 +183,5 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	if !f.scanWindowMatchesBaseline(b) {
 		return errScanFullRequired
 	}
-	return f.commitScanScoped(candidate, patterns, cache, false, scopes)
+	return f.commitScanScoped(candidate, patterns, cache, false, scopes, admissionNow)
 }

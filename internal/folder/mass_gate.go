@@ -1398,6 +1398,10 @@ func recoverUntrustedMassRecord(record *massRecord) (*massRecord, error) {
 func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.mu.Lock()
 	old := cloneMassRecord(f.massRecord)
+	// A held outbound candidate must wake for a physical full revalidation
+	// after the inbound owner clears its exclusive sidecar.
+	wakeOutbound := next == nil && old != nil &&
+		old.Status.Direction == string(MassChangeInbound) && f.scanWindow != nil
 	f.massFault = true
 	f.outboundDeadline = time.Time{}
 	f.mu.Unlock()
@@ -1411,10 +1415,14 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 		f.mu.Unlock()
 		return massChangeError(MassChangeCodePersistence)
 	}
+	wakeDeadline := time.Time{}
+	if wakeOutbound {
+		wakeDeadline = time.Now()
+	}
 	f.mu.Lock()
 	f.massRecord = cloneMassRecord(next)
 	f.massFault = false
-	f.outboundDeadline = time.Time{}
+	f.outboundDeadline = wakeDeadline
 	f.mu.Unlock()
 	return nil
 }

@@ -330,10 +330,6 @@ func combineScanCandidateDigest(recordDigest, contextDigest [32]byte) [32]byte {
 	return digest
 }
 
-func (f *Folder) stageOutboundWindow(owner *Folder, plan *scanPlan, prepared preparedMassAssessment) *outboundScanWindow {
-	return f.stageOutboundWindowAt(plan, prepared, owner.persistHooks.clockNow())
-}
-
 func (f *Folder) stageOutboundWindowAt(plan *scanPlan, prepared preparedMassAssessment, now time.Time) *outboundScanWindow {
 	e := prepared.evidence
 	w := f.scanWindow

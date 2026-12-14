@@ -152,6 +152,7 @@ func (f *Folder) scanStaged(ctx context.Context, generation uint64, checkGenerat
 	if ioops.beforeCommit != nil {
 		ioops.beforeCommit()
 	}
+	admissionNow := f.persistHooks.clockNow()
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -169,7 +170,7 @@ func (f *Folder) scanStaged(ctx context.Context, generation uint64, checkGenerat
 	if err = validateScan(b.root, observed, b.files, candidate, patterns); err != nil {
 		return err
 	}
-	if err = f.commitScan(candidate, patterns, cache, false); err != nil {
+	if err = f.commitScan(candidate, patterns, cache, false, admissionNow); err != nil {
 		return err
 	}
 	// Скан завершён и папка в покое: проверяем порог журнала (scanMu уже
