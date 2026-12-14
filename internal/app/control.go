@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,30 +191,18 @@ func classifyCtlError(err error) error {
 }
 
 func (c *Ctl) do(method, path string, in, out any) error {
-	var body io.Reader
-	if in != nil {
-		b, _ := json.Marshal(in)
-		body = bytes.NewReader(b)
-	}
-	req, _ := http.NewRequest(method, "http://sharedir"+path, body)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return classifyCtlError(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(resp.Body)
-		return errors.New(string(bytes.TrimSpace(msg)))
-	}
-	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
-	}
-	return nil
+	return c.doExpected(context.Background(), method, path, in, out, http.StatusOK, maxControlReply, 0)
 }
 
 func (c *Ctl) Status() (*Status, error) {
 	var st Status
-	return &st, c.do("GET", "/status", nil, &st)
+	if err := c.do("GET", "/status", nil, &st); err != nil {
+		return nil, err
+	}
+	if err := validateControlStatus(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 func (c *Ctl) Pair(id, name, addr string) error {
