@@ -124,19 +124,24 @@ type Daemon struct {
 	disc          *discovery.Discovery
 	act           *activity
 
-	lifecycle    sync.Mutex
-	workers      sync.WaitGroup
-	watchCancel  context.CancelFunc
-	watchDone    chan struct{}
-	mu           sync.Mutex
-	cfg          *config.Config
-	peers        map[string]*peerRunner
-	connections  transport.Connections
-	incomingSeen map[string]time.Time
-	incoming     map[string]Candidate // отклонённые незнакомые устройства
-	learned      map[string]string    // обратные адреса пиров, подключавшихся к нам
-	relaySt      *RelayStatus
-	relayKick    chan struct{} // смена адреса relay в конфиге
+	lifecycle         sync.Mutex
+	workers           sync.WaitGroup
+	watchCancel       context.CancelFunc
+	watchDone         chan struct{}
+	historyStarting   bool
+	historyScheduleMu sync.Mutex
+	historyRunMu      sync.Mutex
+	historyCancel     context.CancelFunc
+	historyDone       chan struct{}
+	mu                sync.Mutex
+	cfg               *config.Config
+	peers             map[string]*peerRunner
+	connections       transport.Connections
+	incomingSeen      map[string]time.Time
+	incoming          map[string]Candidate // отклонённые незнакомые устройства
+	learned           map[string]string    // обратные адреса пиров, подключавшихся к нам
+	relaySt           *RelayStatus
+	relayKick         chan struct{} // смена адреса relay в конфиге
 	// onChange вызывается при смене статуса (для трея). Устанавливается
 	// только через SetOnChange и читается под d.mu.
 	onChange func()
@@ -151,6 +156,10 @@ type Daemon struct {
 	peerMembershipHook        func([]string) error
 	peerMembershipAttemptHook func()
 	reloadLoadedHook          func()
+
+	// History hooks keep lifecycle scheduling tests deterministic.
+	historyMaintenanceHook func(context.Context, *folder.Folder) error
+	historyWaitHook        func(context.Context, time.Duration) bool
 }
 
 func New(home string, logger *log.Logger) (*Daemon, error) {
@@ -213,12 +222,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	d.mu.Lock()
+	d.historyStarting = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.historyStarting = false
+		d.mu.Unlock()
+	}()
 	if err := d.folder.SetPeers(peerIDs(cfg.Peers)); err != nil {
 		_ = d.folder.Close()
 		return err
 	}
 	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
-	defer func() { d.lifecycle.Lock(); defer d.lifecycle.Unlock(); d.stopFolder(); _ = d.folder.Close() }()
+	defer func() {
+		d.stopHistoryMaintenance()
+		d.lifecycle.Lock()
+		defer d.lifecycle.Unlock()
+		d.stopFolder()
+		_ = d.folder.Close()
+	}()
 	d.Log.Printf("устройство %q, ID %s", cfg.Name, identity.Pretty(d.ID.ID))
 	d.Log.Printf("папка %s", cfg.Folder)
 
@@ -233,6 +256,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	go ctlSrv.Serve(ctl)
 	defer ctlSrv.Close()
+
+	// History recovery and inventory must precede the first publication and
+	// peer admission. The control server is already live; cached status reads
+	// stay independent of this potentially large inventory.
+	historyErr := d.maintainHistory(ctx, d.folder, false, true)
+	if ctx.Err() != nil {
+		return nil
+	}
+	d.startHistoryMaintenance(ctx, d.folder, historyErr != nil)
 
 	if err := d.folder.Scan(); err != nil {
 		d.Log.Printf("скан папки: %v", err)
@@ -275,6 +307,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 
+	d.mu.Lock()
+	d.historyStarting = false
+	d.mu.Unlock()
 	d.startWatch()
 
 	d.syncPeers()
@@ -638,6 +673,8 @@ func (d *Daemon) syncPeersLocked() {
 			pr.set(func(s *PeerStatus) { s.Connected, s.Syncing, s.Progress, s.State = false, false, nil, StatePaused })
 		case d.cfg.Paused || blocked:
 			pr.set(func(s *PeerStatus) { s.State = StatePaused })
+		case d.historyStarting:
+			pr.set(func(s *PeerStatus) { s.State = StateSearching })
 		case pr.cancel == nil:
 			ctx, cancel := context.WithCancel(d.ctx)
 			pr.cancel = cancel
@@ -965,6 +1002,13 @@ func (d *Daemon) Status() Status {
 		st.ScanError = folderRef.LastScanError()
 		if fs.Kinds != nil {
 			st.Kinds = fs.Kinds
+		}
+		history := folderRef.HistoryStatus()
+		st.History = &HistoryStatus{
+			Generation: history.Generation, Versions: history.Versions,
+			LogicalBytes: history.LogicalBytes, LimitBytes: int64(history.LimitBytes),
+			FreeBytes: int64(history.FreeBytes), ReserveBytes: int64(history.ReserveBytes),
+			Blocked: history.Blocked, ReasonCode: history.ReasonCode, Reason: history.Reason,
 		}
 		if mass := folderRef.MassChangeStatus(); mass != nil {
 			if mass.State == "awaiting_decision" && mass.Token == "" {
@@ -1319,8 +1363,13 @@ func (d *Daemon) ConfirmFolder(token, action string) error {
 	defer d.lifecycle.Unlock()
 	d.stopFolder()
 	err := d.folder.Confirm(token, action, d.Config().Folder)
-	if err == nil {
+	confirmed := err == nil
+	if confirmed {
 		err = d.folder.SetPeers(peerIDs(d.Config().Peers))
+		if maintenanceErr := d.maintainHistory(d.ctx, d.folder, false, false); maintenanceErr != nil {
+			code := historyMaintenanceErrorCode(maintenanceErr, d.folder.HistoryStatus())
+			err = errors.Join(err, fmt.Errorf("folder was confirmed but history maintenance failed (%s)", code))
+		}
 	}
 	d.startWatch()
 	d.syncPeersLocked()

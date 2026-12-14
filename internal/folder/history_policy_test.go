@@ -98,6 +98,62 @@ func TestHistoryPolicySharedReservationsAndStatus(t *testing.T) {
 	t.Run("concurrent reservations", historyPolicyConcurrentReservationsShareCapacity)
 }
 
+func TestHistoryMaintenanceGCFailureBlocksCachedStatus(t *testing.T) {
+	fx := newHistoryAPIFixture(t)
+	setHistoryPolicyVolume(fx.folder, 1<<40, 2<<40)
+	fx.add(t, historyID{6}, "docs/file.txt", "before", "before", true, false, "retained", time.Now().UnixNano())
+
+	var inspections, volumeReads atomic.Int32
+	fx.folder.historyPolicy.inspect = func(f *Folder, dir *os.File, manifest historyManifest) (historyItem, error) {
+		inspections.Add(1)
+		return f.inspectHistoryItem(dir, manifest)
+	}
+	volume := fx.folder.historyPolicy.volume
+	fx.folder.historyPolicy.volume = func(root *os.File) (historyPolicyVolume, error) {
+		volumeReads.Add(1)
+		return volume(root)
+	}
+	receipt, err := fx.folder.reserveHistory(context.Background(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.folder.releaseHistoryReservation(receipt)
+	before := fx.folder.HistoryStatus()
+	if before.Blocked || before.Versions != 1 || before.LogicalBytes != 6 {
+		t.Fatalf("verified history status = %#v", before)
+	}
+
+	fault := errors.New("injected GC cursor persistence failure")
+	fx.folder.SetPersistenceProbe(PersistenceProbe{Fault: func(kind, phase string, _, _ uint64) error {
+		if kind == "fsync" && phase == historyGCCursorPhase {
+			return fault
+		}
+		return nil
+	}})
+	if err := fx.folder.MaintainHistory(context.Background()); !errors.Is(err, fault) {
+		t.Fatalf("maintenance error = %v, want injected persistence failure", err)
+	}
+	blocked := fx.folder.HistoryStatus()
+	if !blocked.Blocked || blocked.ReasonCode == "" || blocked.Versions != before.Versions || blocked.LogicalBytes != before.LogicalBytes {
+		t.Fatalf("failed maintenance status = %#v, want blocked with verified usage", blocked)
+	}
+	beforeStatusReads := [2]int32{inspections.Load(), volumeReads.Load()}
+	_ = fx.folder.HistoryStatus()
+	_ = fx.folder.HistoryStatus()
+	if inspections.Load() != beforeStatusReads[0] || volumeReads.Load() != beforeStatusReads[1] {
+		t.Fatal("cached history status performed inventory or volume I/O")
+	}
+
+	fx.folder.SetPersistenceProbe(PersistenceProbe{})
+	if err := fx.folder.MaintainHistory(context.Background()); err != nil {
+		t.Fatalf("maintenance retry: %v", err)
+	}
+	recovered := fx.folder.HistoryStatus()
+	if recovered.Blocked || recovered.Versions != before.Versions || recovered.LogicalBytes != before.LogicalBytes {
+		t.Fatalf("status after successful maintenance retry = %#v", recovered)
+	}
+}
+
 func TestHistoryPolicyRecoveryAndRebind(t *testing.T) {
 	t.Run("interrupted deletion", historyPolicyRecoversInterruptedDeletionBeforeDueGC)
 	t.Run("receipt lifetime", historyPolicyReservationReleaseAfterRebindIsLifetimeLocal)
