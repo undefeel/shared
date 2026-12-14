@@ -51,7 +51,11 @@ func (f *Folder) WatchPaths(ctx context.Context, emit func(WatchBatch)) (func(),
 					}
 					return
 				}
-				if filepath.Clean(ev.Name) == root {
+				_, inTree, rootEvent := relativeWatchEvent(root, ev.Name)
+				if !inTree {
+					continue
+				}
+				if rootEvent {
 					// chmod/attribute notifications on the watched directory are
 					// ordinary metadata changes; only removal or rename means the
 					// root binding may have changed.

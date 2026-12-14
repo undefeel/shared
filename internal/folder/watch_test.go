@@ -196,28 +196,70 @@ func TestRelativeWatchEventScopesRootAndOutsidePaths(t *testing.T) {
 	if rel, inTree, rootEvent := relativeWatchEvent(root, filepath.Join(root, "dir", "file")); rel != "dir/file" || !inTree || rootEvent {
 		t.Fatalf("file event = (%q,%v,%v)", rel, inTree, rootEvent)
 	}
-	if rel, inTree, rootEvent := relativeWatchEvent(root, filepath.Join(filepath.Dir(root), "other", "file")); rel != "" || inTree || rootEvent {
-		t.Fatalf("outside event = (%q,%v,%v)", rel, inTree, rootEvent)
+	for _, event := range []string{
+		filepath.Join(filepath.Dir(root), "other", "file"),
+		filepath.Join(filepath.Dir(root), filepath.Base(root)+"-sibling", "file"),
+	} {
+		if rel, inTree, rootEvent := relativeWatchEvent(root, event); rel != "" || inTree || rootEvent {
+			t.Fatalf("outside event %q = (%q,%v,%v)", event, rel, inTree, rootEvent)
+		}
 	}
 }
 
 func TestWatchTreeInstallsParentFirstAndPropagatesErrors(t *testing.T) {
 	f := watchFixture(t)
 	child := filepath.Join(f.Root, "child")
-	if err := os.Mkdir(child, 0700); err != nil {
+	nested := filepath.Join(child, "nested")
+	external := t.TempDir()
+	link := filepath.Join(f.Root, "external-link")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, link); err != nil {
 		t.Fatal(err)
 	}
 	var installed []string
+	if err := f.addWatchTree(f.Root, f.Root, func(p string) error {
+		installed = append(installed, p)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(installed) != 3 || installed[0] != f.Root || installed[1] != child || installed[2] != nested {
+		t.Fatalf("tree registrations=%v", installed)
+	}
+
+	for _, outside := range []string{
+		filepath.Join(filepath.Dir(f.Root), "sibling"),
+		f.Root + "-sibling",
+	} {
+		outsideNested := filepath.Join(outside, "nested")
+		if err := os.MkdirAll(outsideNested, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.addWatchTree(f.Root, outside, func(p string) error {
+			t.Errorf("registered outside path %q", p)
+			return nil
+		}); err != nil {
+			t.Fatalf("outside tree %q: %v", outside, err)
+		}
+	}
+	if err := f.addWatchTree(f.Root, f.Root+"-missing", func(string) error {
+		t.Fatal("walked outside root")
+		return nil
+	}); err != nil {
+		t.Fatalf("missing outside sibling was walked: %v", err)
+	}
+
 	sentinel := errors.New("watch Add failed")
 	err := f.addWatchTree(f.Root, f.Root, func(p string) error {
-		installed = append(installed, p)
 		if p == child {
 			return sentinel
 		}
 		return nil
 	})
-	if !errors.Is(err, sentinel) || len(installed) != 2 || installed[0] != f.Root {
-		t.Fatalf("order=%v err=%v", installed, err)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("watch Add error = %v, want %v", err, sentinel)
 	}
 	if err := f.addWatchTree(f.Root, filepath.Join(f.Root, "missing"), func(string) error { return nil }); err == nil {
 		t.Fatal("walk error swallowed")
