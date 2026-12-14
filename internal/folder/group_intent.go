@@ -82,7 +82,7 @@ func (g groupIntent) validate(binding rootBinding, confirmedGeneration uint64) e
 			}
 			if e.History != nil {
 				t := e.History
-				if !historyEligible(e) || t.ID == (historyID{}) || t.CreatedAt <= 0 ||
+				if !historyTicketEligible(e) || t.ID == (historyID{}) || t.CreatedAt <= 0 ||
 					t.Event != historyEvent(e) || historyIDs[t.ID] || e.Identity.Device != g.Binding.Device ||
 					(t.Snapshot != (captureIdentity{}) && (t.Snapshot.Device != g.Binding.Device || t.Snapshot.Inode == 0 || t.Snapshot == e.Identity)) {
 					return invalid("history ticket")

@@ -643,6 +643,13 @@ func (f *Folder) discardRolledBackHistory(g groupIntent, e groupIntentEntry) err
 	if t == nil {
 		return nil
 	}
+	protected := e.Target
+	if e.Conflict != "" {
+		protected = e.Conflict
+	}
+	if err := f.checkRecoveryIdentity(protected, e.Identity); err != nil {
+		return err
+	}
 	dir, err := f.openHistoryDir(false)
 	if err != nil {
 		return err
@@ -653,24 +660,39 @@ func (f *Folder) discardRolledBackHistory(g groupIntent, e groupIntentEntry) err
 			return historyEvidenceError("uncommitted history has a finalized object")
 		}
 	}
-	if t.Snapshot == (captureIdentity{}) {
-		if err = historyLeafAbsent(dir, t.ID.stageLeaf()); err != nil {
-			return historyEvidenceError("unpromised rollback stage exists")
-		}
-		return nil
-	}
-	stage, err := openHistoryIdentity(dir, t.ID.stageLeaf(), t.Snapshot)
+	stageLeaf := t.ID.stageLeaf()
+	stageIdentity, stageExists, err := historyLeafIdentity(dir, stageLeaf)
 	if err != nil {
 		return err
 	}
-	defer stage.Close()
-	if err = verifyHistorySnapshotFile(dir, t.ID.stageLeaf(), stage, e.Before); err != nil {
+	if t.Snapshot == (captureIdentity{}) {
+		if stageExists {
+			return historyEvidenceError("unpromised rollback stage exists")
+		}
+	} else if stageExists {
+		if stageIdentity != t.Snapshot {
+			return historyEvidenceError("rollback stage identity differs from ticket")
+		}
+		stage, openErr := openHistoryIdentity(dir, stageLeaf, t.Snapshot)
+		if openErr != nil {
+			return openErr
+		}
+		if err = verifyHistorySnapshotFile(dir, stageLeaf, stage, e.Before); err != nil {
+			stage.Close()
+			return err
+		}
+		if err = removeHistoryClone(dir, stageLeaf, stage); err != nil {
+			stage.Close()
+			return err
+		}
+		if err = stage.Close(); err != nil {
+			return err
+		}
+	}
+	if err = f.syncHistoryDirectory(dir); err != nil {
 		return err
 	}
-	if err = removeHistoryClone(dir, t.ID.stageLeaf(), stage); err != nil {
-		return err
-	}
-	return f.syncHistoryDirectory(dir)
+	return historyLeafAbsent(dir, stageLeaf)
 }
 
 func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) error {
@@ -743,15 +765,6 @@ func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) e
 		return f.flushGroupDirs([]*os.File{c.parent}, "G5")
 	}
 	return nil
-}
-
-func parseHistoryStageLeaf(leaf string) (historyID, bool) {
-	const prefix = "stage-"
-	if !strings.HasPrefix(leaf, prefix) {
-		return historyID{}, false
-	}
-	id, err := parseHistoryID(strings.TrimPrefix(leaf, prefix))
-	return id, err == nil
 }
 
 // recoverOrphanHistoryStages cannot infer ownership from a stage-shaped leaf:

@@ -650,11 +650,29 @@ func TestHistoryRollbackConflictRetainsTicketForReplayCleanup(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(fixture.root, "x"), []byte("new"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	syncCalls := 0
+	historyDirFile, err := f.openHistoryDir(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyInfo, err := historyDirFile.Stat()
+	if err != nil {
+		historyDirFile.Close()
+		t.Fatal(err)
+	}
+	if err = historyDirFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	historySyncs := 0
 	f.persistHooks.syncDir = func(dir *os.File) error {
-		syncCalls++
-		if syncCalls == 2 {
-			return errors.New("interrupt after rollback conflict rename")
+		info, statErr := dir.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if os.SameFile(historyInfo, info) {
+			historySyncs++
+			if historySyncs == 1 {
+				return errors.New("interrupt after rollback stage unlink")
+			}
 		}
 		return syncDir(dir)
 	}
@@ -663,6 +681,11 @@ func TestHistoryRollbackConflictRetainsTicketForReplayCleanup(t *testing.T) {
 	}
 	f.persistHooks.syncDir = nil
 	pending := readGroupIntent(t, f)
+	if ticket.Snapshot != (captureIdentity{}) {
+		if _, err = os.Lstat(filepath.Join(fixture.root, historyDir, ticket.ID.stageLeaf())); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted rollback did not unlink the stage first: %v", err)
+		}
+	}
 	if pending.Entries[0].History == nil || pending.Entries[0].Conflict == "" {
 		t.Fatalf("rollback conflict lost its durable ticket: %+v", pending.Entries[0])
 	}
@@ -715,5 +738,254 @@ func TestHistoryRollbackConflictRetainsTicketForReplayCleanup(t *testing.T) {
 	}
 	if body, readErr := os.ReadFile(filepath.Join(fixture.root, "x")); readErr != nil || string(body) != "new" {
 		t.Fatalf("rollback changed the replacement target: %q %v", body, readErr)
+	}
+}
+
+func TestHistoryRollbackPartialCleanupReopensWithoutDuplicateConflicts(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	f := fixture.f
+	if err := os.WriteFile(filepath.Join(fixture.root, "y"), []byte("old-y"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	beforeY, _, ok := f.Lookup("y")
+	if !ok || beforeY.Deleted {
+		t.Fatal("second rollback source missing")
+	}
+	versionY := beforeY.Version.Copy()
+	versionY["peer"]++
+	afterY := incoming("new-y", versionY, int64(time.Unix(200, 0).UnixNano()))
+	afterY.Name = "y"
+
+	type rollbackItem struct {
+		before   FileInfo
+		after    FileInfo
+		ticket   *historyTicket
+		capture  *capture
+		identity captureIdentity
+	}
+	makeItem := func(name string, before, after FileInfo) *rollbackItem {
+		t.Helper()
+		local, err := f.root.openRead(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := local.Stat()
+		if err != nil {
+			local.Close()
+			t.Fatal(err)
+		}
+		ticket, err := f.stageHistorySnapshot(step{l: &before, r: after, act: take}, name, before.Hash, local, info)
+		if err != nil {
+			local.Close()
+			t.Fatal(err)
+		}
+		identity, err := historyFileIdentity(local)
+		local.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := f.root.prepareCapture(name)
+		if err != nil {
+			ticket.close(f)
+			t.Fatal(err)
+		}
+		c.savedIdentity = &identity
+		item := &rollbackItem{before: before, after: after, ticket: ticket, capture: c, identity: identity}
+		t.Cleanup(func() {
+			if item.ticket.stage != nil {
+				_ = item.ticket.stage.Close()
+			}
+			if item.ticket.dir != nil {
+				_ = item.ticket.dir.Close()
+			}
+			_ = item.capture.Close()
+		})
+		return item
+	}
+	items := []*rollbackItem{
+		makeItem("x", fixture.before, fixture.remote),
+		makeItem("y", beforeY, afterY),
+	}
+	held, err := os.OpenFile(filepath.Join(fixture.root, "x"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if held != nil {
+			_ = held.Close()
+		}
+	}()
+	state := f.store.state
+	g := groupIntent{
+		Schema: groupIntentHistorySchema, StoreID: state.StoreID, TxID: [16]byte{92},
+		BaseGeneration: state.Generation, Generation: state.Generation + 1,
+		ConfirmedGeneration: f.confirmedGeneration, Binding: f.binding, Clock: state.Clock,
+	}
+	for _, item := range items {
+		g.Entries = append(g.Entries, groupIntentEntry{
+			Target: item.before.Name, Capture: item.capture.Recovery,
+			Before: &item.before, After: &item.after, Identity: item.identity, History: item.ticket,
+		})
+	}
+	if err = f.writeGroupRecovery(g); err != nil {
+		t.Fatal(err)
+	}
+	for i, item := range items {
+		if err = item.capture.take(); err != nil {
+			t.Fatal(err)
+		}
+		body := "new"
+		if i == 1 {
+			body = "new-y"
+		}
+		if err = os.WriteFile(filepath.Join(fixture.root, item.before.Name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := f.openHistoryDir(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := dir.Stat()
+	if err != nil {
+		dir.Close()
+		t.Fatal(err)
+	}
+	if err = dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	historySyncs := 0
+	f.persistHooks.syncDir = func(d *os.File) error {
+		info, statErr := d.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if os.SameFile(dirInfo, info) {
+			historySyncs++
+			if historySyncs == 1 {
+				return errors.New("interrupt after first rollback stage unlink")
+			}
+		}
+		return syncDir(d)
+	}
+	if err = f.recoverGroup(g, state, nil); err == nil {
+		t.Fatal("recovery ignored the partial-cleanup interruption")
+	}
+	f.persistHooks.syncDir = nil
+	if historySyncs != 1 {
+		t.Fatalf("history cleanup sync count %d, want one interrupted flush", historySyncs)
+	}
+	pending := readGroupIntent(t, f)
+	if len(pending.Entries) != 2 {
+		t.Fatalf("partial cleanup intent has %d entries", len(pending.Entries))
+	}
+	conflicts := make(map[string]string, len(items))
+	for i, item := range items {
+		entry := pending.Entries[i]
+		if entry.History == nil || entry.Conflict == "" {
+			t.Fatalf("partial cleanup lost ticket or conflict: %+v", entry)
+		}
+		conflicts[item.before.Name] = filepath.Join(fixture.root, filepath.FromSlash(entry.Conflict))
+		if i == 0 && item.ticket.Snapshot != (captureIdentity{}) {
+			if _, err = os.Lstat(filepath.Join(fixture.root, historyDir, item.ticket.ID.stageLeaf())); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("first stage was not unlinked before interruption: %v", err)
+			}
+		}
+		if i == 1 && item.ticket.Snapshot != (captureIdentity{}) {
+			if _, err = os.Lstat(filepath.Join(fixture.root, historyDir, item.ticket.ID.stageLeaf())); err != nil {
+				t.Fatalf("second stage did not remain for replay: %v", err)
+			}
+		}
+		if item.ticket.stage != nil {
+			_ = item.ticket.stage.Close()
+			item.ticket.stage = nil
+		}
+		if item.ticket.dir != nil {
+			_ = item.ticket.dir.Close()
+			item.ticket.dir = nil
+		}
+	}
+	if err = fixture.closeFolder(); err != nil {
+		t.Fatal(err)
+	}
+	verifyReplay := func(folder *Folder) {
+		t.Helper()
+		if blocked := folder.Blocked(); blocked != nil {
+			t.Fatalf("rollback replay blocked the root: %+v", blocked)
+		}
+		if _, statErr := os.Stat(folder.intentPath()); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("rollback replay left intent: %v", statErr)
+		}
+		for i, item := range items {
+			body, readErr := os.ReadFile(conflicts[item.before.Name])
+			want := "old"
+			if i == 1 {
+				want = "old-y"
+			}
+			if readErr != nil || string(body) != want {
+				t.Fatalf("protected original %s: %q %v", item.before.Name, body, readErr)
+			}
+			targetBody, readErr := os.ReadFile(filepath.Join(fixture.root, item.before.Name))
+			wantTarget := "new"
+			if i == 1 {
+				wantTarget = "new-y"
+			}
+			if readErr != nil || string(targetBody) != wantTarget {
+				t.Fatalf("replacement target %s: %q %v", item.before.Name, targetBody, readErr)
+			}
+			prefix := item.before.Name + ".sync-conflict-recovery-"
+			count := 0
+			entries, readErr := os.ReadDir(fixture.root)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), prefix) {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("found %d conflicts for %s, want exactly one", count, item.before.Name)
+			}
+			if item.ticket.Snapshot != (captureIdentity{}) {
+				stagePath := filepath.Join(fixture.root, historyDir, item.ticket.ID.stageLeaf())
+				if _, statErr := os.Lstat(stagePath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("rollback replay left stage for %s: %v", item.before.Name, statErr)
+				}
+			}
+		}
+		if manifests := historyManifests(t, folder); len(manifests) != 0 {
+			t.Fatalf("rollback replay created ordinary history: %+v", manifests)
+		}
+	}
+	first, err := Open(fixture.root, fixture.statePath, "A", nil)
+	if err != nil {
+		t.Fatal("first replay after partial cleanup:", err)
+	}
+	verifyReplay(first)
+	if err = first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(fixture.root, fixture.statePath, "A", nil)
+	if err != nil {
+		t.Fatal("repeated reopen after rollback cleanup:", err)
+	}
+	verifyReplay(second)
+	defer second.Close()
+	if n, writeErr := held.WriteAt([]byte("late"), 0); writeErr != nil || n != 4 {
+		t.Fatalf("late write through held original descriptor: %d %v", n, writeErr)
+	}
+	if err = held.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err = held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	held = nil
+	if body, readErr := os.ReadFile(conflicts["x"]); readErr != nil || string(body) != "late" {
+		t.Fatalf("late write did not remain on the protected inode: %q %v", body, readErr)
 	}
 }
