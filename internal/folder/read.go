@@ -34,7 +34,7 @@ func (f *Folder) OpenVersion(name, hash string) (FileInfo, *os.File, error) {
 		f.scanMu.Unlock()
 		return FileInfo{}, nil, err
 	}
-	if !validName(name) {
+	if !validName(name) || historyRootPath(name) {
 		f.scanMu.Unlock()
 		return FileInfo{}, nil, ErrVersionUnavailable
 	}

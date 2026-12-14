@@ -158,6 +158,9 @@ func (f *Folder) LastScanError() *ScanError {
 // интенты расставляют capture-файлы по местам раньше. Ошибки удаления
 // логируются и не ломают открытие: это мусор, который скан игнорирует.
 func (f *Folder) removeOrphanTmp() {
+	if f.validateHistoryRoot() != nil {
+		return
+	}
 	var walk func(dir string)
 	walk = func(dir string) {
 		d, err := f.root.openDir(dir, false)
@@ -176,6 +179,8 @@ func (f *Folder) removeOrphanTmp() {
 			name := entry.Name()
 			if dir != "." {
 				name = dir + "/" + name
+			} else if historyRootPath(name) {
+				continue
 			}
 			if entry.IsDir() {
 				walk(name)
@@ -545,6 +550,12 @@ func (f *Folder) buildScopedScan(ctx context.Context, ioops scanIO, r *rootFS, i
 }
 
 func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool) error {
+	if err := f.validateHistoryRoot(); err != nil {
+		if allowEmpty {
+			return err
+		}
+		return f.latchHistoryCollision(err)
+	}
 	// Keep the final binding check in the commit path: a root replaced after
 	// the walk must not publish a candidate collected from another directory.
 	// scanMu is held by Scan; guardRoot persists any resulting latch itself.

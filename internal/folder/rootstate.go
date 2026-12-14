@@ -272,13 +272,18 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	for k, v := range f.files {
 		copy := *v
 		copy.Version = v.Version.Copy()
-		c.files[k] = &copy
+		if action != "reset" {
+			c.files[k] = &copy
+		}
 		baseline.files[k] = &copy
 	}
 	f.mu.Unlock()
 	f.saveMu.Unlock()
 	f.scanMu.Unlock()
 	locked = false
+	if err = c.validateHistoryCandidate(binding); err != nil {
+		return err
+	}
 	var candidate map[string]*FileInfo
 	var patterns []string
 	var cache map[string]scanHashCache
@@ -344,6 +349,9 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 		if err == nil {
 			err = c.save()
 		}
+	}
+	if err == nil {
+		err = c.validateHistoryCandidate(binding)
 	}
 	if err != nil {
 		if f.store != nil {
