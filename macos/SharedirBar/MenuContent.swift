@@ -12,70 +12,90 @@ struct MenuContent: View {
     @EnvironmentObject var store: Store
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            if store.status.folderError != nil {
-                MenuDivider()
-                blockedFolder
-            } else {
-                switch store.phase {
-                case .setup:
-                MenuDivider()
-                SetupView()
-                case .notRunning, .starting:
-                MenuDivider()
-                NotRunningView()
-                default:
-                if let total = store.totalProgress {
-                    ProgressView(value: total.fraction)
-                        .progressViewStyle(MeterStyle(active: !store.status.paused, height: 5))
-                        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
-                }
-                Picker(L("View"), selection: $store.tab) {
-                    Text(L("Devices")).tag(MenuTab.devices)
-                    Text(L("Activity")).tag(MenuTab.activity)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                MenuDivider()
-                switch store.tab {
-                case .devices:
-                    folderRow
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                if store.status.folderError != nil {
                     MenuDivider()
-                    devices
-                    if !store.status.candidates.isEmpty {
-                        MenuDivider()
-                        candidates
+                    blockedFolder
+                }
+                if store.status.running {
+                    if let total = store.totalProgress {
+                        ProgressView(value: total.fraction)
+                            .progressViewStyle(MeterStyle(active: !store.status.paused, height: 5))
+                            .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
                     }
-                    if store.status.bytes > 0 {
-                        MenuDivider()
-                        FolderBreakdown()
+                    Picker(L("View"), selection: $store.tab) {
+                        Text(L("Devices")).tag(MenuTab.devices)
+                        Text(L("Activity")).tag(MenuTab.activity)
+                        Text(L("History")).tag(MenuTab.history)
                     }
-                case .activity:
-                    ActivityView()
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    MenuDivider()
+                    switch store.tab {
+                    case .devices:
+                        folderRow
+                        MenuDivider()
+                        devices
+                        if !store.status.candidates.isEmpty {
+                            MenuDivider()
+                            candidates
+                        }
+                        if store.status.bytes > 0 {
+                            MenuDivider()
+                            FolderBreakdown()
+                        }
+                    case .activity:
+                        ActivityView()
+                    case .history:
+                        HistoryView()
+                    }
+                } else {
+                    switch store.phase {
+                    case .setup:
+                        MenuDivider()
+                        SetupView()
+                    case .notRunning, .starting:
+                        MenuDivider()
+                        NotRunningView()
+                    default:
+                        EmptyView()
+                    }
+                }
+                if let change = store.status.massChange {
+                    MenuDivider()
+                    MassChangePanel(change: change)
+                } else if let notice = store.massChangeNotice {
+                    MenuDivider()
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(secondaryColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
                 }
                 if let warning = StatusLogic.scanErrorText(for: store.status) {
                     MenuDivider()
                     scanWarning(warning)
                 }
+                if let err = store.lastError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                MenuDivider()
+                footer
             }
-            if let err = store.lastError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            MenuDivider()
-            footer
+            .foregroundStyle(labelColor)
+            .padding(6)
         }
-        .foregroundStyle(labelColor)
-        .padding(6)
-        .frame(width: 320)
+        .frame(width: 360)
+        .frame(maxHeight: 620)
     }
 
     // MARK: Заголовок
@@ -321,6 +341,387 @@ struct MenuContent: View {
                 Text(verbatim: "⌘Q").foregroundStyle(secondaryColor)
             }
             .keyboardShortcut("q")
+        }
+    }
+}
+
+private struct MassChangePanel: View {
+    @EnvironmentObject var store: Store
+    let change: MassChangeStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(L(change.direction == "inbound" ? "Incoming mass change" : "Outgoing mass change"),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.orange)
+
+            Text(L(StatusLogic.massChangeStateKey(change.state)))
+                .font(.system(size: 11, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if change.direction == "inbound" {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(change.peerName.map { L("Peer: %@", $0) } ?? L("Peer identity"))
+                        .font(.system(size: 11, weight: .medium))
+                    if let peerId = change.peerId, !peerId.isEmpty {
+                        Text(peerId)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if let deleteCount = change.deleteCount, let replaceCount = change.replaceCount,
+               let baselineFiles = change.baselineFiles {
+                Text(L("Baseline: %@ · deletes: %@ · replacements: %@",
+                       Format.files(baselineFiles), Format.files(deleteCount), Format.files(replaceCount)))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(L("The daemon did not provide complete change counts. No decision is available."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            exampleList(L("Deletion examples"), paths: change.deleteExamples)
+            exampleList(L("Replacement examples"), paths: change.replaceExamples)
+
+            if let code = change.reasonCode, let key = StatusLogic.controlErrorKey(code: code) {
+                Text(L(key))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let reason = change.reason, !reason.isEmpty {
+                Text(reason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(L("Each decision applies only on this device."))
+                .font(.system(size: 10))
+                .foregroundStyle(secondaryColor)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let notice = store.massChangeNotice {
+                Text(notice)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if change.canDecide {
+                HStack(spacing: 8) {
+                    Button(L("Approve…")) {
+                        store.requestMassChangeConfirmation(change, decision: "approve")
+                    }
+                    .controlSize(.small)
+                    .disabled(store.massChangePending)
+                    .accessibilityLabel(L("Approve only this exact set on this device"))
+
+                    Button(L("Decline…")) {
+                        store.requestMassChangeConfirmation(change, decision: "decline")
+                    }
+                    .controlSize(.small)
+                    .disabled(store.massChangePending)
+                    .accessibilityLabel(L("Decline and keep it blocked until the files change and are rescanned"))
+                }
+            } else if change.state == "awaiting_decision" {
+                Text(L("This change set cannot be decided from the available status. Refresh the daemon status."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .confirmationDialog(
+            massConfirmationTitle,
+            isPresented: Binding(
+                get: { store.massChangeConfirmation != nil },
+                set: { if !$0 { store.cancelMassChangeConfirmation() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let confirmation = store.massChangeConfirmation {
+                if confirmation.decision == "approve" {
+                    Button(L("Approve only this exact set on this device")) {
+                        store.confirmMassChange(confirmation)
+                    }
+                } else {
+                    Button(L("Decline and keep it blocked until the files change and are rescanned"), role: .destructive) {
+                        store.confirmMassChange(confirmation)
+                    }
+                }
+                Button(L("Cancel"), role: .cancel) { store.cancelMassChangeConfirmation() }
+            }
+        } message: {
+            if let confirmation = store.massChangeConfirmation {
+                Text(L("This decision is local to this device and applies only to the displayed set: %@ deletes, %@ replacements, out of %@ baseline files.",
+                       Format.files(confirmation.displayed.deleteCount ?? 0),
+                       Format.files(confirmation.displayed.replaceCount ?? 0),
+                       Format.files(confirmation.displayed.baselineFiles ?? 0)))
+            }
+        }
+    }
+
+    private var massConfirmationTitle: String {
+        guard let confirmation = store.massChangeConfirmation else { return "" }
+        return L(confirmation.decision == "approve" ? "Approve this exact change set?" : "Decline this exact change set?")
+    }
+
+    @ViewBuilder
+    private func exampleList(_ title: String, paths: [String]?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 10, weight: .semibold)).foregroundStyle(secondaryColor)
+            if let paths, !paths.isEmpty {
+                ForEach(Array(paths.prefix(10).enumerated()), id: \.offset) { _, path in
+                    Text(path)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(L("No path examples were provided."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(secondaryColor)
+            }
+        }
+    }
+}
+
+private struct HistoryView: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionTitle(L("File history"))
+            historySummary
+            HStack(spacing: 6) {
+                TextField(L("Filter by exact path"), text: $store.historyFilter)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                    .accessibilityLabel(L("Filter by exact path"))
+                    .onSubmit { store.loadHistory(reset: true) }
+                Button(L("Filter")) { store.loadHistory(reset: true) }
+                    .controlSize(.small)
+                    .disabled(store.historyLoading)
+            }
+            .padding(.horizontal, 8)
+
+            HStack(spacing: 8) {
+                if store.historyLoading { ProgressView().controlSize(.mini) }
+                if let generation = store.historyDisplayedGeneration {
+                    Text(L("Generation %@", generation.formatted(.number.locale(Format.locale))))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(secondaryColor)
+                }
+                Spacer()
+                Button(L("Refresh")) { store.loadHistory(reset: true) }
+                    .controlSize(.small)
+                    .disabled(store.historyLoading)
+            }
+            .padding(.horizontal, 8)
+
+            if let error = store.historyError {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+            }
+            if let name = store.historyRestoreName {
+                Text(L("Restored as a new synchronized copy: %@", name))
+                    .font(.system(size: 11, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+            }
+
+            if store.historyEntries.isEmpty && !store.historyLoading && store.historyError == nil {
+                Text(L("No history versions are available for this path and generation."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+            }
+            ForEach(store.historyEntries) { entry in
+                historyRow(entry)
+            }
+            if store.historyNextCursor != nil {
+                Button(L("Load more history")) { store.loadMoreHistory() }
+                    .controlSize(.small)
+                    .padding(.horizontal, 8)
+                    .disabled(store.historyLoading)
+            }
+            if let selected = store.historyEntries.first(where: { $0.id == store.selectedHistoryID }) {
+                selectedVersion(selected)
+            }
+        }
+        .onAppear { store.loadHistoryIfNeeded() }
+        .confirmationDialog(
+            historyConfirmationTitle,
+            isPresented: Binding(
+                get: { store.historyConfirmation != nil },
+                set: { if !$0 { store.cancelHistoryConfirmation() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let confirmation = store.historyConfirmation {
+                switch confirmation {
+                case .restore(let entry, let daemonID, let generation, _):
+                    if entry.changed && entry.hasSnapshot {
+                        Button(L("Restore latest retained bytes as a new copy")) {
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "original"))
+                        }
+                        Button(L("Restore pre-change snapshot as a new copy")) {
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "snapshot"))
+                        }
+                    } else {
+                        Button(L("Restore as a new synchronized copy")) {
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "original"))
+                        }
+                    }
+                case .delete(let entry, let daemonID, let generation):
+                    Button(L("Delete both versions permanently"), role: .destructive) {
+                        store.confirmHistoryAction(.delete(entry, daemonID: daemonID, generation: generation))
+                    }
+                }
+                Button(L("Cancel"), role: .cancel) { store.cancelHistoryConfirmation() }
+            }
+        } message: {
+            if let confirmation = store.historyConfirmation {
+                switch confirmation {
+                case .restore(let entry, _, _, _):
+                    if entry.changed && entry.hasSnapshot {
+                        Text(L("The retained original bytes have changed. “Latest retained bytes” restores those bytes; “pre-change snapshot” restores the independent saved copy. Either choice creates a new synchronized file and keeps this history version."))
+                    } else if entry.changed {
+                        Text(L("The retained bytes have changed and no pre-change snapshot exists. Restore copies the current retained bytes into a new synchronized file."))
+                    } else {
+                        Text(L("Restore creates a new synchronized copy beside the original. It does not overwrite or consume this history version."))
+                    }
+                case .delete(let entry, _, _):
+                    Text(L("Permanently delete %@ and both retained variants? A process holding an open descriptor may still write late changes into the history file.", entry.name))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var historySummary: some View {
+        let summary = store.status.history
+        VStack(alignment: .leading, spacing: 3) {
+            if let summary, let used = summary.logicalBytes, used >= 0,
+               let limit = summary.limitBytes, limit >= 0 {
+                Text(L("History usage: %@ of %@", Format.bytes(used), Format.bytes(limit)))
+                    .font(.system(size: 11))
+            } else {
+                Text(L("History usage and limit are unavailable."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+            }
+            if let summary, let free = summary.freeBytes, free >= 0,
+               let reserve = summary.reserveBytes, reserve >= 0 {
+                Text(L("Volume free: %@ · reserve: %@", Format.bytes(free), Format.bytes(reserve)))
+                    .font(.system(size: 11))
+            } else {
+                Text(L("Volume free space and reserve are unavailable."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+            }
+            if let versions = summary?.versions, versions >= 0 {
+                Text(L("Retained versions: %@", Format.number(versions)))
+                    .font(.system(size: 11))
+            } else {
+                Text(L("History version count is unavailable."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+            }
+            if let blocked = summary?.blocked {
+                Text(blocked ? L("History is blocked") : L("History is available"))
+                    .font(.system(size: 11, weight: blocked ? .semibold : .regular))
+                    .foregroundStyle(blocked ? Color.orange : secondaryColor)
+                if blocked {
+                    let reason = summary?.reasonCode.flatMap { StatusLogic.historyReasonKey($0) }.map { L($0) }
+                        ?? summary?.reason.map { L($0) }
+                    Text(reason ?? L("History is blocked; the daemon did not provide a reason."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(secondaryColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(L("History block status is unavailable."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryColor)
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func historyRow(_ entry: HistoryVersion) -> some View {
+        Button { store.selectHistoryVersion(entry) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(entry.event == "deleted" ? L("Deleted") : L("Replaced")) · \(sizeText(entry.size)) · \(entry.createdAt.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Format.locale)))")
+                    .font(.system(size: 10))
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(entry.protected ? L("Protected version") : L("Not protected"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(secondaryColor)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6)
+                .fill(store.selectedHistoryID == entry.id ? Color.accentColor.opacity(0.12) : .clear))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(entry.name), \(entry.event), \(sizeText(entry.size))")
+        .disabled(store.historyLoading)
+    }
+
+    private func sizeText(_ size: Int64) -> String {
+        size >= 0 ? Format.bytes(size) : L("Size unavailable")
+    }
+
+    private func selectedVersion(_ entry: HistoryVersion) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            MenuDivider()
+            Text(L("Selected version")).font(.system(size: 11, weight: .semibold))
+            Text(entry.name)
+                .font(.system(size: 11, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(L("Restore…")) { store.requestHistoryRestore(entry) }
+                    .controlSize(.small)
+                    .disabled(!entry.isActionable || store.historyLoading || store.historyActionInFlight)
+                Button(L("Delete…"), role: .destructive) { store.requestHistoryDelete(entry) }
+                    .controlSize(.small)
+                    .disabled(!entry.isActionable || store.historyLoading || store.historyActionInFlight)
+            }
+            Text(L("Restores create a new synchronized copy; no history version is overwritten."))
+                .font(.system(size: 10))
+                .foregroundStyle(secondaryColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+    }
+
+    private var historyConfirmationTitle: String {
+        switch store.historyConfirmation {
+        case .restore(_, _, _, _): return L("Restore this history version?")
+        case .delete(_, _, _): return L("Delete this history version permanently?")
+        case nil: return ""
         }
     }
 }
