@@ -47,7 +47,8 @@
 | 07-05 | Подписка Linux только внутри корня | 06 | `internal/folder/{watch_linux,watch_events,watch_test}.go` | L2 / luna | done (интеграция координатором) | task_0a162f515960 | ctx_07ecbd0cf15b |
 | 07-06D | Дизайн передачи захвата в историю | 06 | `plan/specs/07-06.plan.md` | L4 / luna | done | task_b68e8bfebb07 | ctx_10309e3c4116 |
 | 07-06A | Резервирование квот и сроки | 07-06D | `internal/folder/history_budget.go` | L3 / luna | done | task_56978909d718 | ctx_02cbc9b563f9 |
-| 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | in_progress | task_5af15bd7e18d | ctx_d50e24d6d218 |
+| 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | done | task_5af15bd7e18d | ctx_d50e24d6d218 |
+| 07-06C | Очистка истории и повтор при сбое | 07-06B | `internal/folder/history_gc.go` | L3 / luna | in_progress | task_201a07bcfd35 | ctx_a7fbd8f75e57 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
 | 07-07 | Просмотр и безопасное восстановление версий | 07-06 | `internal/folder/`, `internal/app/control.go`, `cmd/sharedir/` | L3 / sol | todo | — | — |
 | 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | done | task_2a4a620f0e41 | ctx_7daf371e9008 |
