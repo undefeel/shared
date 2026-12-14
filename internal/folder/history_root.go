@@ -140,7 +140,7 @@ func (f *Folder) writeHistoryOwner(dir *os.File, binding rootBinding) error {
 	if err != nil {
 		return err
 	}
-	written, writeErr := file.Write(data)
+	written, writeErr := f.persistHooks.write("history-owner", historyOwnerFile, file, data)
 	if writeErr == nil && written != len(data) {
 		writeErr = io.ErrShortWrite
 	}

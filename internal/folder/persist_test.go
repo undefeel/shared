@@ -124,7 +124,11 @@ func testSaveFailure(t *testing.T, hook string) {
 	if err != nil || len(tmp) != 0 {
 		t.Fatalf("temporary files: %v %v", tmp, err)
 	}
-	f.persistHooks = persistHooks{}
+	f.persistHooks.probe = PersistenceProbe{}
+	f.persistHooks.marshal = nil
+	f.persistHooks.rename = nil
+	f.persistHooks.syncFile = nil
+	f.persistHooks.syncDir = nil
 	if err := f.save(); err != nil {
 		t.Fatal(err)
 	}

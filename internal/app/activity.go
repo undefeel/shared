@@ -2,8 +2,10 @@ package app
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +38,7 @@ type activity struct {
 	days   map[string]*Day
 	recent []Event
 	dirty  bool
+	writes activityWriteCounters
 }
 
 type activityFile struct {
@@ -136,7 +139,7 @@ func (a *activity) flush() {
 	}
 
 	tmp := a.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeActivityTemp(tmp, data, &a.writes); err != nil {
 		a.mu.Lock()
 		a.dirty = true
 		a.mu.Unlock()
@@ -149,4 +152,63 @@ func (a *activity) flush() {
 		a.mu.Unlock()
 		return
 	}
+}
+
+type ActivityWriteStats struct {
+	Bytes         uint64 `json:"bytes"`
+	WriteAttempts uint64 `json:"write_attempts"`
+	WriteFailures uint64 `json:"write_failures"`
+}
+
+type activityWriteCounters struct {
+	bytes         atomic.Uint64
+	writeAttempts atomic.Uint64
+	writeFailures atomic.Uint64
+}
+
+func (a *activity) WriteStats() ActivityWriteStats {
+	if a == nil {
+		return ActivityWriteStats{}
+	}
+	return ActivityWriteStats{
+		Bytes:         a.writes.bytes.Load(),
+		WriteAttempts: a.writes.writeAttempts.Load(),
+		WriteFailures: a.writes.writeFailures.Load(),
+	}
+}
+
+type activityCountedWriter struct {
+	writer io.Writer
+	stats  *activityWriteCounters
+}
+
+func (w activityCountedWriter) Write(data []byte) (int, error) {
+	n, err := w.writer.Write(data)
+	if n > 0 {
+		w.stats.bytes.Add(uint64(n))
+	}
+	return n, err
+}
+
+// writeActivityTemp mirrors os.WriteFile's open/write/close behavior. Bytes are
+// counted only from the actual Write result, including positive partial writes.
+func writeActivityTemp(path string, data []byte, stats *activityWriteCounters) error {
+	stats.writeAttempts.Add(1)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		stats.writeFailures.Add(1)
+		return err
+	}
+	n, writeErr := (activityCountedWriter{writer: file, stats: stats}).Write(data)
+	if writeErr == nil && n != len(data) {
+		writeErr = io.ErrShortWrite
+	}
+	closeErr := file.Close()
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		stats.writeFailures.Add(1)
+	}
+	return writeErr
 }
