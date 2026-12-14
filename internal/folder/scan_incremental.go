@@ -112,9 +112,20 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	f.scanMu.Lock()
 	scanPath = f.Root
 	b, err := f.snapshotScan()
+	f.mu.Lock()
+	inboundOwnsGate := f.massEnabled && f.massRecord != nil &&
+		f.massRecord.Status.Direction == string(MassChangeInbound)
+	f.mu.Unlock()
+	// Scoped observations cannot validate earlier held paths or safely bypass
+	// the inbound admission gate; use a full physical scan in either case.
+	fullRequired := err == nil && (f.scanWindow != nil || inboundOwnsGate || !f.scanWindowMatchesBaseline(b))
 	f.scanMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if fullRequired {
+		b.root.releaseLease()
+		return full()
 	}
 	if expected != nil && b.confirmed != *expected {
 		b.root.releaseLease()
@@ -155,6 +166,7 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	if ioops.beforeCommit != nil {
 		ioops.beforeCommit()
 	}
+	admissionNow := f.persistHooks.clockNow()
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -172,5 +184,8 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	if err = validateScan(b.root, observed, b.files, candidate, patterns); err != nil {
 		return err
 	}
-	return f.commitScan(candidate, patterns, cache, false)
+	if !f.scanWindowMatchesBaseline(b) {
+		return errScanFullRequired
+	}
+	return f.commitScanScoped(candidate, patterns, cache, false, scopes, admissionNow)
 }

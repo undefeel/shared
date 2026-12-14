@@ -89,6 +89,30 @@ func addMassGateTestFile(t *testing.T, f *Folder, name string) FileInfo {
 	return FileInfo{}
 }
 
+// persistMassGateTestTombstone mirrors makeScanPlan's synthetic tombstone while
+// simulating a crash after an inbound delete reached the durable index.
+func persistMassGateTestTombstone(t *testing.T, f *Folder, name string) {
+	t.Helper()
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	f.mu.Lock()
+	current := f.files[name]
+	if current == nil {
+		f.mu.Unlock()
+		t.Fatalf("cannot persist test tombstone for missing file %q", name)
+	}
+	f.clock = nextScanTick(f.clock, current.Version)
+	tombstone := &FileInfo{Name: name, Deleted: true, Version: current.Version.Copy()}
+	tombstone.Version[f.me] = f.clock
+	f.files[name] = tombstone
+	f.mu.Unlock()
+	if err := f.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func appendMassGateCandidate(records []FileInfo, additions ...FileInfo) []FileInfo {
 	result := make([]FileInfo, 0, len(records)+len(additions))
 	for _, fi := range records {
@@ -281,9 +305,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	if err := os.Remove(firstPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	persistMassGateTestTombstone(t, f, candidate[0].Name)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -499,9 +521,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	if err := os.Remove(secondPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	persistMassGateTestTombstone(t, f, candidate[1].Name)
 	completedBaseline, _ := f.Snapshot()
 	completedBaseline = liveMassRecords(completedBaseline)
 	_, completedGeneration := f.DurableCursor()
@@ -573,9 +593,7 @@ func TestMassGateInterruptedNoWorkReopen(t *testing.T) {
 		if err := os.Remove(filepath.Join(root, filepath.FromSlash(selectedFile.Name))); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
+		persistMassGateTestTombstone(t, f, selectedFile.Name)
 	}
 	extra := addMassGateTestFile(t, f, "docs/benign-after-apply")
 	if err := f.Close(); err != nil {
