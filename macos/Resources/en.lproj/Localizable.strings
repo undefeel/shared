@@ -82,7 +82,7 @@
 "History cannot reserve the required version. No change was applied." = "History cannot reserve the required version. No change was applied.";
 "This path has reached its history limit." = "This path has reached its history limit.";
 "Free space is below the history reserve." = "Free space is below the history reserve.";
-"A safe restore name could not be created." = "A safe restore name could not be created.";
+"History is blocked by a reserved directory ownership conflict." = "History is blocked by a reserved directory ownership conflict.";
 "History is unavailable." = "History is unavailable.";
 "Another change set is active. This set remains queued." = "Another change set is active. This set remains queued.";
 "The peer is unavailable. No decision was consumed." = "The peer is unavailable. No decision was consumed.";
@@ -99,6 +99,7 @@
 "Decision confirmed by the daemon." = "Decision confirmed by the daemon.";
 "Decision declined. This exact set remains blocked until changed and rescanned." = "Decision declined. This exact set remains blocked until changed and rescanned.";
 "The decision response did not match this request. Review the latest status." = "The decision response did not match this request. Review the latest status.";
+"The decision response did not match the requested decision. Review the latest status." = "The decision response did not match the requested decision. Review the latest status.";
 "The decision status is unavailable. The request outcome is unknown; review the latest status." = "The decision status is unavailable. The request outcome is unknown; review the latest status.";
 "Still checking. The decision is pending, not confirmed; review the latest status." = "Still checking. The decision is pending, not confirmed; review the latest status.";
 "Approve this exact change set?" = "Approve this exact change set?";
@@ -117,5 +118,7 @@
 "Each decision applies only on this device." = "Each decision applies only on this device.";
 "The daemon did not provide complete change counts. No decision is available." = "The daemon did not provide complete change counts. No decision is available.";
 "This change set cannot be decided from the available status. Refresh the daemon status." = "This change set cannot be decided from the available status. Refresh the daemon status.";
+"Could not verify daemon status. No history action was sent." = "Could not verify daemon status. No history action was sent.";
+"Could not verify daemon status. No decision was sent." = "Could not verify daemon status. No decision was sent.";
 "This snapshot exceeds the mass-change safety threshold." = "This snapshot exceeds the mass-change safety threshold.";
 "The daemon rejected this request. Refresh status and try again only after reviewing it." = "The daemon rejected this request. Refresh status and try again only after reviewing it.";

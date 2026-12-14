@@ -34,10 +34,11 @@ struct ControlClient {
         _ path: String,
         request value: Request,
         response: Response.Type,
-        acceptedStatusCodes: Set<Int> = [200]
+        acceptedStatusCodes: Set<Int> = [200],
+        timeout: TimeInterval = 5
     ) throws -> Response {
         let body = try JSONEncoder().encode(value)
-        let result = try request("POST", path, body: body, acceptedStatusCodes: acceptedStatusCodes)
+        let result = try request("POST", path, body: body, acceptedStatusCodes: acceptedStatusCodes, timeout: timeout)
         return try StatusDecoder.makeDecoder().decode(response, from: result.body)
     }
 
@@ -58,7 +59,8 @@ struct ControlClient {
         _ method: String,
         _ path: String,
         body: Data?,
-        acceptedStatusCodes: Set<Int> = [200]
+        acceptedStatusCodes: Set<Int> = [200],
+        timeout: TimeInterval = 5
     ) throws -> HTTPResponse {
         var socketInfo = stat()
         guard lstat(socketPath, &socketInfo) == 0,
@@ -69,9 +71,9 @@ struct ControlClient {
         guard fd >= 0 else { throw Failure.notRunning }
         defer { close(fd) }
 
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var socketTimeout = timeval(tv_sec: max(1, Int(timeout.rounded(.up))), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &socketTimeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &socketTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

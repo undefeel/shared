@@ -109,13 +109,21 @@ struct MassChangeDecisionResult: Decodable, Equatable {
 }
 
 struct MassChangeConfirmation: Equatable {
+    let daemonID: String
     let displayed: MassChangeStatus
     let decision: String
 }
 
 enum HistoryConfirmation: Equatable {
-    case restore(HistoryVersion, generation: Int64, variant: String?)
-    case delete(HistoryVersion, generation: Int64)
+    case restore(HistoryVersion, daemonID: String, generation: Int64, variant: String?)
+    case delete(HistoryVersion, daemonID: String, generation: Int64)
+
+    var daemonID: String {
+        switch self {
+        case .restore(_, let daemonID, _, _), .delete(_, let daemonID, _):
+            return daemonID
+        }
+    }
 }
 
 // MARK: - Статус демона (зеркало app.Status)
@@ -354,6 +362,66 @@ enum StatusLogic {
         displayed.canDecide && current == displayed
     }
 
+    static func isCurrentStatusResponse(_ responseSequence: Int, currentSequence: Int) -> Bool {
+        responseSequence == currentSequence
+    }
+
+    static func historyFeedbackMatches(daemonID: String, generation: Int64, current: DaemonStatus) -> Bool {
+        current.running && current.id == daemonID && current.history?.generation == generation
+    }
+
+    static func shouldClearMassChangeNotice(oldToken: String?, newToken: String?) -> Bool {
+        guard let newToken else { return false }
+        return newToken != oldToken
+    }
+
+    static func historyActionPreflightMatches(
+        freshStatus: DaemonStatus?,
+        daemonID: String,
+        generation: Int64,
+        entry: HistoryVersion,
+        entries: [HistoryVersion]
+    ) -> Bool {
+        guard let freshStatus, freshStatus.running, !daemonID.isEmpty,
+              freshStatus.id == daemonID, freshStatus.history?.generation == generation,
+              generation >= 0, entry.isActionable, entries.contains(entry) else { return false }
+        return true
+    }
+
+    static func massChangePreflightMatches(
+        freshStatus: DaemonStatus?,
+        daemonID: String,
+        displayed: MassChangeStatus
+    ) -> Bool {
+        guard let freshStatus, freshStatus.running, !daemonID.isEmpty,
+              freshStatus.id == daemonID else { return false }
+        return canConfirmMassChange(displayed, current: freshStatus.massChange)
+    }
+
+    static func massDecisionResultMatches(
+        _ result: MassChangeDecisionResult,
+        requestID: String,
+        decision: String
+    ) -> Bool {
+        guard result.requestId == requestID else { return false }
+        return (decision == "approve" && result.state == "approved")
+            || (decision == "decline" && result.state == "declined")
+    }
+
+    static func historyPath(generation: Int64, cursor: String?, name: String?) -> String? {
+        var components = URLComponents()
+        components.path = "/history"
+        var query = [URLQueryItem(name: "generation", value: String(generation)),
+                     URLQueryItem(name: "limit", value: "50")]
+        if let cursor, !cursor.isEmpty { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+        if let name { query.append(URLQueryItem(name: "name", value: name)) }
+        components.queryItems = query
+        guard let encodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") else {
+            return nil
+        }
+        return "\(components.path)?\(encodedQuery)"
+    }
+
     static func historyGenerationMatches(displayed: Int64?, current: Int64?) -> Bool {
         guard let displayed, let current else { return false }
         return displayed >= 0 && current == displayed
@@ -388,7 +456,7 @@ enum StatusLogic {
         case "history_free_floor":
             return "Free space is below the history reserve."
         case "history_collision":
-            return "A safe restore name could not be created."
+            return "History is blocked by a reserved directory ownership conflict."
         case "history_unavailable":
             return "History is unavailable."
         case "mass_change_busy":
@@ -496,6 +564,7 @@ final class Store: ObservableObject {
     private var child: Process?
     private var lastSpawn = Date.distantPast
     private var pollTask: Task<Void, Never>?
+    private var statusRequestSequence = 0
     /// false — не управлять демоном (отладочный рендер Snapshot):
     /// poll только читает статус, спавнить ничего не пытаемся.
     private let manageDaemon: Bool
@@ -509,8 +578,12 @@ final class Store: ObservableObject {
     /// Сдались поднимать демон — показываем ошибку до действия пользователя.
     private var daemonStartFailed = false
     private var historyLoadTask: Task<Void, Never>?
+    private var historyActionTask: Task<Void, Never>?
     private var massChangeTask: Task<Void, Never>?
     private var historyRequestSequence = 0
+    private var historyActionSequence = 0
+    private var massChangeTaskSequence = 0
+    private var historySubmittedFilter: String?
     @Published private(set) var historyActionInFlight = false
 
     init(manageDaemon: Bool = true) {
@@ -533,7 +606,9 @@ final class Store: ObservableObject {
 
     // MARK: Опрос
 
-    func poll() async {
+    private func fetchDaemonStatus() async -> (sequence: Int, result: Result<DaemonStatus, Error>) {
+        statusRequestSequence += 1
+        let sequence = statusRequestSequence
         let client = self.client
         let result: Result<DaemonStatus, Error> = await Task.detached {
             do {
@@ -543,29 +618,47 @@ final class Store: ObservableObject {
                 return .failure(error)
             }
         }.value
+        return (sequence, result)
+    }
 
-        switch result {
+    private func acceptSuccessfulStatus(_ st: DaemonStatus) {
+        consecutiveFailures = 0
+        spawnPending = false
+        spawnPolicy.reset()
+        if daemonStartFailed {
+            daemonStartFailed = false
+            lastError = nil
+        }
+        track(st)
+        updateStatus(st)
+        let p = computePhase()
+        if p != phase { phase = p }
+    }
+
+    /// Explicit action preflights use this result, never the last status retained after poll failure.
+    private func fetchFreshStatus() async -> (status: DaemonStatus?, sequence: Int) {
+        let response = await fetchDaemonStatus()
+        guard StatusLogic.isCurrentStatusResponse(response.sequence, currentSequence: statusRequestSequence),
+              case .success(let st) = response.result else {
+            return (nil, response.sequence)
+        }
+        acceptSuccessfulStatus(st)
+        return (st, response.sequence)
+    }
+
+    func poll() async {
+        let response = await fetchDaemonStatus()
+        guard StatusLogic.isCurrentStatusResponse(response.sequence, currentSequence: statusRequestSequence) else { return }
+
+        switch response.result {
         case .success(let st):
-            // Демон ответил: сбрасываем счётчики неудач и backoff спавнов.
-            consecutiveFailures = 0
-            spawnPending = false
-            spawnPolicy.reset()
-            if daemonStartFailed {
-                daemonStartFailed = false
-                lastError = nil
-            }
-            track(st)
-            updateStatus(st)
+            acceptSuccessfulStatus(st)
         case .failure:
             consecutiveFailures += 1
             if child?.isRunning == true {
-                // Child жив, но не отвечает: возможно, демон стартует или просто
-                // медленный. Прошлое состояние держим и второй процесс поверх
-                // живого не поднимаем; после нескольких неудач подряд честно
-                // показываем «запускается».
+                // Child жив, но не отвечает: прошлое состояние держим, но действия всё равно требуют свежий ответ.
                 if consecutiveFailures > 2 { updateStatus(DaemonStatus(running: false)) }
             } else {
-                // Child мёртв (или поднимался не нами): демон точно не отвечает.
                 if spawnPending {
                     spawnPending = false
                     noteSpawnFailure()
@@ -573,37 +666,54 @@ final class Store: ObservableObject {
                 updateStatus(DaemonStatus(running: false))
                 if manageDaemon, configExists { startDaemonIfNeeded() }
             }
+            let p = computePhase()
+            if p != phase { phase = p }
         }
-        let p = computePhase()
-        if p != phase { phase = p }
     }
 
     private func updateStatus(_ st: DaemonStatus) {
         let oldID = status.id
         let oldGeneration = status.history?.generation
         let oldMassToken = status.massChange?.token
+        let daemonChanged = oldID != st.id && (!oldID.isEmpty || !st.id.isEmpty)
+        let historyChanged = daemonChanged || oldGeneration != st.history?.generation
+        let massDecisionUnavailable = !st.running && massChangeTask != nil
         status = st
 
-        if oldMassToken != st.massChange?.token && !massChangePending {
-            massChangeNotice = nil
-        }
-
-        let daemonChanged = !oldID.isEmpty && !st.id.isEmpty && oldID != st.id
-        if massChangeTask != nil && (!st.running || daemonChanged) {
+        if daemonChanged || massDecisionUnavailable {
+            let wasPending = massChangePending
+            massChangeTaskSequence += 1
             massChangeTask?.cancel()
             massChangeTask = nil
             massChangePending = false
-            massChangeNotice = L("The daemon changed or became unavailable. The decision result is unknown; review the latest status.")
+            massChangeConfirmation = nil
+            massChangeNotice = wasPending
+                ? L("The daemon changed or became unavailable. The decision result is unknown; review the latest status.")
+                : nil
+        } else {
+            if let confirmation = massChangeConfirmation, confirmation.displayed != st.massChange {
+                massChangeConfirmation = nil
+            }
+            if !massChangePending,
+               StatusLogic.shouldClearMassChangeNotice(oldToken: oldMassToken, newToken: st.massChange?.token) {
+                massChangeNotice = nil
+            }
         }
 
-        if oldGeneration != st.history?.generation {
+        if historyChanged {
             cancelHistoryLoad()
+            historyActionSequence += 1
+            historyActionTask?.cancel()
+            historyActionTask = nil
+            historyActionInFlight = false
             historyEntries = []
             selectedHistoryID = nil
             historyDisplayedGeneration = st.history?.generation
+            historySubmittedFilter = nil
             historyNextCursor = nil
             historyError = nil
             historyRestoreName = nil
+            historyConfirmation = nil
             if tab == .history { loadHistory(reset: true) }
         }
     }
@@ -611,12 +721,19 @@ final class Store: ObservableObject {
     /// Для отладочного рендера: статус из файла вместо демона.
     func inject(_ st: DaemonStatus) {
         pollTask?.cancel()
+        statusRequestSequence += 1
         cancelHistoryLoad()
+        historyActionSequence += 1
+        historyActionTask?.cancel()
+        historyActionTask = nil
+        historyActionInFlight = false
+        massChangeTaskSequence += 1
         massChangeTask?.cancel()
         massChangeTask = nil
         massChangePending = false
+        massChangeConfirmation = nil
         track(st)
-        status = st
+        updateStatus(st)
         phase = computePhase()
     }
 
@@ -753,16 +870,19 @@ final class Store: ObservableObject {
 
     // MARK: История
 
-    func loadHistory(reset: Bool = false) {
+    func loadHistory(reset: Bool = false, preserveFeedback: Bool = false) {
         guard manageDaemon, tab == .history, !historyActionInFlight else { return }
         if reset {
             cancelHistoryLoad()
             historyDisplayedGeneration = status.history?.generation
+            historySubmittedFilter = historyFilter.isEmpty ? nil : historyFilter
             historyEntries = []
             selectedHistoryID = nil
             historyNextCursor = nil
-            historyError = nil
-            historyRestoreName = nil
+            if !preserveFeedback {
+                historyError = nil
+                historyRestoreName = nil
+            }
         } else if historyLoading {
             return
         }
@@ -774,7 +894,7 @@ final class Store: ObservableObject {
         }
         let cursor = reset ? nil : historyNextCursor
         guard reset || cursor?.isEmpty == false else { return }
-        guard let path = Self.historyPath(generation: generation, cursor: cursor, name: historyFilter.isEmpty ? nil : historyFilter) else {
+        guard let path = StatusLogic.historyPath(generation: generation, cursor: cursor, name: historySubmittedFilter) else {
             historyError = L("Could not build the history request.")
             return
         }
@@ -824,6 +944,7 @@ final class Store: ObservableObject {
         guard !manageDaemon, page.generation == status.history?.generation else { return }
         cancelHistoryLoad()
         historyDisplayedGeneration = page.generation
+        historySubmittedFilter = nil
         historyEntries = page.entries
         selectedHistoryID = page.entries.first(where: { $0.id == selectedID && $0.isActionable })?.id
         historyNextCursor = page.nextCursor.isEmpty ? nil : page.nextCursor
@@ -853,78 +974,131 @@ final class Store: ObservableObject {
     }
 
     private func requestHistoryConfirmation(_ entry: HistoryVersion, delete: Bool) {
-        guard entry.isActionable, historyEntries.contains(entry),
+        guard manageDaemon, status.running, !status.id.isEmpty,
+              entry.isActionable, historyEntries.contains(entry),
               let generation = historyDisplayedGeneration,
               StatusLogic.historyGenerationMatches(displayed: generation, current: status.history?.generation) else {
             historyError = L("History changed. Refresh the list before choosing a version.")
             return
         }
-        historyConfirmation = delete ? .delete(entry, generation: generation) : .restore(entry, generation: generation, variant: nil)
+        historyConfirmation = delete
+            ? .delete(entry, daemonID: status.id, generation: generation)
+            : .restore(entry, daemonID: status.id, generation: generation, variant: nil)
     }
 
     func cancelHistoryConfirmation() {
         historyConfirmation = nil
     }
 
+    private func isCurrentHistoryAction(_ sequence: Int, daemonID: String, generation: Int64, entry: HistoryVersion) -> Bool {
+        !Task.isCancelled && historyActionSequence == sequence && historyActionInFlight
+            && StatusLogic.historyFeedbackMatches(daemonID: daemonID, generation: generation, current: status)
+            && historyDisplayedGeneration == generation && historyEntries.contains(entry)
+    }
+
+    private func finishHistoryAction(_ sequence: Int) {
+        guard historyActionSequence == sequence else { return }
+        historyActionInFlight = false
+        historyActionTask = nil
+    }
+
+    private func isPresentedHistoryConfirmation(_ action: HistoryConfirmation) -> Bool {
+        guard let presented = historyConfirmation else { return false }
+        switch (presented, action) {
+        case (.restore(let shown, let shownDaemon, let shownGeneration, _),
+              .restore(let requested, let requestedDaemon, let requestedGeneration, _)):
+            return shown == requested && shownDaemon == requestedDaemon && shownGeneration == requestedGeneration
+        case (.delete(let shown, let shownDaemon, let shownGeneration),
+              .delete(let requested, let requestedDaemon, let requestedGeneration)):
+            return shown == requested && shownDaemon == requestedDaemon && shownGeneration == requestedGeneration
+        default:
+            return false
+        }
+    }
+
     func confirmHistoryAction(_ confirmation: HistoryConfirmation) {
-        guard !historyActionInFlight else { return }
+        guard manageDaemon, !historyActionInFlight,
+              isPresentedHistoryConfirmation(confirmation),
+              confirmation.daemonID == status.id, !confirmation.daemonID.isEmpty else { return }
         historyConfirmation = nil
         let entry: HistoryVersion
+        let daemonID: String
         let generation: Int64
         switch confirmation {
-        case .restore(let version, let displayedGeneration, let variant):
+        case .restore(let version, let displayedDaemonID, let displayedGeneration, let variant):
+            daemonID = displayedDaemonID
             guard variant == "original" || (variant == "snapshot" && version.changed && version.hasSnapshot) else {
                 historyError = L("Choose a restore version.")
                 return
             }
             entry = version
             generation = displayedGeneration
-        case .delete(let version, let displayedGeneration):
+        case .delete(let version, let displayedDaemonID, let displayedGeneration):
+            daemonID = displayedDaemonID
             entry = version
             generation = displayedGeneration
         }
-        guard entry.isActionable, historyEntries.contains(entry),
+        guard status.running,
+              entry.isActionable, historyEntries.contains(entry),
               StatusLogic.historyGenerationMatches(displayed: generation, current: status.history?.generation),
               historyDisplayedGeneration == generation else {
             historyError = L("History changed. Refresh the list before choosing a version.")
             return
         }
 
+        historyActionSequence += 1
+        let sequence = historyActionSequence
+        historyActionTask?.cancel()
         historyActionInFlight = true
         historyError = nil
         historyRestoreName = nil
-        let daemonID = status.id
-        Task { [weak self] in
+        let displayedEntries = historyEntries
+        historyActionTask = Task { [weak self] in
             guard let self else { return }
-            await self.poll()
-            guard self.status.running, self.status.id == daemonID,
-                  self.historyEntries.contains(entry),
-                  self.historyDisplayedGeneration == generation,
-                  StatusLogic.historyGenerationMatches(displayed: generation, current: self.status.history?.generation) else {
-                self.historyActionInFlight = false
-                self.historyError = L("History changed. Refresh the list before choosing a version.")
-                self.loadHistory(reset: true)
+            let fresh = await self.fetchFreshStatus()
+            let mayPost = self.isCurrentHistoryAction(sequence, daemonID: daemonID, generation: generation, entry: entry)
+                && StatusLogic.isCurrentStatusResponse(fresh.sequence, currentSequence: self.statusRequestSequence)
+                && StatusLogic.historyActionPreflightMatches(
+                    freshStatus: fresh.status,
+                    daemonID: daemonID,
+                    generation: generation,
+                    entry: entry,
+                    entries: displayedEntries
+                )
+            guard mayPost else {
+                guard self.historyActionSequence == sequence else { return }
+                self.finishHistoryAction(sequence)
+                self.historyError = fresh.status == nil
+                    ? L("Could not verify daemon status. No history action was sent.")
+                    : L("History changed. Refresh the list before choosing a version.")
                 return
             }
+            guard !Task.isCancelled,
+                  self.historyActionSequence == sequence,
+                  StatusLogic.isCurrentStatusResponse(fresh.sequence, currentSequence: self.statusRequestSequence),
+                  self.status.id == daemonID,
+                  self.historyDisplayedGeneration == generation,
+                  self.historyEntries.contains(entry) else { return }
 
             let client = self.client
             let result: Result<String?, Error> = await Task.detached {
                 do {
                     switch confirmation {
-                    case .restore(let version, let displayedGeneration, let variant):
+                    case .restore(let version, _, let displayedGeneration, let variant):
                         guard let variant else {
                             throw ControlClient.Failure.api(400, "history_invalid", "A restore variant is required.")
                         }
                         let response = try client.post(
                             "/history/restore",
                             request: HistoryRestoreRequest(generation: displayedGeneration, id: version.id, variant: variant),
-                            response: HistoryRestoreResponse.self
+                            response: HistoryRestoreResponse.self,
+                            timeout: 30
                         )
                         guard !response.name.isEmpty else {
                             throw ControlClient.Failure.api(200, "history_unavailable", "Restore completed without a returned name.")
                         }
                         return .success(response.name)
-                    case .delete(let version, let displayedGeneration):
+                    case .delete(let version, _, let displayedGeneration):
                         let response = try client.post(
                             "/history/delete",
                             request: HistoryDeleteRequest(generation: displayedGeneration, id: version.id, confirm: true),
@@ -938,12 +1112,16 @@ final class Store: ObservableObject {
                 } catch { return .failure(error) }
             }.value
 
-            self.historyActionInFlight = false
+            guard self.isCurrentHistoryAction(sequence, daemonID: daemonID, generation: generation, entry: entry) else { return }
+            self.finishHistoryAction(sequence)
             switch result {
             case .success(let name):
                 self.historyRestoreName = name
+                self.historyError = nil
                 await self.poll()
-                self.loadHistory(reset: true)
+                guard self.historyActionSequence == sequence,
+                      StatusLogic.historyFeedbackMatches(daemonID: daemonID, generation: generation, current: self.status) else { return }
+                self.loadHistory(reset: true, preserveFeedback: true)
             case .failure(let error):
                 if let failure = error as? ControlClient.Failure {
                     switch failure {
@@ -958,18 +1136,6 @@ final class Store: ObservableObject {
                 await self.poll()
             }
         }
-    }
-
-    private static func historyPath(generation: Int64, cursor: String?, name: String?) -> String? {
-        var components = URLComponents()
-        components.path = "/history"
-        var query = [URLQueryItem(name: "generation", value: String(generation)),
-                     URLQueryItem(name: "limit", value: "50")]
-        if let cursor, !cursor.isEmpty { query.append(URLQueryItem(name: "cursor", value: cursor)) }
-        if let name { query.append(URLQueryItem(name: "name", value: name)) }
-        components.queryItems = query
-        guard let encodedQuery = components.percentEncodedQuery else { return nil }
-        return "\(components.path)?\(encodedQuery)"
     }
 
     private func cancelHistoryLoad() {
@@ -1013,51 +1179,81 @@ final class Store: ObservableObject {
     // MARK: Массовые изменения
 
     func requestMassChangeConfirmation(_ displayed: MassChangeStatus, decision: String) {
-        guard StatusLogic.canConfirmMassChange(displayed, current: status.massChange),
+        guard manageDaemon, status.running, !status.id.isEmpty,
+              StatusLogic.canConfirmMassChange(displayed, current: status.massChange),
               decision == "approve" || decision == "decline",
               !massChangePending else {
             massChangeNotice = L("Candidate changed. Review the latest status and decide again.")
             return
         }
-        massChangeConfirmation = MassChangeConfirmation(displayed: displayed, decision: decision)
+        massChangeConfirmation = MassChangeConfirmation(daemonID: status.id, displayed: displayed, decision: decision)
     }
 
     func cancelMassChangeConfirmation() {
         massChangeConfirmation = nil
     }
 
+    private func isCurrentMassTask(_ sequence: Int, daemonID: String) -> Bool {
+        !Task.isCancelled && massChangeTaskSequence == sequence && massChangePending
+            && status.running && status.id == daemonID
+    }
+
+    private func finishMassDecision(_ sequence: Int, notice: String) {
+        guard massChangeTaskSequence == sequence else { return }
+        massChangePending = false
+        massChangeNotice = notice
+        massChangeTask = nil
+    }
+
     func confirmMassChange(_ confirmation: MassChangeConfirmation) {
+        guard manageDaemon, massChangeConfirmation == confirmation,
+              confirmation.daemonID == status.id, !confirmation.daemonID.isEmpty else { return }
         massChangeConfirmation = nil
-        guard !massChangePending,
+        guard status.running, !massChangePending,
               StatusLogic.canConfirmMassChange(confirmation.displayed, current: status.massChange) else {
             massChangeNotice = L("Candidate changed. Review the latest status and decide again.")
             return
         }
 
+        massChangeTaskSequence += 1
+        let sequence = massChangeTaskSequence
+        massChangeTask?.cancel()
         massChangePending = true
         massChangeNotice = L("Checking the decision with the daemon…")
-        let daemonID = status.id
+        let daemonID = confirmation.daemonID
         let displayed = confirmation.displayed
         let decision = confirmation.decision
         let client = self.client
-        massChangeTask?.cancel()
         massChangeTask = Task { [weak self] in
             guard let self else { return }
-            await self.poll()
-            guard self.status.running, self.status.id == daemonID,
-                  StatusLogic.canConfirmMassChange(displayed, current: self.status.massChange) else {
-                self.massChangePending = false
-                self.massChangeTask = nil
-                self.massChangeNotice = L("Candidate changed. Review the latest status and decide again.")
+            let fresh = await self.fetchFreshStatus()
+            let mayPost = self.isCurrentMassTask(sequence, daemonID: daemonID)
+                && StatusLogic.isCurrentStatusResponse(fresh.sequence, currentSequence: self.statusRequestSequence)
+                && StatusLogic.massChangePreflightMatches(
+                    freshStatus: fresh.status,
+                    daemonID: daemonID,
+                    displayed: displayed
+                )
+            guard mayPost else {
+                guard self.massChangeTaskSequence == sequence else { return }
+                self.finishMassDecision(
+                    sequence,
+                    notice: fresh.status == nil
+                        ? L("Could not verify daemon status. No decision was sent.")
+                        : L("Candidate changed. Review the latest status and decide again.")
+                )
+                return
+            }
+            guard !Task.isCancelled,
+                  self.massChangeTaskSequence == sequence,
+                  StatusLogic.isCurrentStatusResponse(fresh.sequence, currentSequence: self.statusRequestSequence),
+                  self.status.id == daemonID,
+                  StatusLogic.canConfirmMassChange(displayed, current: self.status.massChange),
+                  let direction = displayed.direction,
+                  let token = displayed.token else {
                 return
             }
 
-            guard let direction = displayed.direction, let token = displayed.token else {
-                self.massChangePending = false
-                self.massChangeTask = nil
-                self.massChangeNotice = L("This change set cannot be decided from the available status. Refresh the daemon status.")
-                return
-            }
             let request = MassChangeDecisionRequest(
                 direction: direction,
                 peerId: direction == "inbound" ? displayed.peerId : nil,
@@ -1074,22 +1270,22 @@ final class Store: ObservableObject {
                     ))
                 } catch { return .failure(error) }
             }.value
+            guard self.isCurrentMassTask(sequence, daemonID: daemonID) else { return }
 
             let requestID: String
             switch accepted {
             case .success(let response):
-                    guard !response.requestId.isEmpty, response.state == "revalidating" else {
-                    self.massChangePending = false
-                    self.massChangeTask = nil
-                    self.massChangeNotice = L("The decision request is pending, not confirmed. Review the latest status.")
+                guard !response.requestId.isEmpty, response.state == "revalidating" else {
+                    self.finishMassDecision(
+                        sequence,
+                        notice: L("The decision request is pending, not confirmed. Review the latest status.")
+                    )
                     await self.poll()
                     return
                 }
                 requestID = response.requestId
             case .failure(let error):
-                self.massChangePending = false
-                self.massChangeTask = nil
-                self.massChangeNotice = self.localizedMassDecisionError(error)
+                self.finishMassDecision(sequence, notice: self.localizedMassDecisionError(error))
                 await self.poll()
                 return
             }
@@ -1099,19 +1295,20 @@ final class Store: ObservableObject {
             let deadline = clock.now.advanced(by: .seconds(300))
             let pathAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
             guard let pathID = requestID.addingPercentEncoding(withAllowedCharacters: pathAllowed), !pathID.isEmpty else {
-                self.massChangePending = false
-                self.massChangeTask = nil
-                self.massChangeNotice = L("The decision request could not be tracked. Review the latest status.")
+                self.finishMassDecision(
+                    sequence,
+                    notice: L("The decision request could not be tracked. Review the latest status.")
+                )
                 await self.poll()
                 return
             }
             while clock.now < deadline {
-                if Task.isCancelled { return }
+                guard self.isCurrentMassTask(sequence, daemonID: daemonID) else { return }
                 let result: Result<MassChangeDecisionResult, Error> = await Task.detached {
                     do { return .success(try client.get("/mass-change/decision/\(pathID)", as: MassChangeDecisionResult.self)) }
                     catch { return .failure(error) }
                 }.value
-                if Task.isCancelled { return }
+                guard self.isCurrentMassTask(sequence, daemonID: daemonID) else { return }
                 switch result {
                 case .success(let status):
                     guard status.requestId == requestID else {
@@ -1120,10 +1317,18 @@ final class Store: ObservableObject {
                     }
                     switch status.state {
                     case "approved":
+                        guard StatusLogic.massDecisionResultMatches(status, requestID: requestID, decision: decision) else {
+                            terminalNotice = L("The decision response did not match the requested decision. Review the latest status.")
+                            break
+                        }
                         terminalNotice = L(displayed.direction == "inbound"
                             ? "Decision confirmed. The exact set is applying; completion is still pending."
                             : "Decision confirmed by the daemon.")
                     case "declined":
+                        guard StatusLogic.massDecisionResultMatches(status, requestID: requestID, decision: decision) else {
+                            terminalNotice = L("The decision response did not match the requested decision. Review the latest status.")
+                            break
+                        }
                         terminalNotice = L("Decision declined. This exact set remains blocked until changed and rescanned.")
                     case "stale":
                         terminalNotice = L("Candidate changed. Review the latest status and decide again.")
@@ -1153,10 +1358,11 @@ final class Store: ObservableObject {
                 catch { return }
             }
 
-            guard !Task.isCancelled else { return }
-            self.massChangePending = false
-            self.massChangeNotice = terminalNotice ?? L("Still checking. The decision is pending, not confirmed; review the latest status.")
-            self.massChangeTask = nil
+            guard self.isCurrentMassTask(sequence, daemonID: daemonID) else { return }
+            self.finishMassDecision(
+                sequence,
+                notice: terminalNotice ?? L("Still checking. The decision is pending, not confirmed; review the latest status.")
+            )
             await self.poll()
         }
     }

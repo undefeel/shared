@@ -572,22 +572,22 @@ private struct HistoryView: View {
         ) {
             if let confirmation = store.historyConfirmation {
                 switch confirmation {
-                case .restore(let entry, let generation, _):
+                case .restore(let entry, let daemonID, let generation, _):
                     if entry.changed && entry.hasSnapshot {
                         Button(L("Restore latest retained bytes as a new copy")) {
-                            store.confirmHistoryAction(.restore(entry, generation: generation, variant: "original"))
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "original"))
                         }
                         Button(L("Restore pre-change snapshot as a new copy")) {
-                            store.confirmHistoryAction(.restore(entry, generation: generation, variant: "snapshot"))
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "snapshot"))
                         }
                     } else {
                         Button(L("Restore as a new synchronized copy")) {
-                            store.confirmHistoryAction(.restore(entry, generation: generation, variant: "original"))
+                            store.confirmHistoryAction(.restore(entry, daemonID: daemonID, generation: generation, variant: "original"))
                         }
                     }
-                case .delete(let entry, let generation):
+                case .delete(let entry, let daemonID, let generation):
                     Button(L("Delete both versions permanently"), role: .destructive) {
-                        store.confirmHistoryAction(.delete(entry, generation: generation))
+                        store.confirmHistoryAction(.delete(entry, daemonID: daemonID, generation: generation))
                     }
                 }
                 Button(L("Cancel"), role: .cancel) { store.cancelHistoryConfirmation() }
@@ -595,7 +595,7 @@ private struct HistoryView: View {
         } message: {
             if let confirmation = store.historyConfirmation {
                 switch confirmation {
-                case .restore(let entry, _, _):
+                case .restore(let entry, _, _, _):
                     if entry.changed && entry.hasSnapshot {
                         Text(L("The retained original bytes have changed. “Latest retained bytes” restores those bytes; “pre-change snapshot” restores the independent saved copy. Either choice creates a new synchronized file and keeps this history version."))
                     } else if entry.changed {
@@ -603,7 +603,7 @@ private struct HistoryView: View {
                     } else {
                         Text(L("Restore creates a new synchronized copy beside the original. It does not overwrite or consume this history version."))
                     }
-                case .delete(let entry, _):
+                case .delete(let entry, _, _):
                     Text(L("Permanently delete %@ and both retained variants? A process holding an open descriptor may still write late changes into the history file.", entry.name))
                 }
             }
@@ -719,8 +719,8 @@ private struct HistoryView: View {
 
     private var historyConfirmationTitle: String {
         switch store.historyConfirmation {
-        case .restore(_, _, _): return L("Restore this history version?")
-        case .delete(_, _): return L("Delete this history version permanently?")
+        case .restore(_, _, _, _): return L("Restore this history version?")
+        case .delete(_, _, _): return L("Delete this history version permanently?")
         case nil: return ""
         }
     }

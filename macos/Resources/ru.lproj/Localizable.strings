@@ -179,7 +179,7 @@
 "History cannot reserve the required version. No change was applied." = "Не удалось зарезервировать место в истории. Изменения не применены.";
 "This path has reached its history limit." = "Для этого пути достигнут лимит истории.";
 "Free space is below the history reserve." = "Свободного места меньше резерва истории.";
-"A safe restore name could not be created." = "Не удалось создать безопасное имя для восстановления.";
+"History is blocked by a reserved directory ownership conflict." = "История заблокирована из-за конфликта владения зарезервированной папкой.";
 "History is unavailable." = "История недоступна.";
 "Another change set is active. This set remains queued." = "Уже обрабатывается другой набор. Этот набор остаётся в очереди.";
 "The peer is unavailable. No decision was consumed." = "Устройство недоступно. Решение не было использовано.";
@@ -196,6 +196,7 @@
 "Decision confirmed by the daemon." = "Решение подтверждено демоном.";
 "Decision declined. This exact set remains blocked until changed and rescanned." = "Решение отклонено. Этот набор останется заблокированным до изменения файлов и повторного сканирования.";
 "The decision response did not match this request. Review the latest status." = "Ответ не относится к этому запросу. Проверьте актуальное состояние.";
+"The decision response did not match the requested decision. Review the latest status." = "Ответ не соответствует запрошенному решению. Проверьте актуальное состояние.";
 "The decision status is unavailable. The request outcome is unknown; review the latest status." = "Состояние решения недоступно. Результат запроса неизвестен; проверьте актуальное состояние.";
 "Still checking. The decision is pending, not confirmed; review the latest status." = "Проверка продолжается. Решение ожидает обработки и не подтверждено; проверьте актуальное состояние.";
 "Approve this exact change set?" = "Одобрить именно этот набор изменений?";
@@ -214,5 +215,7 @@
 "Each decision applies only on this device." = "Каждое решение действует только на этом устройстве.";
 "The daemon did not provide complete change counts. No decision is available." = "Демон не предоставил полные счётчики изменений. Решение недоступно.";
 "This change set cannot be decided from the available status. Refresh the daemon status." = "По этим данным нельзя принять решение. Обновите состояние демона.";
+"Could not verify daemon status. No history action was sent." = "Не удалось проверить состояние демона. Действие с историей не отправлено.";
+"Could not verify daemon status. No decision was sent." = "Не удалось проверить состояние демона. Решение не отправлено.";
 "This snapshot exceeds the mass-change safety threshold." = "Этот набор превышает порог защиты от массовых изменений.";
 "The daemon rejected this request. Refresh status and try again only after reviewing it." = "Демон отклонил запрос. Обновите состояние и повторите попытку только после его проверки.";
