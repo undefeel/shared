@@ -580,7 +580,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 
 	var (
 		seenProtocol, seenStoreEpoch, seenCursor, seenReset, seenFiles bool
-		duplicateEnvelope                                              bool
+		seenMembership, seenChallenge, seenSeq                         bool
 		nullProtocol, nullStoreEpoch, nullCursor, nullReset, nullFiles bool
 	)
 	for d.More() {
@@ -594,7 +594,9 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		}
 		switch strings.ToLower(name) {
 		case "protocol":
-			duplicateEnvelope = duplicateEnvelope || seenProtocol
+			if seenProtocol {
+				return errors.New("invalid index: duplicate protocol")
+			}
 			seenProtocol = true
 			var value *int
 			err = d.Decode(&value)
@@ -605,7 +607,9 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 				}
 			}
 		case "storeepoch":
-			duplicateEnvelope = duplicateEnvelope || seenStoreEpoch
+			if seenStoreEpoch {
+				return errors.New("invalid index: duplicate store epoch")
+			}
 			seenStoreEpoch = true
 			var value *string
 			err = d.Decode(&value)
@@ -616,7 +620,9 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 				}
 			}
 		case "reset":
-			duplicateEnvelope = duplicateEnvelope || seenReset
+			if seenReset {
+				return errors.New("invalid index: duplicate reset")
+			}
 			seenReset = true
 			var value *bool
 			err = d.Decode(&value)
@@ -627,11 +633,21 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 				}
 			}
 		case "membershipepoch":
+			if seenMembership {
+				return errors.New("invalid index: duplicate membership epoch")
+			}
+			seenMembership = true
 			err = d.Decode(&out.MembershipEpoch)
 		case "baselinechallenge":
+			if seenChallenge {
+				return errors.New("invalid index: duplicate baseline challenge")
+			}
+			seenChallenge = true
 			err = d.Decode(&out.BaselineChallenge)
 		case "cursor":
-			duplicateEnvelope = duplicateEnvelope || seenCursor
+			if seenCursor {
+				return errors.New("invalid index: duplicate cursor")
+			}
 			seenCursor = true
 			var value *uint64
 			err = d.Decode(&value)
@@ -643,9 +659,15 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 				out.Seq = out.Cursor
 			}
 		case "seq":
+			if seenSeq {
+				return errors.New("invalid index: duplicate seq")
+			}
+			seenSeq = true
 			err = d.Decode(&out.Seq)
 		case "files":
-			duplicateEnvelope = duplicateEnvelope || seenFiles
+			if seenFiles {
+				return errors.New("invalid index: duplicate files")
+			}
 			seenFiles = true
 			out.Files, err = decodeFiles(d)
 			nullFiles = err == nil && out.Files == nil
@@ -675,7 +697,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 	// present once, non-null, and internally consistent. Legacy v2 servers
 	// encoded nil Files as null; that is empty only under this same envelope.
 	completeV2Envelope := seenProtocol && seenStoreEpoch && seenCursor && seenReset && seenFiles &&
-		!duplicateEnvelope && !nullProtocol && !nullStoreEpoch && !nullCursor && !nullReset &&
+		!nullProtocol && !nullStoreEpoch && !nullCursor &&
 		out.Protocol == ProtocolVersion && out.StoreEpoch != ""
 	if out.Reset && !completeV2Envelope {
 		return errors.New("invalid index: incomplete reset envelope")
