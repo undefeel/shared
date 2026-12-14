@@ -56,8 +56,13 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		return "", err
 	}
 
+	receipt, err := f.reserveHistory(ctx, nil, preflight.size)
+	if err != nil {
+		return "", err
+	}
 	releaseStage, err := f.reserveStaging(ctx, preflight.size)
 	if err != nil {
+		f.releaseHistoryReservation(receipt)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", historyError(HistoryUnavailable, "history restore was canceled while reserving staging", err)
 		}
@@ -67,11 +72,16 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	unlock, err := f.lockHistoryRequest(ctx, generation)
 	if err != nil {
 		releaseStage()
+		f.releaseHistoryReservation(receipt)
 		return "", err
 	}
+	settled := false
 	defer func() {
 		unlock()
 		releaseStage()
+		if !settled {
+			f.releaseHistoryReservation(receipt)
+		}
 	}()
 
 	if err = ctx.Err(); err != nil {
@@ -125,9 +135,6 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	}
 	if observation.info.Size() > preflight.size {
 		return "", historyErrorf(HistoryCapacity, "the retained carrier grew after restore admission")
-	}
-	if err = f.checkRestoreFreeFloor(preflight.size); err != nil {
-		return "", err
 	}
 	if err = ctx.Err(); err != nil {
 		return "", historyError(HistoryUnavailable, "history restore was canceled", err)
@@ -258,6 +265,9 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err = f.CheckRead(generation); err != nil {
 			return "", historyReadError(err)
 		}
+		if err = f.revalidateHistoryReservationLocked(ctx, receipt, stageObservation.info.Size()); err != nil {
+			return "", err
+		}
 		if err = f.pendingHistoryIntentLocked(); err != nil {
 			return "", historyError(HistoryUnavailable, "pending recovery blocks restore publish", err)
 		}
@@ -283,6 +293,10 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err = syncHistoryRestoreParents(f, parents); err != nil {
 			return name, historyError(HistoryUnavailable, "restored file is visible but directory durability is uncertain", err)
 		}
+		if err = f.settleHistoryReservationLocked(ctx, receipt, nil); err != nil {
+			return name, historyError(HistoryUnavailable, "restored file is durable but capacity settlement failed", err)
+		}
+		settled = true
 		return name, nil
 	}
 	return "", historyErrorf(HistoryUnavailable, "no collision-free restore name was available")
@@ -684,39 +698,6 @@ func verifyHistoryDirStillActive(f *Folder, expected *os.File) error {
 	}
 	if !os.SameFile(expectedInfo, currentInfo) {
 		return errors.New("history directory identity changed")
-	}
-	return nil
-}
-
-func (f *Folder) checkRestoreFreeFloor(reserved int64) error {
-	if reserved < 0 {
-		return historyErrorf(HistoryCapacity, "invalid restore reservation size")
-	}
-	var stat unix.Statfs_t
-	if err := unix.Fstatfs(int(f.root.root.Fd()), &stat); err != nil {
-		return historyError(HistoryUnavailable, "free space cannot be checked", err)
-	}
-	blockSize := int64(stat.Bsize)
-	availableBlocks := int64(stat.Bavail)
-	totalBlocks := int64(stat.Blocks)
-	if blockSize <= 0 || availableBlocks < 0 || totalBlocks < 0 {
-		return historyErrorf(HistoryUnavailable, "filesystem free-space data is invalid")
-	}
-	maxUint := uint64(^uint64(0))
-	if uint64(availableBlocks) > maxUint/uint64(blockSize) || uint64(totalBlocks) > maxUint/uint64(blockSize) {
-		return historyErrorf(HistoryUnavailable, "filesystem free-space data overflows")
-	}
-	available := uint64(availableBlocks) * uint64(blockSize)
-	total := uint64(totalBlocks) * uint64(blockSize)
-	floor := total / 10
-	if total%10 != 0 {
-		floor++
-	}
-	if reserved <= maxStagedBytes {
-		reserved = maxStagedBytes
-	}
-	if uint64(reserved) > available || available-uint64(reserved) < floor {
-		return historyErrorf(HistoryCapacity, "restore would violate the 10%% free-space floor")
 	}
 	return nil
 }

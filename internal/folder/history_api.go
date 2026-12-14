@@ -412,3 +412,88 @@ func historyPageFixedSize(generation uint64, cursor string) int {
 	return len(`{"generation":`) + len(strconv.FormatUint(generation, 10)) + len(`,"entries":[`) +
 		len(`],"next_cursor":`) + len(strconv.Quote(cursor)) + len(`}`)
 }
+
+// DeleteHistory deletes exactly one current-generation history ID. Confirmation
+// is mandatory. The caller owns no Folder lock; this method acquires
+// scanMu -> saveMu before revalidating root/store/generation and running the
+// accepted deletion intent fence.
+func (f *Folder) DeleteHistory(ctx context.Context, generation uint64, id string, confirm bool) error {
+	if ctx == nil {
+		return historyErrorf(HistoryInvalid, "context is nil")
+	}
+	if !confirm {
+		return historyErrorf(HistoryInvalid, "history deletion requires explicit confirmation")
+	}
+	parsedID, err := parseHistoryID(id)
+	if err != nil {
+		return historyError(HistoryInvalid, "history ID is invalid", err)
+	}
+	unlock, err := f.lockHistoryRequest(ctx, generation)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err = ctx.Err(); err != nil {
+		return historyError(HistoryUnavailable, "history deletion was canceled", err)
+	}
+	dir, err := f.openHistoryDir(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return historyErrorf(HistoryStale, "history ID is no longer available")
+	}
+	if err != nil {
+		return historyError(HistoryUnavailable, "history directory is unavailable", err)
+	}
+	defer dir.Close()
+
+	cache, _, refreshErr := f.refreshHistoryPolicyLocked(ctx, nil)
+	if refreshErr != nil {
+		return historyError(HistoryUnavailable, "history inventory is unavailable before deletion", refreshErr)
+	}
+	if cache == nil {
+		return historyErrorf(HistoryUnavailable, "history inventory is unavailable before deletion")
+	}
+	if _, ok := cache.items[parsedID]; !ok {
+		return historyErrorf(HistoryStale, "history ID is no longer available")
+	}
+
+	manifest, err := f.readHistoryManifest(dir, parsedID)
+	if isHistoryNotExist(err) {
+		return historyError(HistoryStale, "history ID is no longer available", err)
+	}
+	if err != nil {
+		return historyError(HistoryUnavailable, "history manifest is unavailable", err)
+	}
+	if manifest.StoreID != f.store.state.StoreID || manifest.Binding != f.binding ||
+		manifest.ConfirmedGeneration != generation || generation != f.confirmedGeneration {
+		return historyErrorf(HistoryStale, "history ID belongs to another store, root, or generation")
+	}
+	if manifest.State != "retained" && manifest.State != "protected-conflict" {
+		return historyErrorf(HistoryUnavailable, "history entry has an unresolved operation")
+	}
+	if err = ctx.Err(); err != nil {
+		return historyError(HistoryUnavailable, "history deletion was canceled", err)
+	}
+
+	deleteErr := f.deleteHistoryItem(dir, parsedID)
+	var allowedMissing map[historyID]struct{}
+	if deleteErr == nil {
+		allowedMissing = map[historyID]struct{}{parsedID: {}}
+	}
+	_, _, refreshErr = f.refreshHistoryPolicyLocked(ctx, allowedMissing)
+	if refreshErr != nil && !errors.Is(refreshErr, errHistoryDeletePreserved) {
+		return historyError(HistoryUnavailable, "history usage could not be reconciled after deletion", refreshErr)
+	}
+	if deleteErr != nil {
+		if errors.Is(deleteErr, errHistoryDeletePreserved) {
+			return historyError(HistoryUnavailable, "changed carrier was preserved as protected history", deleteErr)
+		}
+		return historyError(HistoryUnavailable, "history deletion did not complete durably", deleteErr)
+	}
+	if refreshErr != nil {
+		return historyError(HistoryUnavailable, "history deletion recovery preserved changed data", refreshErr)
+	}
+	if err = ctx.Err(); err != nil {
+		return historyError(HistoryUnavailable, "history deletion completed but the request was canceled before confirmation", err)
+	}
+	return nil
+}

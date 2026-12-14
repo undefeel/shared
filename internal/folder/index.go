@@ -162,6 +162,7 @@ type Folder struct {
 	applyCoordinator *groupCoordinator
 	downloadMu       sync.Mutex
 	downloadPool     *downloadPool
+	historyPolicy    *historyPolicyState
 	// Lock order: scanMu → saveMu → mu. I/O never holds mu.
 	saveMu            sync.Mutex
 	generation        uint64 // saveMu; attempts, including failed saves
@@ -204,7 +205,7 @@ type persisted struct {
 }
 
 func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
-	f := &Folder{statePath: statePath, persistHooks: newPersistHooks()}
+	f := &Folder{statePath: statePath, persistHooks: newPersistHooks(), historyPolicy: newHistoryPolicyState()}
 	if err := f.completeReset(); err != nil {
 		return nil, err
 	}
