@@ -312,6 +312,7 @@ func (f *Folder) EnableMassProtection() error {
 	f.massTokens = make(map[[32]byte]massRequestMeta)
 	f.massOrder = nil
 	f.mu.Unlock()
+	f.notifyMassScheduler()
 	return nil
 }
 
@@ -884,8 +885,9 @@ func newMassRequestID() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-// MassChangeRequestWake returns a coalescing signal for the daemon. The daemon
-// drains PendingMassChangeRequest to learn the request's direction and owner.
+// MassChangeRequestWake returns the folder's coalescing mass-change signal.
+// It may represent a pending decision request or a changed outbound deadline;
+// the daemon consumer must always re-read both the pending request and deadline.
 // No callback runs under a Folder lock.
 func (f *Folder) MassChangeRequestWake() <-chan struct{} {
 	if f == nil {
@@ -894,6 +896,21 @@ func (f *Folder) MassChangeRequestWake() <-chan struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.massWake
+}
+func (f *Folder) notifyMassScheduler() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	wake := f.massWake
+	f.mu.Unlock()
+	if wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 // PendingMassChangeRequest returns the one current request owner, if any.
@@ -1413,6 +1430,7 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 		f.massRecord = old
 		f.massFault = true
 		f.mu.Unlock()
+		f.notifyMassScheduler()
 		return massChangeError(MassChangeCodePersistence)
 	}
 	wakeDeadline := time.Time{}
@@ -1424,6 +1442,7 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.massFault = false
 	f.outboundDeadline = wakeDeadline
 	f.mu.Unlock()
+	f.notifyMassScheduler()
 	return nil
 }
 

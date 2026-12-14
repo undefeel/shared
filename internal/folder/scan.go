@@ -200,6 +200,7 @@ func (f *Folder) Scan() error { return f.scanWith(f.rootScanIO()) }
 
 // scanWith builds a complete candidate before touching published files or clocks.
 func (f *Folder) scanWith(ioops scanIO) error {
+	defer f.notifyMassScheduler()
 	return f.scanStaged(context.Background(), 0, false, ioops)
 }
 
@@ -832,5 +833,6 @@ func (f *Folder) recordScanResult(err error, scanPath string) {
 
 // ScanGeneration rejects events queued by a canceled watcher generation.
 func (f *Folder) ScanGeneration(ctx context.Context, generation uint64) error {
+	defer f.notifyMassScheduler()
 	return f.scanStaged(ctx, generation, true, f.rootScanIO())
 }
