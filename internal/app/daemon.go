@@ -1049,22 +1049,6 @@ func (d *Daemon) peerMembershipSupersetLocked(target []config.Peer) error {
 	return d.setPeerMembership(peerIDSet(durable, current, peerIDs(target)))
 }
 
-func (d *Daemon) peerMembershipMatchesConfigLocked() bool {
-	_, _, durable := d.folder.PeerACKState()
-	want := peerIDs(d.Config().Peers)
-	sort.Strings(durable)
-	sort.Strings(want)
-	if len(durable) != len(want) {
-		return false
-	}
-	for i := range durable {
-		if durable[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func (d *Daemon) reconcilePeerMembershipLocked() error {
 	return d.setPeerMembership(peerIDs(d.Config().Peers))
 }

@@ -146,16 +146,15 @@ type writeWorkloadResult struct {
 	groups  uint64
 }
 
-// measureWriteWorkload keeps setup outside the operation and verification outside
-// elapsed time; the final persistence snapshot follows verification.
+// measureWriteWorkload excludes setup and verification from both measurements.
 func measureWriteWorkload(t *testing.T, name string, measurement *folder.PersistenceMeasurement, logicalSize int64, operation, verify func()) writeWorkloadResult {
 	t.Helper()
 	beforeBytes, beforeGroups := measurement.Snapshot()
 	started := time.Now()
 	operation()
 	elapsed := time.Since(started)
-	verify()
 	afterBytes, afterGroups := measurement.Snapshot()
+	verify()
 	result := writeWorkloadResult{
 		elapsed: elapsed,
 		size:    logicalSize,
