@@ -48,32 +48,40 @@ func Run(d *app.Daemon, onQuit func()) {
 func Quit() { systray.Quit() }
 
 type menu struct {
-	header          *systray.MenuItem
-	peers           [peerSlots]*systray.MenuItem
-	historyBindings [historyRowSlots]atomic.Pointer[historyRowBinding]
-	rootError       *systray.MenuItem
-	pause           *systray.MenuItem
-	candidates      *systray.MenuItem
-	candSlots       [candidateSlots]*systray.MenuItem
-	candIDs         [candidateSlots]string
-	noCands         *systray.MenuItem
-	lastIcon        iconState
+	header                  *systray.MenuItem
+	peers                   [peerSlots]*systray.MenuItem
+	historyBindings         [historyRowSlots]atomic.Pointer[historyRowBinding]
+	candidateBindings       [candidateSlots]atomic.Pointer[candidateBinding]
+	candidateView           candidateView
+	historyTargetBinding    atomic.Pointer[historyTarget]
+	historyRestoreBinding   atomic.Pointer[historyConfirmation]
+	historyDeleteBinding    atomic.Pointer[historyConfirmation]
+	massProposalBinding     atomic.Pointer[massProposal]
+	massConfirmationBinding atomic.Pointer[massConfirmation]
+	rootError               *systray.MenuItem
+	pause                   *systray.MenuItem
+	candidates              *systray.MenuItem
+	candSlots               [candidateSlots]*systray.MenuItem
+	noCands                 *systray.MenuItem
+	lastIcon                iconState
 
 	history historyMenu
 	mass    massMenu
 
-	online     bool
-	daemonID   string
-	paused     bool
-	busy       bool
-	gate       operationGate
-	activeID   uint64
-	activeKind operationKind
-	activeGen  uint64
-	activeMass *massProposal
-	activePost bool
-	activeStop context.CancelFunc
-	nextOpID   uint64
+	online                bool
+	daemonID              string
+	paused                bool
+	busy                  bool
+	gate                  operationGate
+	activeID              uint64
+	activeKind            operationKind
+	activeGen             uint64
+	activeGenerationKnown bool
+	activeMass            *massProposal
+	activePost            bool
+	activeStop            context.CancelFunc
+	activeHistory         *historyActionIdentity
+	nextOpID              uint64
 }
 
 type historyRow struct {
@@ -169,9 +177,13 @@ const (
 )
 
 type menuEvent struct {
-	kind    menuEventKind
-	slot    int
-	history *historyRowBinding
+	kind             menuEventKind
+	candidate        *candidateBinding
+	history          *historyRowBinding
+	historyTarget    *historyTarget
+	historyConfirm   *historyConfirmation
+	massProposal     *massProposal
+	massConfirmation *massConfirmation
 }
 
 type statusRequest struct{ sequence uint64 }
@@ -222,6 +234,11 @@ type operationResult struct {
 	pauseFailed     bool
 	status          *app.Status
 	refreshedPage   *app.HistoryListResponse
+	historyIdentity *historyActionIdentity
+	daemonID        string
+	generation      uint64
+	generationKnown bool
+	uncertain       bool
 	errorKey        string
 	pairFailed      bool
 }
@@ -279,7 +296,14 @@ func onReady(d *app.Daemon) context.CancelFunc {
 	bindMenuEvent(ctx, m.pause, events, menuEvent{kind: eventPause})
 	bindMenuEvent(ctx, quitItem, events, menuEvent{kind: eventQuit})
 	for i, item := range m.candSlots {
-		bindMenuEvent(ctx, item, events, menuEvent{kind: eventCandidate, slot: i})
+		slot := i
+		bindSnapshotMenuEvent(ctx, item, events, func() (menuEvent, bool) {
+			binding := m.candidateBindings[slot].Load()
+			if binding == nil {
+				return menuEvent{}, false
+			}
+			return menuEvent{kind: eventCandidate, candidate: binding}, true
+		})
 	}
 	bindMenuEvent(ctx, m.history.open, events, menuEvent{kind: eventHistoryOpen})
 	bindMenuEvent(ctx, m.history.previous, events, menuEvent{kind: eventHistoryPrevious})
@@ -287,18 +311,54 @@ func onReady(d *app.Daemon) context.CancelFunc {
 	for i := range m.history.rows {
 		bindHistoryRow(ctx, m.history.rows[i].action, events, &m.historyBindings[i])
 	}
-	bindMenuEvent(ctx, m.history.restoreOrig, events, menuEvent{kind: eventHistoryPrepareOriginal})
-	bindMenuEvent(ctx, m.history.restoreSnap, events, menuEvent{kind: eventHistoryPrepareSnapshot})
-	bindMenuEvent(ctx, m.history.confirmRestore, events, menuEvent{kind: eventHistoryConfirmRestore})
-	bindMenuEvent(ctx, m.history.cancelRestore, events, menuEvent{kind: eventHistoryCancelRestore})
-	bindMenuEvent(ctx, m.history.prepareDelete, events, menuEvent{kind: eventHistoryPrepareDelete})
-	bindMenuEvent(ctx, m.history.confirmDelete, events, menuEvent{kind: eventHistoryConfirmDelete})
-	bindMenuEvent(ctx, m.history.cancelDelete, events, menuEvent{kind: eventHistoryCancelDelete})
-	bindMenuEvent(ctx, m.mass.approve, events, menuEvent{kind: eventMassApprove})
-	bindMenuEvent(ctx, m.mass.decline, events, menuEvent{kind: eventMassDecline})
-	bindMenuEvent(ctx, m.mass.confirmApprove, events, menuEvent{kind: eventMassConfirmApprove})
-	bindMenuEvent(ctx, m.mass.confirmDecline, events, menuEvent{kind: eventMassConfirmDecline})
-	bindMenuEvent(ctx, m.mass.cancel, events, menuEvent{kind: eventMassCancel})
+	bindSnapshotMenuEvent(ctx, m.history.restoreOrig, events, func() (menuEvent, bool) {
+		target := m.historyTargetBinding.Load()
+		return menuEvent{kind: eventHistoryPrepareOriginal, historyTarget: target}, target != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.restoreSnap, events, func() (menuEvent, bool) {
+		target := m.historyTargetBinding.Load()
+		return menuEvent{kind: eventHistoryPrepareSnapshot, historyTarget: target}, target != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.confirmRestore, events, func() (menuEvent, bool) {
+		confirmation := m.historyRestoreBinding.Load()
+		return menuEvent{kind: eventHistoryConfirmRestore, historyConfirm: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.cancelRestore, events, func() (menuEvent, bool) {
+		confirmation := m.historyRestoreBinding.Load()
+		return menuEvent{kind: eventHistoryCancelRestore, historyConfirm: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.prepareDelete, events, func() (menuEvent, bool) {
+		target := m.historyTargetBinding.Load()
+		return menuEvent{kind: eventHistoryPrepareDelete, historyTarget: target}, target != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.confirmDelete, events, func() (menuEvent, bool) {
+		confirmation := m.historyDeleteBinding.Load()
+		return menuEvent{kind: eventHistoryConfirmDelete, historyConfirm: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.history.cancelDelete, events, func() (menuEvent, bool) {
+		confirmation := m.historyDeleteBinding.Load()
+		return menuEvent{kind: eventHistoryCancelDelete, historyConfirm: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.mass.approve, events, func() (menuEvent, bool) {
+		proposal := m.massProposalBinding.Load()
+		return menuEvent{kind: eventMassApprove, massProposal: proposal}, proposal != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.mass.decline, events, func() (menuEvent, bool) {
+		proposal := m.massProposalBinding.Load()
+		return menuEvent{kind: eventMassDecline, massProposal: proposal}, proposal != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.mass.confirmApprove, events, func() (menuEvent, bool) {
+		confirmation := m.massConfirmationBinding.Load()
+		return menuEvent{kind: eventMassConfirmApprove, massConfirmation: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.mass.confirmDecline, events, func() (menuEvent, bool) {
+		confirmation := m.massConfirmationBinding.Load()
+		return menuEvent{kind: eventMassConfirmDecline, massConfirmation: confirmation}, confirmation != nil
+	})
+	bindSnapshotMenuEvent(ctx, m.mass.cancel, events, func() (menuEvent, bool) {
+		confirmation := m.massConfirmationBinding.Load()
+		return menuEvent{kind: eventMassCancel, massConfirmation: confirmation}, confirmation != nil
+	})
 	bindMenuEvent(ctx, m.mass.cancelWait, events, menuEvent{kind: eventMassCancelWait})
 
 	ctl := app.NewCtl(d.Home)
@@ -457,6 +517,30 @@ func bindMenuEvent(ctx context.Context, item *systray.MenuItem, events chan<- me
 	}()
 }
 
+func bindSnapshotMenuEvent(ctx context.Context, item *systray.MenuItem, events chan<- menuEvent, snapshot func() (menuEvent, bool)) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-item.ClickedCh:
+				if !ok {
+					return
+				}
+				event, valid := snapshot()
+				if !valid {
+					continue
+				}
+				select {
+				case events <- event:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+}
+
 func statusWorker(ctx context.Context, d *app.Daemon, ctl *app.Ctl, requests <-chan statusRequest, results chan statusResult) {
 	for {
 		select {
@@ -508,7 +592,10 @@ func operationWorker(ctx context.Context, d *app.Daemon, ctl *app.Ctl, operation
 }
 
 func executeOperation(root context.Context, d *app.Daemon, ctl *app.Ctl, operation trayOperation, messages chan<- operationMessage) operationResult {
-	result := operationResult{id: operation.id, kind: operation.kind, pageRequest: operation.page}
+	result := operationResult{
+		id: operation.id, kind: operation.kind, pageRequest: operation.page,
+		daemonID: operation.daemonID, generation: operation.generation, generationKnown: operation.generationKnown,
+	}
 	switch operation.kind {
 	case operationPair:
 		if err := d.Pair(operation.peerID, "", ""); err != nil {
@@ -537,6 +624,8 @@ func executeOperation(root context.Context, d *app.Daemon, ctl *app.Ctl, operati
 		result.page = page
 		return result
 	case operationHistoryRestore, operationHistoryDelete:
+		identity := historyActionIdentity{DaemonID: operation.daemonID, Generation: operation.target.Generation}
+		result.historyIdentity = &identity
 		status, err := ctl.Status()
 		if err != nil {
 			result.errorKey = controlErrorKey(err)
@@ -546,7 +635,7 @@ func executeOperation(root context.Context, d *app.Daemon, ctl *app.Ctl, operati
 			result.errorKey = "history_stale"
 			return result
 		}
-		if status.ID != operation.daemonID || status.History == nil || status.History.Generation != operation.target.Generation {
+		if !historyActionMatchesStatus(identity, status) {
 			result.errorKey = "history_stale"
 			return result
 		}
@@ -554,22 +643,35 @@ func executeOperation(root context.Context, d *app.Daemon, ctl *app.Ctl, operati
 			restored, err := ctl.HistoryRestore(app.HistoryRestoreRequest{Generation: operation.target.Generation, ID: operation.target.ID, Variant: operation.variant})
 			if err != nil {
 				result.errorKey = controlErrorKey(err)
+				result.uncertain = historyMutationUncertain(err)
 				return result
 			}
 			result.name = restored.Name
 		} else {
 			if _, err := ctl.HistoryDelete(app.HistoryDeleteRequest{Generation: operation.target.Generation, ID: operation.target.ID, Confirm: true}); err != nil {
 				result.errorKey = controlErrorKey(err)
+				result.uncertain = historyMutationUncertain(err)
 				return result
 			}
 			result.name = operation.target.Name
 		}
-		// Reload status and the first bounded page only after durable success.
+		if operation.ctx != nil && operation.ctx.Err() != nil {
+			result.uncertain = true
+			return result
+		}
 		updated, err := ctl.Status()
-		if err == nil {
-			result.status = updated
-			if updated.History != nil {
-				result.refreshedPage, _ = ctl.HistoryList(app.HistoryListRequest{Generation: updated.History.Generation, Limit: historyPageLimit})
+		if err != nil || !statusMatchesDaemon(updated, operation.daemonID) {
+			result.uncertain = true
+			if err != nil {
+				result.errorKey = controlErrorKey(err)
+			}
+			return result
+		}
+		result.status = updated
+		if updated.History != nil {
+			page, pageErr := ctl.HistoryList(app.HistoryListRequest{Generation: updated.History.Generation, Limit: historyPageLimit})
+			if pageErr == nil && page != nil && page.Generation == updated.History.Generation {
+				result.refreshedPage = page
 			}
 		}
 		return result
@@ -580,7 +682,7 @@ func executeOperation(root context.Context, d *app.Daemon, ctl *app.Ctl, operati
 			return result
 		}
 		freshProposal := massProposalFrom(fresh.MassChange)
-		if operation.ctx == nil || operation.ctx.Err() != nil || fresh.ID != operation.daemonID ||
+		if operation.ctx == nil || operation.ctx.Err() != nil || !statusMatchesDaemon(fresh, operation.daemonID) ||
 			(operation.generationKnown && (fresh.History == nil || fresh.History.Generation != operation.generation)) ||
 			freshProposal == nil || !freshProposal.actionable() || !sameMassProposal(&operation.proposal, freshProposal) {
 			result.errorKey = "mass_change_stale"
@@ -733,11 +835,11 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 	case eventPause:
 		m.startOperation(ctx, operations, trayOperation{kind: operationPause, paused: !m.paused})
 	case eventCandidate:
-		if event.slot >= 0 && event.slot < len(m.candIDs) && m.candIDs[event.slot] != "" {
-			m.startOperation(ctx, operations, trayOperation{kind: operationPair, peerID: m.candIDs[event.slot]})
+		if m.candidateView.matches(event.candidate) {
+			m.startOperation(ctx, operations, trayOperation{kind: operationPair, peerID: event.candidate.ID})
 		}
 	case eventHistoryOpen:
-		m.mass.view.cancel()
+		m.mass.view.clearConfirmation()
 		if !m.historyUsable() {
 			m.history.feedbackText = i18n.T("History actions are unavailable until status is refreshed.")
 			m.renderSafety()
@@ -752,7 +854,7 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 		m.setHistoryFeedback(i18n.T("Loading history page…"))
 		m.startOperation(ctx, operations, trayOperation{kind: operationHistoryList, page: request})
 	case eventHistoryPrevious, eventHistoryNext:
-		m.mass.view.cancel()
+		m.mass.view.clearConfirmation()
 		if m.busy {
 			m.setHistoryFeedback(i18n.T("Another operation is in progress."))
 			return
@@ -771,12 +873,12 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 			m.renderSafety()
 		}
 	case eventHistorySelect:
-		m.mass.view.cancel()
+		m.mass.view.clearConfirmation()
 		if event.history != nil && m.history.view.selectTarget(event.history.target) {
 			m.renderSafety()
 		}
 	case eventHistoryPrepareOriginal, eventHistoryPrepareSnapshot:
-		m.mass.view.cancel()
+		m.mass.view.clearConfirmation()
 		if m.busy {
 			m.setHistoryFeedback(i18n.T("Another operation is in progress."))
 			return
@@ -785,42 +887,39 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 		if event.kind == eventHistoryPrepareSnapshot {
 			variant = "snapshot"
 		}
-		if !m.history.view.beginRestore(variant, time.Now()) {
-			m.history.view.cancelConfirmations()
-			m.setHistoryFeedback(i18n.T("Select a current history entry first."))
+		if event.historyTarget == nil || !m.history.view.beginRestore(*event.historyTarget, variant, time.Now()) {
 			return
 		}
 		m.renderSafety()
 	case eventHistoryConfirmRestore:
-		target, variant, ok := m.history.view.confirmRestore(time.Now())
+		target, variant, ok := m.history.view.confirmRestore(event.historyConfirm, time.Now())
 		if !ok || !m.historyUsable() || m.busy {
 			m.setHistoryFeedback(i18n.T("History selection expired; review the entry again."))
 			return
 		}
 		m.startOperation(ctx, operations, trayOperation{kind: operationHistoryRestore, target: target, variant: variant, daemonID: m.daemonID})
 	case eventHistoryCancelRestore:
-		m.history.view.restore = nil
+		m.history.view.cancelRestore(event.historyConfirm)
 		m.renderSafety()
 	case eventHistoryPrepareDelete:
-		m.mass.view.cancel()
+		m.mass.view.clearConfirmation()
 		if m.busy {
 			m.setHistoryFeedback(i18n.T("Another operation is in progress."))
 			return
 		}
-		if !m.history.view.beginDelete(time.Now()) {
-			m.setHistoryFeedback(i18n.T("Select a current history entry first."))
+		if event.historyTarget == nil || !m.history.view.beginDelete(*event.historyTarget, time.Now()) {
 			return
 		}
 		m.renderSafety()
 	case eventHistoryConfirmDelete:
-		target, ok := m.history.view.confirmDelete(time.Now())
+		target, ok := m.history.view.confirmDelete(event.historyConfirm, time.Now())
 		if !ok || !m.historyUsable() || m.busy {
 			m.setHistoryFeedback(i18n.T("History selection expired; review the entry again."))
 			return
 		}
 		m.startOperation(ctx, operations, trayOperation{kind: operationHistoryDelete, target: target, daemonID: m.daemonID})
 	case eventHistoryCancelDelete:
-		m.history.view.deletion = nil
+		m.history.view.cancelDelete(event.historyConfirm)
 		m.renderSafety()
 	case eventMassApprove, eventMassDecline:
 		m.history.view.cancelConfirmations()
@@ -828,7 +927,7 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 		if event.kind == eventMassDecline {
 			decision = "decline"
 		}
-		if m.busy || !m.online || !m.mass.view.beginConfirmation(decision, time.Now()) {
+		if m.busy || !m.online || m.daemonID == "" || !m.mass.view.beginConfirmation(event.massProposal, decision, time.Now()) {
 			m.mass.feedbackText = i18n.T("Only an awaiting decision can be reviewed.")
 			m.renderSafety()
 			return
@@ -839,8 +938,8 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 		if event.kind == eventMassConfirmDecline {
 			decision = "decline"
 		}
-		proposal, ok := m.mass.view.confirm(decision, time.Now())
-		if !ok || !m.online || m.busy {
+		proposal, ok := m.mass.view.confirm(event.massConfirmation, decision, time.Now())
+		if !ok || !m.online || m.daemonID == "" || m.busy {
 			m.mass.feedbackText = i18n.T("Proposal changed or expired; review the current exact set.")
 			m.renderSafety()
 			return
@@ -852,7 +951,7 @@ func (m *menu) handleEvent(ctx context.Context, d *app.Daemon, event menuEvent, 
 		}
 		m.startOperation(ctx, operations, op)
 	case eventMassCancel:
-		m.mass.view.cancel()
+		m.mass.view.cancel(event.massConfirmation)
 		m.renderSafety()
 	case eventMassCancelWait:
 		if m.activeKind == operationMassDecision && m.activeStop != nil {
@@ -885,17 +984,24 @@ func (m *menu) startOperation(ctx context.Context, operations chan<- trayOperati
 	m.activeKind = operation.kind
 	m.activeMass = nil
 	m.activePost = false
+	m.activeHistory = nil
+	m.activeGenerationKnown = false
 	if operation.kind != operationPair {
 		operation.ctx, m.activeStop = context.WithCancel(ctx)
 	}
 	if operation.kind == operationMassDecision {
 		m.activeMass = cloneMassProposal(&operation.proposal)
+		m.activeGen = operation.generation
+		m.activeGenerationKnown = operation.generationKnown
 		m.activeStop()
 		operation.ctx, m.activeStop = context.WithTimeout(ctx, massWaitLimit+10*time.Second)
 	} else if operation.kind == operationHistoryRestore || operation.kind == operationHistoryDelete {
 		m.activeGen = operation.target.Generation
+		m.activeGenerationKnown = true
+		m.activeHistory = &historyActionIdentity{DaemonID: operation.daemonID, Generation: operation.target.Generation}
 	} else if operation.kind == operationHistoryList {
 		m.activeGen = operation.page.Generation
+		m.activeGenerationKnown = true
 	}
 	select {
 	case operations <- operation:
@@ -905,6 +1011,10 @@ func (m *menu) startOperation(ctx context.Context, operations chan<- trayOperati
 		}
 		m.activeStop = nil
 		m.busy = false
+		m.activeID = 0
+		m.activeKind = operationPair
+		m.activeHistory = nil
+		m.activeGenerationKnown = false
 		m.gate.finish(operation.id)
 	}
 	m.renderSafety()
@@ -914,6 +1024,7 @@ func (m *menu) finishOperation(result operationResult, requestStatus func()) {
 	if !m.gate.finish(result.id) {
 		return
 	}
+	historyIdentity := m.activeHistory
 	if m.activeStop != nil {
 		m.activeStop()
 		m.activeStop = nil
@@ -921,6 +1032,8 @@ func (m *menu) finishOperation(result operationResult, requestStatus func()) {
 	m.busy = false
 	m.activeMass = nil
 	m.activePost = false
+	m.activeHistory = nil
+	m.activeGenerationKnown = false
 
 	switch result.kind {
 	case operationPair:
@@ -943,8 +1056,18 @@ func (m *menu) finishOperation(result operationResult, requestStatus func()) {
 			m.setHistoryFeedback(i18n.T("History page loaded: %d entries.", len(result.page.Entries)))
 		}
 	case operationHistoryRestore, operationHistoryDelete:
-		if result.errorKey != "" {
+		if result.uncertain {
+			m.invalidateSafety()
+			m.history.feedbackText = i18n.T("History result uncertain; may be sent. Verify before retrying.")
+			requestStatus()
+		} else if result.errorKey != "" {
 			m.setHistoryFeedback(i18n.T("History action failed: %s", i18n.T(result.errorKey)))
+		} else if historyIdentity == nil || result.historyIdentity == nil || *historyIdentity != *result.historyIdentity ||
+			historyActionResultStale(*historyIdentity, m.daemonID, m.online, m.history.generationKnown, m.history.view.generation) ||
+			result.status == nil || !statusMatchesDaemon(result.status, historyIdentity.DaemonID) {
+			m.invalidateSafety()
+			m.history.feedbackText = i18n.T("History result uncertain; may be sent. Verify before retrying.")
+			requestStatus()
 		} else {
 			var successFeedback string
 			if result.kind == operationHistoryRestore {
@@ -952,28 +1075,28 @@ func (m *menu) finishOperation(result operationResult, requestStatus func()) {
 			} else {
 				successFeedback = i18n.T("Deleted both retained versions for %s; an open descriptor can still write late changes.", strconv.Quote(sanitizeMenuText(result.name, 4096)))
 			}
-			if result.status != nil {
-				generation := uint64(0)
-				if result.status.History != nil {
-					generation = result.status.History.Generation
+			generation := uint64(0)
+			if result.status.History != nil {
+				generation = result.status.History.Generation
+			}
+			m.history.view.reset(generation)
+			m.clearHistoryBindings()
+			m.applySafetyStatus(*result.status)
+			if result.status.History != nil && result.refreshedPage != nil {
+				request := m.history.view.beginFirstPage()
+				if m.history.view.applyPage(request, result.refreshedPage) {
+					m.publishHistoryBindings()
 				}
-				m.history.view.reset(generation)
-				m.clearHistoryBindings()
-				m.applySafetyStatus(*result.status)
-				if result.status.History != nil && result.refreshedPage != nil {
-					request := m.history.view.beginFirstPage()
-					if m.history.view.applyPage(request, result.refreshedPage) {
-						m.publishHistoryBindings()
-					}
-				}
-			} else {
-				m.applyUnavailable(app.Status{ID: m.daemonID}, "control_unresponsive")
 			}
 			m.history.feedbackText = successFeedback
 			requestStatus()
 		}
 	case operationMassDecision:
-		if result.decisionSuccess {
+		if !m.online || result.daemonID == "" || m.daemonID != result.daemonID ||
+			(result.generationKnown && (!m.history.generationKnown || m.history.view.generation != result.generation)) {
+			m.mass.feedbackText = i18n.T("Decision outcome is unknown; no retry was sent.")
+			requestStatus()
+		} else if result.decisionSuccess {
 			if result.decisionState == "approved" {
 				m.mass.feedbackText = i18n.T("Exact mass-change set approved on this device.")
 			} else {
@@ -996,8 +1119,9 @@ func (m *menu) applyUnavailable(local app.Status, errorKey string) {
 	oldID := m.daemonID
 	m.online = false
 	m.daemonID = local.ID
+	historyActionInvalidated := false
 	if wasOnline || (oldID != "" && oldID != local.ID) {
-		m.invalidateSafety()
+		historyActionInvalidated = m.invalidateSafety()
 	}
 	m.history.status = nil
 	m.history.generationKnown = false
@@ -1006,27 +1130,42 @@ func (m *menu) applyUnavailable(local app.Status, errorKey string) {
 	if errorKey == "" {
 		errorKey = "control_unresponsive"
 	}
-	m.history.feedbackText = i18n.T("Safety controls unavailable: %s", i18n.T(errorKey))
+	if historyActionInvalidated {
+		m.history.feedbackText = i18n.T("History result uncertain; may be sent. Verify before retrying.")
+	} else {
+		m.history.feedbackText = i18n.T("Safety controls unavailable: %s", i18n.T(errorKey))
+	}
 	m.mass.feedbackText = i18n.T("Safety controls unavailable: %s", i18n.T(errorKey))
 	m.renderSafety()
 }
 
 func (m *menu) applySafetyStatus(status app.Status) {
-	oldOnline, oldID := m.online, m.daemonID
-	m.online = status.Running
-	m.daemonID = status.ID
-	if !m.online {
+	if !status.Running {
 		m.applyUnavailable(status, "control_not_running")
 		return
 	}
-	if (oldOnline && oldID != status.ID) || (oldOnline != m.online) {
-		m.invalidateSafety()
+	oldOnline, oldID := m.online, m.daemonID
+	if m.activeKind == operationMassDecision && m.activeStop != nil &&
+		massWatchInvalidated(historyActionIdentity{DaemonID: oldID, Generation: m.activeGen}, &status, m.activeGenerationKnown, m.activeGen) {
+		m.activeStop()
 	}
+	historyActionInvalidated := false
+	if (oldOnline && oldID != status.ID) || !oldOnline {
+		historyActionInvalidated = m.invalidateSafety()
+	} else if m.activeHistory != nil && !historyActionMatchesStatus(*m.activeHistory, &status) {
+		historyActionInvalidated = m.invalidateActiveHistoryAction()
+	}
+	m.online = true
+	m.daemonID = status.ID
 	if m.history.generationKnown && status.History != nil && m.history.view.generation != status.History.Generation {
 		m.history.view.reset(status.History.Generation)
 		m.clearHistoryBindings()
-		m.mass.view.cancel()
-		m.history.feedbackText = i18n.T("History generation changed; review the page again.")
+		m.mass.view.clearConfirmation()
+		if historyActionInvalidated {
+			m.history.feedbackText = i18n.T("History result uncertain; may be sent. Verify before retrying.")
+		} else {
+			m.history.feedbackText = i18n.T("History generation changed; review the page again.")
+		}
 		if (m.activeKind == operationMassDecision || m.activeKind == operationHistoryList) && m.activeStop != nil {
 			m.activeStop()
 		}
@@ -1049,22 +1188,17 @@ func (m *menu) applySafetyStatus(status app.Status) {
 		(!m.history.generationKnown || m.activeGen != m.history.view.generation) {
 		m.activeStop()
 	}
-	oldProposal := cloneMassProposal(m.mass.view.proposal)
 	newProposal := massProposalFrom(status.MassChange)
 	m.mass.view.replace(newProposal)
-	if m.activeKind == operationMassDecision && m.activeStop != nil {
-		if !sameMassCandidate(m.activeMass, newProposal) ||
-			(newProposal != nil && newProposal.State == "awaiting_decision" && m.activeMass != nil && newProposal.Token != m.activeMass.Token) {
-			m.activeStop()
-		} else if !m.activePost && !sameMassProposal(oldProposal, newProposal) &&
-			(newProposal == nil || newProposal.State == "awaiting_decision") {
-			m.activeStop()
-		}
+	if m.activeKind == operationMassDecision && m.activeStop != nil &&
+		massWatchCancelledByProposal(m.activeMass, newProposal, m.activePost) {
+		m.activeStop()
 	}
 	m.renderSafety()
 }
 
-func (m *menu) invalidateSafety() {
+func (m *menu) invalidateSafety() bool {
+	historyActionInvalidated := m.invalidateActiveHistoryAction()
 	m.history.view.reset(0)
 	m.clearHistoryBindings()
 	m.history.status = nil
@@ -1072,14 +1206,42 @@ func (m *menu) invalidateSafety() {
 	m.mass.view.replace(nil)
 	m.history.feedbackText = ""
 	m.mass.feedbackText = ""
+	if historyActionInvalidated {
+		m.history.feedbackText = i18n.T("History result uncertain; may be sent. Verify before retrying.")
+	}
 	if m.activeKind == operationMassDecision && m.activeStop != nil {
 		m.activeStop()
 	}
+	return historyActionInvalidated
+}
+
+func (m *menu) invalidateActiveHistoryAction() bool {
+	if m.activeHistory == nil || (m.activeKind != operationHistoryRestore && m.activeKind != operationHistoryDelete) {
+		return false
+	}
+	if m.activeStop != nil {
+		m.activeStop()
+		m.activeStop = nil
+	}
+	m.gate.finish(m.activeID)
+	m.activeID = 0
+	m.activeKind = operationPair
+	m.activeMass = nil
+	m.activePost = false
+	m.activeGenerationKnown = false
+	m.activeHistory = nil
+	m.busy = false
+	return true
 }
 
 func (m *menu) clearHistoryBindings() {
 	for i := range m.historyBindings {
 		m.historyBindings[i].Store(nil)
+	}
+}
+func (m *menu) clearCandidateBindings() {
+	for i := range m.candidateBindings {
+		m.candidateBindings[i].Store(nil)
 	}
 }
 
@@ -1096,7 +1258,7 @@ func (m *menu) publishHistoryBindings() {
 }
 
 func (m *menu) historyUsable() bool {
-	return m.history.generationKnown && historyActionsAvailable(m.online, m.history.status)
+	return m.daemonID != "" && m.history.generationKnown && historyActionsAvailable(m.online, m.history.status)
 }
 
 func (m *menu) setHistoryFeedback(text string) {
@@ -1111,6 +1273,9 @@ func (m *menu) renderSafety() {
 
 func (m *menu) renderHistory() {
 	h := &m.history
+	m.historyTargetBinding.Store(nil)
+	m.historyRestoreBinding.Store(nil)
+	m.historyDeleteBinding.Store(nil)
 	if !m.online {
 		h.usage.SetTitle(i18n.T("History unavailable while the daemon is offline."))
 	} else if h.status == nil {
@@ -1215,10 +1380,18 @@ func (m *menu) renderHistory() {
 		setMenuEnabled(h.confirmDelete, !m.busy && m.historyUsable())
 		setMenuEnabled(h.cancelDelete, !m.busy)
 	}
+	if selected, ok := h.view.currentSelection(); ok {
+		copy := selected
+		m.historyTargetBinding.Store(&copy)
+	}
+	m.historyRestoreBinding.Store(h.view.restore)
+	m.historyDeleteBinding.Store(h.view.deletion)
 }
 
 func (m *menu) renderMass() {
 	v := &m.mass
+	m.massProposalBinding.Store(nil)
+	m.massConfirmationBinding.Store(nil)
 	proposal := v.view.proposal
 	if !m.online {
 		v.status.SetTitle(i18n.T("Mass-change status unavailable while the daemon is offline."))
@@ -1244,7 +1417,6 @@ func (m *menu) renderMass() {
 		setMenuVisibleEnabled(v.approve, false, false)
 		setMenuVisibleEnabled(v.decline, false, false)
 		v.prompt.Hide()
-		v.cancelWait.Hide()
 	} else {
 		peerLabel := i18n.T("This device")
 		if proposal.Direction == "inbound" {
@@ -1262,8 +1434,8 @@ func (m *menu) renderMass() {
 		v.replacements.Show()
 		v.baseline.SetTitle(i18n.T("Baseline: %d files", proposal.BaselineFiles))
 		v.baseline.Show()
-		renderExamples(v.deleteHeader, v.deleteExamples[:], proposal.DeleteExamples, proposal.Token)
-		renderExamples(v.replaceHeader, v.replaceExamples[:], proposal.ReplaceExamples, proposal.Token)
+		renderExamples(v.deleteHeader, v.deleteExamples[:], proposal.DeleteExamples, proposal.Token, "Delete examples:")
+		renderExamples(v.replaceHeader, v.replaceExamples[:], proposal.ReplaceExamples, proposal.Token, "Replacement examples:")
 		reason := sanitizeProposalText(proposal.Reason, proposal.Token, 180)
 		if proposal.ReasonCode != "" {
 			reason = i18n.T("%s: %s", i18n.T(proposal.ReasonCode), reason)
@@ -1271,7 +1443,7 @@ func (m *menu) renderMass() {
 		v.reason.SetTitle(sanitizeMenuText(i18n.T("Reason: %s", reason), 180))
 		v.reason.SetTooltip(sanitizeProposalText(proposal.Reason, proposal.Token, 2048))
 		v.reason.Show()
-		canDecide := massActionsAvailable(m.online, proposal) && !m.busy
+		canDecide := m.daemonID != "" && massActionsAvailable(m.online, proposal) && !m.busy
 		setMenuVisibleEnabled(v.approve, canDecide, canDecide)
 		setMenuVisibleEnabled(v.decline, canDecide, canDecide)
 		if v.view.confirmation == nil {
@@ -1295,12 +1467,12 @@ func (m *menu) renderMass() {
 			setMenuEnabled(v.confirmDecline, !m.busy && confirmation.Decision == "decline")
 			setMenuEnabled(v.cancel, !m.busy)
 		}
-		if m.activeKind == operationMassDecision && m.busy {
-			v.cancelWait.Show()
-			setMenuEnabled(v.cancelWait, true)
-		} else {
-			v.cancelWait.Hide()
-		}
+	}
+	if m.activeKind == operationMassDecision && m.busy {
+		v.cancelWait.Show()
+		setMenuEnabled(v.cancelWait, true)
+	} else {
+		v.cancelWait.Hide()
 	}
 	if v.feedbackText == "" {
 		v.feedback.Hide()
@@ -1309,11 +1481,13 @@ func (m *menu) renderMass() {
 		v.feedback.SetTooltip(sanitizeMenuText(v.feedbackText, 2048))
 		v.feedback.Show()
 	}
+	m.massProposalBinding.Store(v.view.proposal)
+	m.massConfirmationBinding.Store(v.view.confirmation)
 }
 
-func renderExamples(header *systray.MenuItem, slots []*systray.MenuItem, examples []string, token string) {
+func renderExamples(header *systray.MenuItem, slots []*systray.MenuItem, examples []string, token string, category string) {
+	header.SetTitle(i18n.T(examplesHeaderKey(category, len(examples))))
 	if len(examples) == 0 {
-		header.SetTitle(i18n.T("Examples unavailable"))
 		header.Show()
 		for _, item := range slots {
 			item.Hide()
@@ -1400,6 +1574,12 @@ func (m *menu) refreshBase(st app.Status) {
 		item.SetTitle(sanitizeMenuText(title, 140))
 		item.Show()
 	}
+	candidateIDs := make([]string, len(st.Candidates))
+	for i, candidate := range st.Candidates {
+		candidateIDs[i] = candidate.ID
+	}
+	m.candidateView.replace(candidateIDs)
+	m.clearCandidateBindings()
 	if len(st.Candidates) == 0 {
 		m.noCands.Show()
 	} else {
@@ -1407,7 +1587,6 @@ func (m *menu) refreshBase(st app.Status) {
 	}
 	for i, item := range m.candSlots {
 		if i >= len(st.Candidates) {
-			m.candIDs[i] = ""
 			item.Hide()
 			continue
 		}
@@ -1416,10 +1595,10 @@ func (m *menu) refreshBase(st app.Status) {
 		if name == "" {
 			name = i18n.T("incoming connection")
 		}
-		m.candIDs[i] = candidate.ID
 		item.SetTitle(fmt.Sprintf("%s (%s)", name, identity.Pretty(candidate.ID)[:9]))
 		item.SetTooltip(i18n.T("Compare this ID with the one shown on that device: %s", identity.Pretty(candidate.ID)))
 		item.Show()
+		m.candidateBindings[i].Store(m.candidateView.binding(i))
 	}
 }
 

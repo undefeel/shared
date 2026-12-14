@@ -225,6 +225,7 @@ var ru = map[string]string{
 	"History request failed: %s":                                                       "Не удалось получить историю: %s",
 	"History selection expired; review the entry again.":                               "Выбор устарел; снова проверьте запись.",
 	"History generation changed; review the page again.":                               "Поколение истории изменилось; снова проверьте страницу.",
+	"History result uncertain; may be sent. Verify before retrying.":                   "Результат действия с историей неизвестен: запрос мог быть отправлен. Проверьте историю перед повтором.",
 	"History is blocked: %s — %s":                                                      "История заблокирована: %s — %s",
 	"History is not exposed by this daemon.":                                           "Этот демон не предоставляет историю.",
 	"History list is loaded only when requested; daemon status uses a cached summary.": "Список истории загружается только по запросу; демон хранит кэшированную сводку.",

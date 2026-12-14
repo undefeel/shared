@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -39,6 +40,71 @@ func (g *operationGate) finish(id uint64) bool {
 func historyActionsAvailable(online bool, status *app.HistoryStatus) bool {
 	return online && status != nil
 }
+func statusMatchesDaemon(status *app.Status, expectedID string) bool {
+	return status != nil && expectedID != "" && status.Running && status.ID != "" && status.ID == expectedID
+}
+
+type historyActionIdentity struct {
+	DaemonID   string
+	Generation uint64
+}
+
+func historyActionMatchesStatus(identity historyActionIdentity, status *app.Status) bool {
+	return statusMatchesDaemon(status, identity.DaemonID) &&
+		status.History != nil && status.History.Generation == identity.Generation
+}
+func historyMutationUncertain(err error) bool {
+	if err == nil || errors.Is(err, app.ErrNotRunning) {
+		return false
+	}
+	if errors.Is(err, app.ErrUnresponsive) {
+		return true
+	}
+	var controlErr *app.ControlError
+	if errors.As(err, &controlErr) {
+		return controlErr.StatusCode >= 500 || (controlErr.StatusCode >= 200 && controlErr.StatusCode < 300) ||
+			controlErr.Code == "control_invalid_response" || controlErr.Code == "control_http_error"
+	}
+	return true
+}
+
+type candidateBinding struct {
+	ID     string
+	Serial uint64
+}
+
+type candidateView struct {
+	serial uint64
+	ids    []string
+}
+
+func (v *candidateView) replace(ids []string) bool {
+	if sameStrings(v.ids, ids) {
+		return false
+	}
+	v.serial++
+	v.ids = append(v.ids[:0], ids...)
+	return true
+}
+
+func (v *candidateView) binding(slot int) *candidateBinding {
+	if slot < 0 || slot >= len(v.ids) || v.ids[slot] == "" {
+		return nil
+	}
+	return &candidateBinding{ID: v.ids[slot], Serial: v.serial}
+}
+
+func (v *candidateView) matches(binding *candidateBinding) bool {
+	if binding == nil || binding.ID == "" || binding.Serial != v.serial {
+		return false
+	}
+	for _, id := range v.ids {
+		if id == binding.ID {
+			return true
+		}
+	}
+	return false
+}
 
 func massActionsAvailable(online bool, proposal *massProposal) bool {
 	return online && proposal != nil && proposal.actionable()
@@ -66,24 +132,26 @@ type historyPageRequest struct {
 }
 
 type historyConfirmation struct {
+	Serial  uint64
 	Target  historyTarget
 	Variant string
 	Expires time.Time
 }
 
 type historyView struct {
-	generation uint64
-	serial     uint64
-	pageNumber uint64
-	cursor     string
-	previous   []string
-	next       string
-	entries    []app.HistoryEntry
-	loading    bool
-	loaded     bool
-	selected   *historyTarget
-	restore    *historyConfirmation
-	deletion   *historyConfirmation
+	generation             uint64
+	serial                 uint64
+	pageNumber             uint64
+	cursor                 string
+	previous               []string
+	next                   string
+	entries                []app.HistoryEntry
+	loading                bool
+	loaded                 bool
+	selected               *historyTarget
+	restore                *historyConfirmation
+	deletion               *historyConfirmation
+	nextConfirmationSerial uint64
 }
 
 func (h *historyView) reset(generation uint64) {
@@ -218,49 +286,76 @@ func (h *historyView) currentSelection() (historyTarget, bool) {
 	return historyTarget{}, false
 }
 
-func (h *historyView) beginRestore(variant string, now time.Time) bool {
-	target, ok := h.currentSelection()
-	if !ok || (variant != "original" && variant != "snapshot") || (variant == "snapshot" && (!target.Changed || !target.HasSnapshot)) {
-		return false
-	}
-	h.restore = &historyConfirmation{Target: target, Variant: variant, Expires: now.Add(confirmationLifetime)}
-	return true
-}
-
-func (h *historyView) confirmRestore(now time.Time) (historyTarget, string, bool) {
-	confirmation := h.restore
-	h.restore = nil
-	if confirmation == nil || !now.Before(confirmation.Expires) {
-		return historyTarget{}, "", false
-	}
+func (h *historyView) beginRestore(target historyTarget, variant string, now time.Time) bool {
 	selected, ok := h.currentSelection()
-	if !ok || !sameHistoryTarget(confirmation.Target, selected) {
-		return historyTarget{}, "", false
-	}
-	return confirmation.Target, confirmation.Variant, true
-}
-
-func (h *historyView) beginDelete(now time.Time) bool {
-	target, ok := h.currentSelection()
-	if !ok {
+	if !ok || !sameHistoryTarget(target, selected) ||
+		(variant != "original" && variant != "snapshot") ||
+		(variant == "snapshot" && (!target.Changed || !target.HasSnapshot)) {
 		return false
 	}
-	h.restore = nil
-	h.deletion = &historyConfirmation{Target: target, Expires: now.Add(confirmationLifetime)}
-	return true
-}
-
-func (h *historyView) confirmDelete(now time.Time) (historyTarget, bool) {
-	confirmation := h.deletion
 	h.deletion = nil
-	if confirmation == nil || !now.Before(confirmation.Expires) {
+	h.restore = nil
+	h.nextConfirmationSerial++
+	h.restore = &historyConfirmation{Serial: h.nextConfirmationSerial, Target: target, Variant: variant, Expires: now.Add(confirmationLifetime)}
+	return true
+}
+
+func (h *historyView) confirmRestore(expected *historyConfirmation, now time.Time) (historyTarget, string, bool) {
+	if expected == nil || h.restore != expected || h.restore.Serial != expected.Serial {
+		return historyTarget{}, "", false
+	}
+	h.restore = nil
+	if !now.Before(expected.Expires) {
+		return historyTarget{}, "", false
+	}
+	selected, ok := h.currentSelection()
+	if !ok || !sameHistoryTarget(expected.Target, selected) {
+		return historyTarget{}, "", false
+	}
+	return expected.Target, expected.Variant, true
+}
+
+func (h *historyView) beginDelete(target historyTarget, now time.Time) bool {
+	selected, ok := h.currentSelection()
+	if !ok || !sameHistoryTarget(target, selected) {
+		return false
+	}
+	h.restore = nil
+	h.deletion = nil
+	h.nextConfirmationSerial++
+	h.deletion = &historyConfirmation{Serial: h.nextConfirmationSerial, Target: target, Expires: now.Add(confirmationLifetime)}
+	return true
+}
+
+func (h *historyView) confirmDelete(expected *historyConfirmation, now time.Time) (historyTarget, bool) {
+	if expected == nil || h.deletion != expected || h.deletion.Serial != expected.Serial {
+		return historyTarget{}, false
+	}
+	h.deletion = nil
+	if !now.Before(expected.Expires) {
 		return historyTarget{}, false
 	}
 	selected, ok := h.currentSelection()
-	if !ok || !sameHistoryTarget(confirmation.Target, selected) {
+	if !ok || !sameHistoryTarget(expected.Target, selected) {
 		return historyTarget{}, false
 	}
-	return confirmation.Target, true
+	return expected.Target, true
+}
+
+func (h *historyView) cancelRestore(expected *historyConfirmation) bool {
+	if expected == nil || h.restore != expected {
+		return false
+	}
+	h.restore = nil
+	return true
+}
+
+func (h *historyView) cancelDelete(expected *historyConfirmation) bool {
+	if expected == nil || h.deletion != expected {
+		return false
+	}
+	h.deletion = nil
+	return true
 }
 
 func (h *historyView) cancelConfirmations() {
@@ -301,14 +396,16 @@ type massProposal struct {
 }
 
 type massConfirmation struct {
+	Serial   uint64
 	Proposal massProposal
 	Decision string
 	Expires  time.Time
 }
 
 type massView struct {
-	proposal     *massProposal
-	confirmation *massConfirmation
+	proposal               *massProposal
+	confirmation           *massConfirmation
+	nextConfirmationSerial uint64
 }
 
 func massProposalFrom(status *folder.MassChangeStatus) *massProposal {
@@ -337,25 +434,41 @@ func (m *massView) replace(proposal *massProposal) bool {
 	return true
 }
 
-func (m *massView) beginConfirmation(decision string, now time.Time) bool {
-	if m.proposal == nil || !m.proposal.actionable() || (decision != "approve" && decision != "decline") {
+func (m *massView) beginConfirmation(expected *massProposal, decision string, now time.Time) bool {
+	if expected == nil || m.proposal != expected || !expected.actionable() ||
+		(decision != "approve" && decision != "decline") {
 		return false
 	}
-	m.confirmation = &massConfirmation{Proposal: *cloneMassProposal(m.proposal), Decision: decision, Expires: now.Add(confirmationLifetime)}
+	m.nextConfirmationSerial++
+	m.confirmation = &massConfirmation{
+		Serial: m.nextConfirmationSerial, Proposal: *cloneMassProposal(expected),
+		Decision: decision, Expires: now.Add(confirmationLifetime),
+	}
 	return true
 }
 
-func (m *massView) confirm(decision string, now time.Time) (massProposal, bool) {
-	confirmation := m.confirmation
-	m.confirmation = nil
-	if confirmation == nil || confirmation.Decision != decision || !now.Before(confirmation.Expires) ||
-		m.proposal == nil || !m.proposal.actionable() || !sameMassProposal(&confirmation.Proposal, m.proposal) {
+func (m *massView) confirm(expected *massConfirmation, decision string, now time.Time) (massProposal, bool) {
+	if expected == nil || m.confirmation != expected || m.confirmation.Serial != expected.Serial || expected.Decision != decision {
 		return massProposal{}, false
 	}
-	return confirmation.Proposal, true
+	m.confirmation = nil
+	if !now.Before(expected.Expires) ||
+		m.proposal == nil || !m.proposal.actionable() || !sameMassProposal(&expected.Proposal, m.proposal) {
+		return massProposal{}, false
+	}
+	return expected.Proposal, true
 }
 
-func (m *massView) cancel() { m.confirmation = nil }
+func (m *massView) cancel(expected *massConfirmation) bool {
+	if expected == nil || m.confirmation != expected {
+		return false
+	}
+	m.confirmation = nil
+	return true
+}
+func (m *massView) clearConfirmation() {
+	m.confirmation = nil
+}
 
 func (m *massView) expire(now time.Time) bool {
 	if m.confirmation != nil && !now.Before(m.confirmation.Expires) {
@@ -392,6 +505,33 @@ func sameMassCandidate(a, b *massProposal) bool {
 	return a.Direction == b.Direction && a.PeerID == b.PeerID && a.PeerName == b.PeerName &&
 		a.DeleteCount == b.DeleteCount && a.ReplaceCount == b.ReplaceCount && a.BaselineFiles == b.BaselineFiles &&
 		sameStrings(a.DeleteExamples, b.DeleteExamples) && sameStrings(a.ReplaceExamples, b.ReplaceExamples)
+}
+
+func massWatchCancelledByProposal(active, next *massProposal, accepted bool) bool {
+	if next == nil {
+		return false
+	}
+	if !sameMassCandidate(active, next) ||
+		(next.State == "awaiting_decision" && active != nil && next.Token != active.Token) {
+		return true
+	}
+	return !accepted && next.State == "awaiting_decision" && !sameMassProposal(active, next)
+}
+func historyActionResultStale(identity historyActionIdentity, currentDaemonID string, online, generationKnown bool, generation uint64) bool {
+	return !online || currentDaemonID != identity.DaemonID || identity.DaemonID == "" ||
+		!generationKnown || generation != identity.Generation
+}
+
+func massWatchInvalidated(identity historyActionIdentity, status *app.Status, generationKnown bool, generation uint64) bool {
+	return !statusMatchesDaemon(status, identity.DaemonID) ||
+		(generationKnown && (status.History == nil || status.History.Generation != generation))
+}
+
+func examplesHeaderKey(category string, count int) string {
+	if count == 0 {
+		return "Examples unavailable"
+	}
+	return category
 }
 
 func sameStrings(a, b []string) bool {
