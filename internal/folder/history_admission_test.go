@@ -446,3 +446,207 @@ func TestHistoryPhysicalOnlyReservationSerializesWithGenerationChange(t *testing
 		<-release
 		return historyPolicyVolume{available: 1 << 40, total: 2 << 40, floor: 1 << 39}, nil
 	}
+
+	fixture.f.saveMu.Lock()
+	oldKey, err := fixture.f.historyPolicyKeyLocked()
+	fixture.f.saveMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBudget, _ := policy.forKey(oldKey)
+	type reservationResult struct {
+		receipt *historyReservationReceipt
+		err     error
+	}
+	reserved := make(chan reservationResult, 1)
+	go func() {
+		receipt, err := fixture.f.reserveHistory(context.Background(), nil, 10)
+		reserved <- reservationResult{receipt: receipt, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("physical-only admission did not reach volume preflight")
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	type updateResult struct {
+		budget *historyBudget
+		err    error
+	}
+	updated := make(chan updateResult, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		fixture.f.scanMu.Lock()
+		fixture.f.saveMu.Lock()
+		fixture.f.mu.Lock()
+		fixture.f.confirmedGeneration++
+		fixture.f.mu.Unlock()
+		newKey, keyErr := fixture.f.historyPolicyKeyLocked()
+		var budget *historyBudget
+		if keyErr == nil {
+			budget, _ = policy.forKey(newKey)
+		}
+		fixture.f.saveMu.Unlock()
+		fixture.f.scanMu.Unlock()
+		updated <- updateResult{budget: budget, err: keyErr}
+	}()
+	<-started
+	select {
+	case got := <-updated:
+		t.Fatalf("generation changed during physical-only reservation: %v", got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	gotReservation := <-reserved
+	if gotReservation.err != nil {
+		t.Fatal(gotReservation.err)
+	}
+	defer fixture.f.releaseHistoryReservation(gotReservation.receipt)
+	gotUpdate := <-updated
+	if gotUpdate.err != nil {
+		t.Fatal(gotUpdate.err)
+	}
+	fixture.f.saveMu.Lock()
+	currentKey, err := fixture.f.historyPolicyKeyLocked()
+	fixture.f.saveMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentBudget, _ := policy.forKey(currentKey)
+	if gotUpdate.budget != currentBudget {
+		t.Fatal("physical-only admission restored a stale budget lifetime after generation change")
+	}
+	if gotReservation.receipt.reservation.budget != oldBudget ||
+		gotReservation.receipt.reservation.budget == currentBudget {
+		t.Fatal("reservation was not isolated to its original budget lifetime")
+	}
+}
+
+func TestHistoryPhysicalOnlyStreamsAllowConcurrentFetchAndStoreUpdate(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	setHistoryPolicyVolume(fixture.f, 1<<40, 2<<40)
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	type applyResult struct {
+		name            string
+		applied, failed int
+	}
+	results := make(chan applyResult, 2)
+	for _, name := range []string{"new-a", "new-b"} {
+		name := name
+		remote := incoming("new", Vector{"peer": 1}, time.Unix(200, 0).UnixNano())
+		remote.Name = name
+		go func() {
+			applied, failed := fixture.f.ApplyRemoteResults(context.Background(), "peer", []FileInfo{remote},
+				func(_ context.Context, _ FileInfo, w io.Writer) error {
+					entered <- name
+					<-release
+					_, err := w.Write([]byte("new"))
+					return err
+				}, nil, nil)
+			results <- applyResult{name: name, applied: applied, failed: failed}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("eligible physical-only streams did not overlap in fetch")
+		}
+	}
+
+	storeUpdated := make(chan error, 1)
+	go func() { storeUpdated <- fixture.f.SetPeers([]string{"peer"}) }()
+	select {
+	case err := <-storeUpdated:
+		if err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("store update waited behind an active network fetch")
+	}
+	close(release)
+	for range 2 {
+		select {
+		case got := <-results:
+			if got.applied != 1 || got.failed != 0 {
+				t.Fatalf("%s apply = %d/%d", got.name, got.applied, got.failed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("physical-only apply did not finish")
+		}
+	}
+}
+
+func TestHistoryStageRejectsReservationAfterPreG1GenerationChange(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	setHistoryPolicyVolume(fixture.f, 1<<40, 2<<40)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var clockOnce atomic.Bool
+	fixture.f.SetPersistenceProbe(PersistenceProbe{ClockNow: func() time.Time {
+		if clockOnce.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+		return time.Unix(400, 0)
+	}})
+
+	type applyResult struct {
+		applied, failed int
+		err             error
+	}
+	result := make(chan applyResult, 1)
+	go func() {
+		var outcomeErr error
+		applied, failed := fixture.f.ApplyRemoteResults(context.Background(), "peer", []FileInfo{fixture.remote},
+			bodyFetch("new"), nil, func(_ FileInfo, err error) { outcomeErr = err })
+		result <- applyResult{applied: applied, failed: failed, err: outcomeErr}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("history staging did not reach the pre-G1 clock barrier")
+	}
+	fixture.f.scanMu.Lock()
+	fixture.f.saveMu.Lock()
+	fixture.f.mu.Lock()
+	fixture.f.confirmedGeneration++
+	fixture.f.mu.Unlock()
+	fixture.f.saveMu.Unlock()
+	fixture.f.scanMu.Unlock()
+	close(release)
+
+	select {
+	case got := <-result:
+		if got.applied != 0 || got.failed != 1 {
+			t.Fatalf("apply after generation change = %d/%d, want 0/1", got.applied, got.failed)
+		}
+		var historyErr *HistoryOperationError
+		if !errors.As(got.err, &historyErr) || historyErr.Code != HistoryStale {
+			t.Fatalf("pre-G1 generation outcome = %v, want typed %s", got.err, HistoryStale)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale staged apply did not finish")
+	}
+	body, err := os.ReadFile(filepath.Join(fixture.root, "x"))
+	if err != nil || string(body) != "old" {
+		t.Fatalf("target after stale staging = %q, err=%v", body, err)
+	}
+	current, _, ok := fixture.f.Lookup("x")
+	if !ok || !reflect.DeepEqual(current.Version, fixture.before.Version) || current.Hash != fixture.before.Hash {
+		t.Fatalf("index after stale staging = %#v, want original %#v", current, fixture.before)
+	}
+}
