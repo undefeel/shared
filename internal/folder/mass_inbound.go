@@ -203,7 +203,7 @@ func (f *Folder) validateInboundSnapshotEvidence(evidence *InboundSnapshotEviden
 	}
 	for _, fi := range records {
 		preimage, ok := evidence.preimages[fi.Name]
-		if !ok || !preimage.eligible || ignoredWith(f.ignore, fi.Name) || f.retiredCoversLocked(fi) {
+		if !ok || ignoredWith(f.ignore, fi.Name) || f.retiredCoversLocked(fi) {
 			return massChangeError(MassChangeCodeStale)
 		}
 		local, present := f.files[fi.Name]
@@ -231,7 +231,6 @@ var ErrInboundSnapshotInvalidated = errors.New("inbound snapshot evidence invali
 
 type inboundLocalPreimage struct {
 	present  bool
-	eligible bool
 	decision action
 	record   FileInfo
 }
@@ -464,7 +463,7 @@ func (f *Folder) inboundSnapshotLocked(
 		if act == skip && !concurrentDeleteMerge {
 			continue
 		}
-		preimage := inboundLocalPreimage{eligible: true, decision: act}
+		preimage := inboundLocalPreimage{decision: act}
 		if local != nil {
 			preimage.present = true
 			preimage.record = *local
@@ -563,10 +562,7 @@ func inboundEvidenceFor(state inboundSnapshotState, admission MassChangeAdmissio
 		fi.Version = fi.Version.Copy()
 		evidence.selected[fi.Name] = fi
 	}
-	evidence.preimages = make(map[string]inboundLocalPreimage, len(state.preimages))
-	for name, preimage := range state.preimages {
-		preimage.record.Version = preimage.record.Version.Copy()
-		evidence.preimages[name] = preimage
-	}
+	// The assessment already detached local vectors under the folder lock.
+	evidence.preimages = state.preimages
 	return evidence
 }
