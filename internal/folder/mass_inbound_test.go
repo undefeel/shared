@@ -34,9 +34,7 @@ func TestMassInboundSnapshotSelectionMatchesApplyDecisions(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.Root, retired.Name)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	approveRetiredFixtureDeletion(t, f)
 	var retiredTombstone FileInfo
 	retiredFiles, _ := f.Snapshot()
 	for _, fi := range retiredFiles {
@@ -367,15 +365,29 @@ func TestMassInboundSnapshotAcceptsAckBoundaryVectors(t *testing.T) {
 	}
 }
 
+func approveRetiredFixtureDeletion(t *testing.T, f *Folder) {
+	t.Helper()
+	// Removing the sole live file crosses the outbound threshold.
+	requireScanHeld(t, f.Scan())
+	status := f.MassChangeStatus()
+	if status == nil || status.DeleteCount != 1 || status.State != "awaiting_decision" {
+		t.Fatalf("retired fixture deletion proposal = %+v", status)
+	}
+	if _, err := f.RequestMassChangeDecision(MassChangeOutbound, "", status.Token, MassChangeApprove); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RevalidateOutbound(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func retireInboundFixture(t *testing.T, f *Folder, peerID string) FileInfo {
 	t.Helper()
 	retired := addMassGateTestFile(t, f, "retired/item")
 	if err := os.Remove(filepath.Join(f.Root, retired.Name)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Scan(); err != nil {
-		t.Fatal(err)
-	}
+	approveRetiredFixtureDeletion(t, f)
 	var tombstone FileInfo
 	files, _ := f.Snapshot()
 	for _, fi := range files {
@@ -679,12 +691,4 @@ func concurrentInboundVersion(t *testing.T, fi FileInfo) Vector {
 		t.Fatalf("fixture %q has no lower positive local vector for concurrency", fi.Name)
 	}
 	return Vector{"local": local - 1, "remote": 1}
-}
-
-func isMassChangeCode(err error, code string) bool {
-	if err == nil {
-		return false
-	}
-	massErr, ok := err.(*MassChangeError)
-	return ok && massErr.Code == code
 }
