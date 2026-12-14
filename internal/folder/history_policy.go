@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,7 @@ type historyPolicyState struct {
 type historyReservationReceipt struct {
 	key           historyPolicyKey
 	demand        []historyDemand
+	knownIDs      map[historyID]struct{}
 	downloadBytes int64
 	reservation   *historyReservation
 	state         atomic.Uint32 // 0 active, 1 settled, 2 released
@@ -264,6 +266,11 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 	if err != nil {
 		return nil, f.historyPolicyFailure(policy, err)
 	}
+	for _, item := range demand {
+		if err = validateHistoryDemand(key, item); err != nil {
+			return nil, historyError(HistoryInvalid, "history demand does not bind a valid original file identity", err)
+		}
+	}
 	budget, _ := policy.forKey(key)
 	if err = f.pendingHistoryIntentLocked(); err != nil {
 		return nil, f.historyPolicyFailure(policy, err)
@@ -298,17 +305,49 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 			return nil, historyAdmissionError(err)
 		}
 	}
-	copiedDemand := append([]historyDemand(nil), demand...)
-	return &historyReservationReceipt{key: key, demand: copiedDemand,
+	byName := make(map[string][]FileInfo, len(demand))
+	for _, item := range demand {
+		byName[item.Name] = append(byName[item.Name], item.Before)
+	}
+	knownIDs := make(map[historyID]struct{})
+	for id, cached := range cache.items {
+		for _, before := range byName[cached.item.Manifest.Before.Name] {
+			if reflect.DeepEqual(before, cached.item.Manifest.Before) {
+				knownIDs[id] = struct{}{}
+				break
+			}
+		}
+	}
+	copiedDemand := make([]historyDemand, len(demand))
+	for i, item := range demand {
+		copiedDemand[i] = item
+		if item.Before.Version != nil {
+			copiedDemand[i].Before.Version = item.Before.Version.Copy()
+		}
+	}
+	return &historyReservationReceipt{key: key, demand: copiedDemand, knownIDs: knownIDs,
 		downloadBytes: downloadBytes, reservation: reservation}, nil
+}
+
+func validateHistoryDemand(key historyPolicyKey, demand historyDemand) error {
+	if demand.Name != demand.Before.Name || demand.Bytes < 0 {
+		return errInvalidHistoryBudget
+	}
+	manifest := historyManifest{
+		Schema: historyManifestSchema, ID: historyID{1}, StoreID: key.storeID,
+		TxID: [16]byte{1}, Binding: key.binding, ConfirmedGeneration: key.generation,
+		Before: demand.Before, Event: "replaced", CreatedAt: 1,
+		Carrier: captureIdentity{Device: key.binding.Device, Inode: 1}, State: "retained",
+	}
+	return manifest.validate()
 }
 
 // revalidateHistoryReservationLocked must run immediately before G2 with scanMu
 // and saveMu held. materializedDownloadBytes is the exact amount of this receipt
 // already staged on the bound volume and therefore already reflected by statfs.
-// The shared reservation is updated atomically to the actual size; growth beyond
-// the estimate is admitted only if capacity remains. No network or wait may occur
-// while the caller holds these locks.
+// The shared unmaterialized obligation is updated atomically; real statfs free
+// space must still cover the floor and every remaining obligation. No network or
+// wait may occur while the caller holds these locks.
 func (f *Folder) revalidateHistoryReservationLocked(ctx context.Context, receipt *historyReservationReceipt, materializedDownloadBytes int64) error {
 	if f == nil || ctx == nil || receipt == nil || receipt.reservation == nil {
 		return historyErrorf(HistoryInvalid, "history reservation receipt is invalid")
@@ -398,14 +437,7 @@ func (f *Folder) settleHistoryReservationLocked(ctx context.Context, receipt *hi
 	if len(ids) != len(receipt.demand) {
 		return f.historyPolicyFailure(policy, errors.New("settlement IDs do not match reserved history demand"))
 	}
-	type demandKey struct {
-		name  string
-		bytes int64
-	}
-	expected := make(map[demandKey]int, len(receipt.demand))
-	for _, item := range receipt.demand {
-		expected[demandKey{name: item.Name, bytes: item.Bytes}]++
-	}
+	matched := make([]bool, len(receipt.demand))
 	seen := make(map[historyID]struct{}, len(ids))
 	for _, id := range ids {
 		if id == (historyID{}) {
@@ -415,19 +447,28 @@ func (f *Folder) settleHistoryReservationLocked(ctx context.Context, receipt *hi
 			return f.historyPolicyFailure(policy, errors.New("settlement contains a duplicate history ID"))
 		}
 		seen[id] = struct{}{}
+		if _, existed := receipt.knownIDs[id]; existed {
+			return f.historyPolicyFailure(policy, errors.New("settlement ID was already inventoried before this reservation"))
+		}
 		item, ok := cache.items[id]
 		if !ok || item.item.Manifest.StoreID != key.storeID || item.item.Manifest.Binding != key.binding || item.item.Manifest.ConfirmedGeneration != key.generation {
 			return f.historyPolicyFailure(policy, errors.New("settlement ID is absent or belongs to another history lifetime"))
 		}
-		match := demandKey{name: item.item.Manifest.Before.Name, bytes: item.item.LogicalBytes}
-		if expected[match] == 0 {
-			return f.historyPolicyFailure(policy, errors.New("settlement ID does not match reserved path and byte demand"))
+		match := -1
+		for i, demand := range receipt.demand {
+			if !matched[i] && demand.Name == item.item.Manifest.Before.Name && reflect.DeepEqual(demand.Before, item.item.Manifest.Before) {
+				match = i
+				break
+			}
 		}
-		expected[match]--
+		if match == -1 {
+			return f.historyPolicyFailure(policy, errors.New("settlement ID does not match the reserved original identity"))
+		}
+		matched[match] = true
 	}
-	for _, count := range expected {
-		if count != 0 {
-			return f.historyPolicyFailure(policy, errors.New("settlement omitted a reserved history version"))
+	for _, ok := range matched {
+		if !ok {
+			return f.historyPolicyFailure(policy, errors.New("settlement omitted a reserved original version"))
 		}
 	}
 	if !receipt.state.CompareAndSwap(0, 1) {
@@ -564,8 +605,8 @@ func (f *Folder) refreshHistoryPolicyLocked(ctx context.Context, allowedMissing 
 	}
 	dir, err := f.openHistoryDir(false)
 	if errors.Is(err, os.ErrNotExist) {
-		if previous != nil && previous.directory != (captureIdentity{}) {
-			err = errors.New("owned history directory disappeared from the current root")
+		if previous != nil && (previous.directory != (captureIdentity{}) || len(previous.items) != 0) {
+			err = errors.New("owned history directory or inventoried data disappeared from the current root")
 			policy.fail(key, err)
 			return nil, nil, err
 		}
@@ -594,7 +635,7 @@ func (f *Folder) refreshHistoryPolicyLocked(ctx context.Context, allowedMissing 
 		return nil, nil, err
 	}
 	directory := captureIdentity{Device: uint64(dirStat.Dev), Inode: uint64(dirStat.Ino)}
-	if previous != nil && previous.directory != directory {
+	if !historyPolicyDirectoryMatches(previous, key, directory) {
 		err = errors.New("owned history directory identity changed for the current binding")
 		policy.fail(key, err)
 		return nil, nil, err
@@ -638,6 +679,23 @@ func (f *Folder) refreshHistoryPolicyLocked(ctx context.Context, allowedMissing 
 	cache.status = historyPolicyStatus(key, cache, blocked)
 	policy.publish(key, cache)
 	return cache, missing, recoveryErr
+}
+
+// historyPolicyDirectoryMatches permits a zero-directory cache to transition
+// once to a directory that openHistoryDir has verified as owned by this exact
+// root binding. Any previously pinned directory or populated absent-cache is
+// immutable evidence and cannot be replaced or adopted.
+func historyPolicyDirectoryMatches(previous *historyPolicyCache, key historyPolicyKey, directory captureIdentity) bool {
+	if previous == nil {
+		return true
+	}
+	if previous.key != key {
+		return false
+	}
+	if previous.directory == (captureIdentity{}) {
+		return len(previous.items) == 0
+	}
+	return previous.directory == directory
 }
 
 func historyPolicyDeleteMarkerIDs(dir *os.File) (map[historyID]struct{}, error) {
@@ -701,7 +759,7 @@ func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.F
 	if _, _, _, err = f.readHistoryGCCursor(dir); err != nil {
 		return nil, nil, fmt.Errorf("history GC cursor is corrupt: %w", err)
 	}
-	if previous != nil && previous.directory != directory {
+	if !historyPolicyDirectoryMatches(previous, key, directory) {
 		return nil, nil, errors.New("history inventory directory identity changed")
 	}
 	cache := &historyPolicyCache{key: key, directory: directory, items: make(map[historyID]historyPolicyItem, len(manifests)), usage: historyUsage{Counts: make(map[string]int)}}

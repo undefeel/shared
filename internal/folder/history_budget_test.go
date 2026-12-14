@@ -136,6 +136,117 @@ func TestHistoryReservationConcurrentAndRelease(t *testing.T) {
 	retry.release()
 }
 
+func TestHistoryReservationRevalidationChecksAllOutstandingObligations(t *testing.T) {
+	t.Run("exact floor after full materialization", func(t *testing.T) {
+		budget := &historyBudget{}
+		receipt, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "file.txt"}}, 10, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidate(receipt, 10, historyUsage{}, 100, 1000); err != nil {
+			t.Fatalf("exact 10%% floor rejected: %v", err)
+		}
+		receipt.release()
+	})
+
+	t.Run("one byte below floor after full materialization", func(t *testing.T) {
+		budget := &historyBudget{}
+		receipt, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "file.txt"}}, 10, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidate(receipt, 10, historyUsage{}, 99, 1000); !errors.Is(err, errHistoryFreeFloor) {
+			t.Fatalf("revalidation at 99 bytes free = %v, want errHistoryFreeFloor", err)
+		}
+		receipt.release()
+	})
+
+	t.Run("shrinking materialized size leaves an obligation", func(t *testing.T) {
+		budget := &historyBudget{}
+		receipt, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "file.txt"}}, 10, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidate(receipt, 5, historyUsage{}, 104, 1000); !errors.Is(err, errHistoryFreeFloor) {
+			t.Fatalf("five unmaterialized bytes at 104 bytes free = %v, want errHistoryFreeFloor", err)
+		}
+		if err := budget.revalidate(receipt, 5, historyUsage{}, 105, 1000); err != nil {
+			t.Fatalf("exact floor plus remaining obligation rejected: %v", err)
+		}
+		receipt.release()
+	})
+
+	t.Run("concurrent receipts include other obligations", func(t *testing.T) {
+		budget := &historyBudget{}
+		first, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "first.txt"}}, 10, 120, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "second.txt"}}, 10, 120, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, receipt := range []*historyReservation{first, second} {
+			wg.Add(1)
+			go func(receipt *historyReservation) {
+				defer wg.Done()
+				<-start
+				results <- budget.revalidate(receipt, 10, historyUsage{}, 100, 1000)
+			}(receipt)
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		succeeded, failed := 0, 0
+		for err := range results {
+			if err == nil {
+				succeeded++
+			} else if errors.Is(err, errHistoryFreeFloor) {
+				failed++
+			} else {
+				t.Fatalf("concurrent revalidation error = %v", err)
+			}
+		}
+		if succeeded != 1 || failed != 1 {
+			t.Fatalf("concurrent outcomes success=%d failure=%d, want one each", succeeded, failed)
+		}
+		first.release()
+		second.release()
+	})
+
+	t.Run("zero-byte revalidation checks other receipts", func(t *testing.T) {
+		budget := &historyBudget{}
+		download, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "download.txt"}}, 10, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "zero.txt"}}, 0, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidate(zero, 0, historyUsage{}, 109, 1000); !errors.Is(err, errHistoryFreeFloor) {
+			t.Fatalf("zero-byte revalidation ignored other obligation: %v", err)
+		}
+		zero.release()
+		download.release()
+	})
+
+	t.Run("CoW free space is not artificially discounted", func(t *testing.T) {
+		budget := &historyBudget{}
+		receipt, err := budget.reserve(historyUsage{}, []historyDemand{{Name: "cow.txt"}}, 10, 110, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.revalidate(receipt, 10, historyUsage{}, 110, 1000); err != nil {
+			t.Fatalf("high actual free space was falsely rejected: %v", err)
+		}
+		receipt.release()
+	})
+}
+
 func TestHistoryLogicalBytes(t *testing.T) {
 	cases := []struct {
 		name        string
