@@ -18,8 +18,12 @@ func TestGroupRecovery(t *testing.T) {
 			f, j := journalFixture(t, phase)
 			j.Before.Size = 3
 			j.After.Size = 3
+			conflict := ""
+			if phase == 2 {
+				conflict = "a.sync-conflict-recovery"
+			}
 			g := groupIntent{Schema: storeSchema, StoreID: [16]byte{1}, TxID: [16]byte{2}, BaseGeneration: j.Generation - 1, Generation: j.Generation, Binding: f.binding, ConfirmedGeneration: f.confirmedGeneration,
-				Entries: []groupIntentEntry{{Target: j.Target, Capture: j.Capture, Before: j.Before, After: j.After, Identity: j.Identity, Conflict: "a.sync-conflict-recovery"}}}
+				Entries: []groupIntentEntry{{Target: j.Target, Capture: j.Capture, Before: j.Before, After: j.After, Identity: j.Identity, Conflict: conflict}}}
 			state := storeSnapshot{Schema: storeSchema, StoreID: g.StoreID, Generation: g.BaseGeneration, Files: []storeFile{*recoveryFile(j.Before)}, Control: storeControl{Binding: f.binding, ConfirmedGeneration: f.confirmedGeneration}}
 			if phase != 3 {
 				untouched := *j.Before
@@ -56,6 +60,22 @@ func TestGroupRecovery(t *testing.T) {
 				b, err = os.ReadFile(filepath.Join(f.Root, g.Entries[0].Conflict))
 				if err != nil || string(b) != "old" {
 					t.Fatalf("conflict %q %v", b, err)
+				}
+			}
+			if phase == 3 {
+				ticket := deterministicLegacyHistoryTicket(g, 0, g.Entries[0])
+				dir, dirErr := f.openHistoryDir(false)
+				if dirErr != nil {
+					t.Fatal(dirErr)
+				}
+				manifest, manifestErr := f.readHistoryManifest(dir, ticket.ID)
+				carrier, carrierErr := openHistoryIdentity(dir, ticket.ID.carrierLeaf(), j.Identity)
+				if carrierErr == nil {
+					carrier.Close()
+				}
+				dir.Close()
+				if manifestErr != nil || carrierErr != nil || manifest.State != "protected-conflict" {
+					t.Fatalf("pre-ticket committed handoff: manifest=%+v manifestErr=%v carrierErr=%v", manifest, manifestErr, carrierErr)
 				}
 			}
 			if _, err = os.Stat(f.intentPath()); !errors.Is(err, os.ErrNotExist) {

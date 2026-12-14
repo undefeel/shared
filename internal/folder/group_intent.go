@@ -2,11 +2,25 @@ package folder
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
 )
+
+const groupIntentHistorySchema uint32 = storeSchema + 1
+
+type historyTicket struct {
+	ID        historyID
+	CreatedAt int64
+	Event     string
+	Snapshot  captureIdentity
+
+	origin captureIdentity `json:"-"`
+	dir    *os.File        `json:"-"`
+	stage  *os.File        `json:"-"`
+}
 
 // groupIntent is the local JSON recovery record for G2–G5. It is distinct
 // from the schema=3 Commit frame and from the legacy single-file intent.
@@ -26,13 +40,14 @@ type groupIntentEntry struct {
 	Target, Tmp, Capture, Conflict string
 	Before, After                  *FileInfo
 	Identity, IncomingIdentity     captureIdentity
+	History                        *historyTicket `json:",omitempty"`
 }
 
 // validate is pure: callers must still guardRoot and recheck decisions under
 // scanMu/saveMu before G2. After G2, cancellation cannot abandon this record.
 func (g groupIntent) validate(binding rootBinding, confirmedGeneration uint64) error {
 	invalid := func(reason string) error { return fmt.Errorf("invalid group intent: %s", reason) }
-	if g.Schema != storeSchema || g.StoreID == ([16]byte{}) || g.TxID == ([16]byte{}) ||
+	if (g.Schema != storeSchema && g.Schema != groupIntentHistorySchema) || g.StoreID == ([16]byte{}) || g.TxID == ([16]byte{}) ||
 		g.BaseGeneration == ^uint64(0) || g.Generation != g.BaseGeneration+1 || len(g.Entries) == 0 || len(g.Entries) > 64 {
 		return invalid("header")
 	}
@@ -42,6 +57,7 @@ func (g groupIntent) validate(binding rootBinding, confirmedGeneration uint64) e
 	// NFC comparison also catches two spellings of one local disk name. Reserve
 	// auxiliary names too: recovery must never promote over another operation.
 	reserved := make(map[string]bool)
+	historyIDs := make(map[historyID]bool)
 	reserve := func(name string) error {
 		if !diskName(name) {
 			return invalid("path")
@@ -56,6 +72,26 @@ func (g groupIntent) validate(binding rootBinding, confirmedGeneration uint64) e
 		return nil
 	}
 	for _, e := range g.Entries {
+		if g.Schema == storeSchema {
+			if e.History != nil {
+				return invalid("history ticket in legacy group intent")
+			}
+		} else {
+			if e.Capture != "" && (e.Before == nil || e.Before.Deleted || e.Identity.Device != g.Binding.Device || e.Identity.Inode == 0) {
+				return invalid("captured original metadata")
+			}
+			if e.History != nil {
+				t := e.History
+				if !historyEligible(e) || t.ID == (historyID{}) || t.CreatedAt <= 0 ||
+					t.Event != historyEvent(e) || historyIDs[t.ID] || e.Identity.Device != g.Binding.Device ||
+					(t.Snapshot != (captureIdentity{}) && (t.Snapshot.Device != g.Binding.Device || t.Snapshot.Inode == 0 || t.Snapshot == e.Identity)) {
+					return invalid("history ticket")
+				}
+				historyIDs[t.ID] = true
+			} else if historyEligible(e) {
+				return invalid("ordinary capture lacks history ticket")
+			}
+		}
 		j := journalIntent{TxID: "group", Generation: g.Generation, Binding: g.Binding,
 			Target: e.Target, Tmp: e.Tmp, Capture: e.Capture, Before: e.Before, After: e.After, Identity: e.Identity}
 		if err := j.validate(); err != nil {

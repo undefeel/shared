@@ -290,15 +290,38 @@ func TestGroupCommitCaptureCleanup(t *testing.T) {
 			}
 		}
 		if p == "G5" {
-			for _, name := range []string{f.intentPath(), filepath.Join(f.Root, j.Capture)} {
-				if _, e := os.Stat(name); !errors.Is(e, os.ErrNotExist) {
-					t.Fatal("cleanup order", name, e)
-				}
+			if _, e := os.Stat(f.intentPath()); e != nil {
+				t.Fatal("intent removed before durable history handoff", e)
+			}
+			if _, e := os.Stat(filepath.Join(f.Root, j.Capture)); !errors.Is(e, os.ErrNotExist) {
+				t.Fatal("capture remains after carrier handoff", e)
 			}
 		}
 	}})
 	if err = runGroupCommit(f, g, []*commitTree{tree}, tree.dirs, func() {}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = os.Stat(f.intentPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("intent remains after durable history handoff: %v", err)
+	}
+	ticket := deterministicLegacyHistoryTicket(g, 0, g.Entries[0])
+	historyFD, err := f.openHistoryDir(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer historyFD.Close()
+	manifest, err := f.readHistoryManifest(historyFD, ticket.ID)
+	if err != nil || manifest.State != "protected-conflict" {
+		t.Fatalf("legacy manifest: %+v %v", manifest, err)
+	}
+	carrier, err := openHistoryIdentity(historyFD, ticket.ID.carrierLeaf(), j.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carrierBody, err := os.ReadFile(filepath.Join(f.Root, historyDir, ticket.ID.carrierLeaf()))
+	_ = carrier.Close()
+	if err != nil || string(carrierBody) != "old" {
+		t.Fatalf("legacy carrier %q %v", carrierBody, err)
 	}
 	if !reflect.DeepEqual(trace, []string{"G1", "G2", "G3", "G4", "G5"}) {
 		t.Fatal(trace)

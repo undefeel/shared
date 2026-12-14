@@ -69,8 +69,31 @@ func (c *capture) take() error {
 	if err != nil {
 		return err
 	}
+	if c.savedIdentity != nil {
+		identity, identityErr := historyFileIdentity(f)
+		if identityErr != nil {
+			return identityErr
+		}
+		if identity != *c.savedIdentity {
+			return errCaptureIdentity
+		}
+	}
 	if err = c.ops.renameNoReplace(c.parent, path.Base(c.Original), c.parent, path.Base(c.Recovery)); err != nil {
 		return err
+	}
+	if c.savedIdentity != nil {
+		captured, identityErr := openRegularAt(c.parent, path.Base(c.Recovery), unix.O_RDONLY, 0)
+		if identityErr != nil {
+			return identityErr
+		}
+		identity, identityErr := historyFileIdentity(captured)
+		captured.Close()
+		if identityErr != nil {
+			return identityErr
+		}
+		if identity != *c.savedIdentity {
+			return errCaptureIdentity
+		}
 	}
 	c.identity = info
 	return nil

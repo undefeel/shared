@@ -12,11 +12,15 @@ type stagedApply struct {
 	tmp, disk, hash string
 	local           *os.File
 	info            os.FileInfo
+	history         *historyTicket
 }
 
 func (s *stagedApply) close(f *Folder) {
 	if s.local != nil {
 		s.local.Close()
+	}
+	if s.history != nil {
+		s.history.close(f)
 	}
 	if s.tmp != "" {
 		_ = f.root.unlink(s.tmp, false)
@@ -56,6 +60,10 @@ func (f *Folder) stageApply(ctx context.Context, st step, fetch Fetcher) (_ *sta
 			return nil, err
 		}
 		s.hash, s.info, _, err = stableHash(s.local)
+		if err != nil {
+			return nil, err
+		}
+		s.history, err = f.stageHistorySnapshot(st, s.disk, s.hash, s.local, s.info)
 		if err != nil {
 			return nil, err
 		}

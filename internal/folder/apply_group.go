@@ -109,7 +109,7 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 			return errLocalChanged
 		}
 	}
-	g := groupIntent{Schema: storeSchema, StoreID: f.store.state.StoreID, BaseGeneration: f.store.state.Generation, Generation: f.store.state.Generation + 1, ConfirmedGeneration: f.confirmedGeneration, Binding: f.binding, Clock: batch.clock}
+	g := groupIntent{Schema: groupIntentHistorySchema, StoreID: f.store.state.StoreID, BaseGeneration: f.store.state.Generation, Generation: f.store.state.Generation + 1, ConfirmedGeneration: f.confirmedGeneration, Binding: f.binding, Clock: batch.clock}
 	if _, err := rand.Read(g.TxID[:]); err != nil {
 		return fmt.Errorf("group tx id: %w", err)
 	}
@@ -153,6 +153,13 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 			if req.apply.step.act == takeWithConflict {
 				entry.Conflict = path.Join(path.Dir(entry.Target), conflictLeaf(entry.Target, f.me, old.Hash, captureToken()))
 				batch.conflicts[name] = entry.Conflict
+			}
+			if historyEligible(entry) {
+				if req.apply.staged == nil || req.apply.staged.history == nil ||
+					req.apply.staged.history.origin != entry.Identity {
+					return errLocalChanged
+				}
+				entry.History = req.apply.staged.history
 			}
 			dirs = append(dirs, tree.dirs...)
 		}
@@ -216,7 +223,7 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 func (f *Folder) recoverApplyIntent() error {
 	data, err := os.ReadFile(f.intentPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return f.recoverOrphanHistoryStages()
 	}
 	if err != nil {
 		return err
@@ -254,5 +261,8 @@ func (f *Folder) recoverApplyIntent() error {
 			committed = &c
 		}
 	}
-	return f.recoverGroup(g, f.store.state, committed)
+	if err = f.recoverGroup(g, f.store.state, committed); err != nil {
+		return err
+	}
+	return f.recoverOrphanHistoryStages()
 }
