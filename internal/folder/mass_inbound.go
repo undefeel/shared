@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"errors"
 	"sort"
 
 	"sharedir/internal/identity"
@@ -25,6 +26,7 @@ type InboundSnapshotEvidence struct {
 	admissionState      MassChangeAdmissionState
 	permit              *MassChangePermit
 	selected            map[string]FileInfo
+	preimages           map[string]inboundLocalPreimage
 }
 
 // AdmissionState reports whether this session is ordinary admitted work,
@@ -147,11 +149,99 @@ func (e *InboundSnapshotEvidence) Allows(peerID, decisionPeer, remoteEpoch strin
 	return ok && sameMassRecord(selected, fi)
 }
 
+// ValidateInboundSnapshotEvidence checks one selected operation against its
+// assessed local preimage and the still-active admission.
+func (f *Folder) ValidateInboundSnapshotEvidence(evidence *InboundSnapshotEvidence, peerID, decisionPeer, remoteEpoch string, remoteCursor uint64, fi FileInfo) error {
+	return f.validateInboundSnapshotEvidence(evidence, peerID, decisionPeer, remoteEpoch, remoteCursor, []FileInfo{fi})
+}
+
+// ValidateInboundSnapshotEvidenceBatch checks a coherent set of selected work
+// under one root/gate/preimage lock interval. The records slice remains caller-owned.
+func (f *Folder) ValidateInboundSnapshotEvidenceBatch(evidence *InboundSnapshotEvidence, peerID, decisionPeer, remoteEpoch string, remoteCursor uint64, records []FileInfo) error {
+	return f.validateInboundSnapshotEvidence(evidence, peerID, decisionPeer, remoteEpoch, remoteCursor, records)
+}
+
+func (f *Folder) validateInboundSnapshotEvidence(evidence *InboundSnapshotEvidence, peerID, decisionPeer, remoteEpoch string, remoteCursor uint64, records []FileInfo) error {
+	if f == nil || evidence == nil {
+		return massChangeError(MassChangeCodeStale)
+	}
+	for _, fi := range records {
+		if !evidence.Allows(peerID, decisionPeer, remoteEpoch, remoteCursor, fi) {
+			return massChangeError(MassChangeCodeStale)
+		}
+	}
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	if err := f.guardRootWithSaveLock(true); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
+		f.store.state.StoreID != evidence.storeID || f.binding != evidence.binding ||
+		f.confirmedGeneration != evidence.confirmedGeneration {
+		return massChangeError(MassChangeCodeStale)
+	}
+	permit := evidence.Permit()
+	if permit == nil {
+		if f.massPermit != nil || f.massRecord != nil {
+			return massChangeError(MassChangeCodeStale)
+		}
+	} else {
+		record := f.massRecord
+		if f.massPermit == nil || f.massPermit.nonce != permit.nonce || f.massPermit.requestID != permit.requestID ||
+			permit.evidence.peerID != evidence.peerID || permit.evidence.remoteEpoch != evidence.remoteEpoch ||
+			permit.evidence.remoteCursor != evidence.remoteCursor || permit.evidence.candidateDigest != evidence.candidateDigest ||
+			record == nil || record.Status.State != "applying" || record.Status.Direction != string(MassChangeInbound) ||
+			record.Status.PeerID != evidence.peerID || record.RequestID != permit.requestID ||
+			record.RemoteEpoch != evidence.remoteEpoch || record.RemoteCursor != evidence.remoteCursor ||
+			record.CandidateDigest != evidence.candidateDigest || f.durableGeneration < evidence.baselineGeneration {
+			return massChangeError(MassChangeCodeStale)
+		}
+	}
+	for _, fi := range records {
+		preimage, ok := evidence.preimages[fi.Name]
+		if !ok || !preimage.eligible || ignoredWith(f.ignore, fi.Name) || f.retiredCoversLocked(fi) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		local, present := f.files[fi.Name]
+		if preimage.present != present {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if present && (!sameMassRecord(preimage.record, *local) ||
+			preimage.record.Disk != local.Disk || preimage.record.StoreDeletedAt != local.StoreDeletedAt) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if f.decide(local, &fi, decisionPeer) != preimage.decision {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if preimage.decision == skip &&
+			!(local != nil && fi.Deleted && !local.Deleted && fi.Version.Compare(local.Version) == Concurrent) {
+			return massChangeError(MassChangeCodeStale)
+		}
+	}
+	return nil
+}
+
+// ErrInboundSnapshotInvalidated stops a batch before any returned body can be
+// staged or committed after exact evidence is known to be stale.
+var ErrInboundSnapshotInvalidated = errors.New("inbound snapshot evidence invalidated")
+
+type inboundLocalPreimage struct {
+	present  bool
+	eligible bool
+	decision action
+	record   FileInfo
+}
+
 type inboundSnapshotState struct {
 	assessment         MassChangeAssessment
 	prepared           preparedMassAssessment
 	candidateDigest    [32]byte
 	selected           []FileInfo
+	preimages          map[string]inboundLocalPreimage
 	storeID            [16]byte
 	binding            rootBinding
 	confirmed          uint64
@@ -361,7 +451,8 @@ func (f *Folder) inboundSnapshotLocked(
 			counts.BaselineFiles++
 		}
 	}
-	selected := make([]FileInfo, 0, len(remote))
+	selected := make([]FileInfo, 0)
+	preimages := make(map[string]inboundLocalPreimage)
 	for i := range remote {
 		r := remote[i]
 		if ignoredWith(ignore, r.Name) || f.retiredCoversLocked(r) {
@@ -373,6 +464,13 @@ func (f *Folder) inboundSnapshotLocked(
 		if act == skip && !concurrentDeleteMerge {
 			continue
 		}
+		preimage := inboundLocalPreimage{eligible: true, decision: act}
+		if local != nil {
+			preimage.present = true
+			preimage.record = *local
+			preimage.record.Version = local.Version.Copy()
+		}
+		preimages[r.Name] = preimage
 		r.Disk = ""
 		r.StoreDeletedAt = 0
 		selected = append(selected, r)
@@ -403,6 +501,7 @@ func (f *Folder) inboundSnapshotLocked(
 	counts.ReplaceExamples = nonNilStrings(counts.ReplaceExamples)
 	state.candidateDigest = candidateDigest
 	state.selected = selected
+	state.preimages = preimages
 	state.baselineDigest = baselineDigest
 	state.assessment = MassChangeAssessment{
 		Direction:          MassChangeInbound,
@@ -463,6 +562,11 @@ func inboundEvidenceFor(state inboundSnapshotState, admission MassChangeAdmissio
 		fi.StoreDeletedAt = 0
 		fi.Version = fi.Version.Copy()
 		evidence.selected[fi.Name] = fi
+	}
+	evidence.preimages = make(map[string]inboundLocalPreimage, len(state.preimages))
+	for name, preimage := range state.preimages {
+		preimage.record.Version = preimage.record.Version.Copy()
+		evidence.preimages[name] = preimage
 	}
 	return evidence
 }

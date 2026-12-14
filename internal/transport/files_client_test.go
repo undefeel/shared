@@ -76,6 +76,42 @@ func TestFetchFilesKeepsGoodFramesAndRetriesOnlyRemaining(t *testing.T) {
 	}
 }
 
+func TestFetchFilesUntilStopsAndCancelsStream(t *testing.T) {
+	a, b := batchItem("a", "a.txt", "alpha"), batchItem("b", "b.txt", "bravo")
+	canceled := make(chan struct{})
+	c, addr, closeServer := clientForFiles(t, func(w http.ResponseWriter, r *http.Request) {
+		items, err := readBatchIDs(r.Body)
+		if err != nil || len(items) != 2 {
+			t.Errorf("batch request = %+v, %v", items, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-sharedir-files;version=2")
+		if err := WriteBatchMagic(w); err != nil {
+			t.Error(err)
+			return
+		}
+		writeFileFrame(w, a, "alpha")
+		w.(http.Flusher).Flush()
+		_ = WriteBatchFrame(w, BatchHeader{ID: b.ID, Status: "version_changed"}, nil)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(canceled)
+	})
+	defer closeServer()
+	got, stopped, err := c.FetchFilesUntil(context.Background(), addr, []BatchItem{a, b}, func(header BatchHeader) bool {
+		return header.Status == "version_changed" || header.Status == "not_found"
+	})
+	requireNoError(t, err)
+	if !stopped || string(got[a.ID].Body) != "alpha" || got[b.ID].Header.Status != "version_changed" {
+		t.Fatalf("stopped=%v results=%+v", stopped, got)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal batch status did not cancel its stream")
+	}
+}
+
 func TestFetchFilesCancellationStopsStalledRequest(t *testing.T) {
 	a, b := batchItem("a", "a.txt", "alpha"), batchItem("b", "b.txt", "bravo")
 	started := make(chan struct{})

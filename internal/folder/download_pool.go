@@ -62,6 +62,9 @@ func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []Fi
 		payload += uint64(len(body))
 	}
 	f.persistHooks.writeAccounting.addBatchPayloadBytes(payload)
+	if errors.Is(fetchErr, ErrInboundSnapshotInvalidated) {
+		return 0, 0, fetchErr
+	}
 	fetch := func(_ context.Context, fi FileInfo, w io.Writer) error {
 		body, ok := bodies[fi.Name]
 		if !ok {

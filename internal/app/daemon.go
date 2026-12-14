@@ -94,11 +94,12 @@ type Status struct {
 }
 
 type peerRunner struct {
-	cancel context.CancelFunc // nil, пока синхронизация на паузе
-	lan    chan struct{}      // пир появился в LAN: пора уходить с relay
-	mu     sync.Mutex
-	done   chan struct{}
-	st     PeerStatus
+	cancel   context.CancelFunc // nil, пока синхронизация на паузе
+	lan      chan struct{}      // пир появился в LAN: пора уходить с relay
+	massWake chan struct{}      // локальный wake для revalidation конкретного полного peer ID
+	mu       sync.Mutex
+	done     chan struct{}
+	st       PeerStatus
 }
 
 func (p *peerRunner) name() string {
@@ -661,7 +662,7 @@ func (d *Daemon) syncPeersLocked() {
 	for id, p := range want {
 		pr, ok := d.peers[id]
 		if !ok {
-			pr = &peerRunner{lan: make(chan struct{}, 1), st: PeerStatus{ID: id, Name: p.Name, State: StateSearching}}
+			pr = &peerRunner{lan: make(chan struct{}, 1), massWake: make(chan struct{}, 1), st: PeerStatus{ID: id, Name: p.Name, State: StateSearching}}
 			d.peers[id] = pr
 			delete(d.incoming, id)
 		}
@@ -770,14 +771,34 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 	defer client.Close()
 	short := identity.ShortID(id)
 	queue := newPeerQueue()
+	protection := d.folder != nil && d.folder.MassProtectionEnabled()
 	addr := ""
 	attempt := 0
 	reconnect := newReconnectLog(d.Log, id)
 	var ackIndex *transport.IndexResponse
-	var ackDeletions []folder.FileInfo
 	var refreshBaseline bool
 	var lastCollect time.Time
+	var pinned *peerMassSnapshot
+	var held bool
+	var observedEpoch string
+	var observedCursor uint64
+	var heldReassess bool
+	var heldReassessDelay time.Duration
+	lastMassRequestID := ""
+	defer func() {
+		if pinned != nil {
+			if permit := pinned.evidence.Permit(); permit != nil {
+				_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+			}
+		}
+	}()
 	for ctx.Err() == nil {
+		if protection && pinned == nil {
+			if requestID := d.pendingInboundMassRequest(pr); requestID != "" && requestID != lastMassRequestID {
+				lastMassRequestID = requestID
+				refreshBaseline = true
+			}
+		}
 		if addr == "" {
 			cands := d.addrs(id)
 			if len(cands) == 0 {
@@ -796,38 +817,51 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		if ackIndex != nil {
 			completedEpoch, completedCursor, completed := queue.cursor(id)
 			if completed && completedEpoch == ackIndex.StoreEpoch && completedCursor == ackIndex.Cursor {
-				allCovered := true
-				covered := make([]transport.AckDeletion, 0, len(ackDeletions))
-				for _, fi := range ackDeletions {
-					if d.folder.CanAcknowledgeDeletion(fi) {
-						covered = append(covered, transport.AckDeletion{Name: fi.Name, Version: fi.Version})
-					} else {
-						allCovered = false
-					}
-				}
 				challenge := ackIndex.BaselineChallenge
-				if challenge != "" && !allCovered {
-					challenge = ""
-					covered = nil
+				sendDeletions := true
+				if challenge != "" {
+					for _, fi := range ackIndex.Files {
+						if fi.Deleted && !d.folder.CanAcknowledgeDeletion(fi) {
+							sendDeletions = false
+							challenge = ""
+							break
+						}
+					}
 				}
 				failed := false
-				for len(covered) > 0 || challenge != "" {
-					n := len(covered)
-					if n > 256 {
-						n = 256
+				sendChunk := func(deletions []transport.AckDeletion) bool {
+					msg := transport.AckMessage{
+						StoreEpoch: ackIndex.StoreEpoch, MembershipEpoch: ackIndex.MembershipEpoch,
+						BaselineChallenge: challenge, Deletions: deletions,
 					}
-					msg := transport.AckMessage{StoreEpoch: ackIndex.StoreEpoch, MembershipEpoch: ackIndex.MembershipEpoch, BaselineChallenge: challenge, Deletions: covered[:n]}
 					if err := client.Ack(ctx, addr, id, msg); err != nil {
 						failed = true
 						if errors.Is(err, transport.ErrStaleACK) {
 							ackIndex = nil
-							ackDeletions = nil
 							refreshBaseline = true
 						}
-						break
+						return false
 					}
 					challenge = ""
-					covered = covered[n:]
+					return true
+				}
+				if sendDeletions {
+					covered := make([]transport.AckDeletion, 0, 256)
+					for _, fi := range ackIndex.Files {
+						if !fi.Deleted || !d.folder.CanAcknowledgeDeletion(fi) {
+							continue
+						}
+						covered = append(covered, transport.AckDeletion{Name: fi.Name, Version: fi.Version})
+						if len(covered) == cap(covered) {
+							if !sendChunk(covered) {
+								break
+							}
+							covered = covered[:0]
+						}
+					}
+					if !failed && (len(covered) > 0 || challenge != "") {
+						sendChunk(covered)
+					}
 				}
 				if failed {
 					addr = ""
@@ -835,50 +869,96 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 					continue
 				}
 				ackIndex = nil
-				ackDeletions = nil
-				if _, err := d.folder.CollectTombstones(time.Now()); err != nil {
-					d.Log.Printf("tombstone collection: %v", err)
+				if !d.massChangeBlocksCollection() {
+					if _, err := d.folder.CollectTombstones(time.Now()); err != nil {
+						d.Log.Printf("tombstone collection: %v", err)
+					}
 				}
 				lastCollect = time.Now()
 			}
 		}
 
-		// Через relay long-poll прерываем, как только пир появится в LAN.
-		pollCtx, stopPoll := ctx, func() {}
-		if addr == transport.RelayHost {
-			var cancel context.CancelFunc
-			pollCtx, cancel = context.WithCancel(ctx)
-			done := make(chan struct{})
-			go func() {
-				select {
-				case <-pr.lan:
-					cancel()
-				case <-done:
-				}
-			}()
-			stopPoll = func() { close(done); cancel() }
-		}
 		epoch, since, haveCursor := queue.cursor(id)
+		if protection && held && !refreshBaseline {
+			epoch, since, haveCursor = observedEpoch, observedCursor, true
+		}
 		if !haveCursor || refreshBaseline {
 			epoch, since = "", 0
 		}
 		var idx *transport.IndexResponse
 		var err error
 		polling := queue.canPoll(id)
-		if polling {
-			idx, err = client.IndexSince(pollCtx, addr, epoch, since, "")
+		if protection && pinned != nil {
+			polling = false
 		}
-		toLAN := err != nil && pollCtx.Err() != nil && ctx.Err() == nil
-		stopPoll()
-		if toLAN {
-			d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
-			addr, attempt = "", 0
-			continue
+		if protection && held {
+			polling = true
+		}
+		if polling && protection {
+			var interrupt peerPollInterrupt
+			reassessAfter := time.Duration(0)
+			if held && heldReassess {
+				reassessAfter = heldReassessDelay
+				if reassessAfter <= 0 {
+					reassessAfter = time.Second
+				}
+			}
+			idx, err, interrupt = pollPeerIndex(ctx, pr, client, addr, epoch, since, addr == transport.RelayHost, reassessAfter)
+			switch interrupt {
+			case peerPollLAN:
+				d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
+				addr, attempt = "", 0
+				lastMassRequestID = ""
+				continue
+			case peerPollMassDecision:
+				refreshBaseline = true
+				continue
+			case peerPollReassess:
+				heldReassessDelay *= 2
+				if heldReassessDelay > 30*time.Second {
+					heldReassessDelay = 30 * time.Second
+				}
+				refreshBaseline = true
+				continue
+			}
+			if err == nil && idx != nil && idx.Protocol == transport.ProtocolVersion && idx.StoreEpoch != "" && !idx.Reset {
+				changedPosition := idx.StoreEpoch != epoch || idx.Cursor != since || len(idx.Files) != 0
+				if changedPosition {
+					idx, err = client.IndexSince(ctx, addr, "", 0, "")
+				}
+			}
+		} else if polling {
+			pollCtx, stopPoll := ctx, func() {}
+			if addr == transport.RelayHost {
+				var cancel context.CancelFunc
+				pollCtx, cancel = context.WithCancel(ctx)
+				done := make(chan struct{})
+				go func() {
+					select {
+					case <-pr.lan:
+						cancel()
+					case <-done:
+					}
+				}()
+				stopPoll = func() { close(done); cancel() }
+			}
+			idx, err = client.IndexSince(pollCtx, addr, epoch, since, "")
+			toLAN := err != nil && pollCtx.Err() != nil && ctx.Err() == nil
+			stopPoll()
+			if toLAN {
+				d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
+				addr, attempt = "", 0
+				continue
+			}
 		}
 		if errors.Is(err, transport.ErrPeerPaused) {
 			reconnect.recovered(time.Now())
 			pr.set(func(s *PeerStatus) { s.Connected, s.Addr, s.State = true, addr, StatePeerPaused })
 			d.changed()
+			if protection {
+				lastMassRequestID = ""
+				addr = ""
+			}
 			sleepCtx(ctx, 5*time.Second)
 			continue
 		}
@@ -895,6 +975,10 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				pr.mu.Unlock()
 				reconnect.failure(time.Now(), "protocol_incompatible")
 				d.changed()
+				if protection {
+					lastMassRequestID = ""
+					addr = ""
+				}
 				sleepCtx(ctx, 60*time.Second)
 				continue
 			}
@@ -903,6 +987,9 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 			pr.mu.Unlock()
 			reconnect.failure(time.Now(), "network")
 			d.changed()
+			if protection {
+				lastMassRequestID = ""
+			}
 			addr = ""
 			sleepCtx(ctx, 3*time.Second)
 			continue
@@ -918,28 +1005,194 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		}
 
 		if polling && idx != nil {
-			refreshBaseline = false
-			if !haveCursor || idx.StoreEpoch != epoch || idx.Cursor != since || idx.Reset || len(idx.Files) != 0 {
-				ackIndex = idx
-				ackDeletions = nil
-				for _, fi := range idx.Files {
-					if fi.Deleted {
-						ackDeletions = append(ackDeletions, fi)
+			if !protection {
+				refreshBaseline = false
+				if !haveCursor || idx.StoreEpoch != epoch || idx.Cursor != since || idx.Reset || len(idx.Files) != 0 {
+					ackIndex = idx
+					queue.accept(id, idx.StoreEpoch, idx.Cursor, idx.Reset, idx.Files)
+				}
+			} else if !idx.Reset && idx.StoreEpoch == epoch && idx.Cursor == since && len(idx.Files) == 0 {
+				if held {
+					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+					d.changed()
+					delay := time.Second
+					if heldReassess && heldReassessDelay > 0 {
+						delay = heldReassessDelay
+					}
+					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, delay) {
+					case peerPollLAN:
+						addr, attempt = "", 0
+					case peerPollMassDecision:
+						refreshBaseline = true
+					default:
+						if heldReassess {
+							heldReassessDelay *= 2
+							if heldReassessDelay > 30*time.Second {
+								heldReassessDelay = 30 * time.Second
+							}
+							refreshBaseline = true
+						}
+					}
+					continue
+				}
+			} else if completeInboundIndex(idx) {
+				refreshBaseline = false
+				observedEpoch, observedCursor = idx.StoreEpoch, idx.Cursor
+				admission, evidence, assessErr := d.folder.AssessInboundSnapshot(
+					id, pr.name(), short, idx.StoreEpoch, idx.Cursor, idx.Reset, true, false, idx.Files,
+				)
+				if assessErr != nil || (admission.State != folder.MassChangeAllowed && admission.State != folder.MassChangePermitGranted) {
+					held = true
+					exactDecisionWait := admission.State == folder.MassChangeDecisionRequired ||
+						admission.State == folder.MassChangeDeclinedState
+					heldReassess = !exactDecisionWait
+					if heldReassess && heldReassessDelay == 0 {
+						heldReassessDelay = time.Second
+					}
+					if exactDecisionWait {
+						heldReassessDelay = 0
+					}
+					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+					d.changed()
+					continue
+				}
+				heldReassess = false
+				heldReassessDelay = 0
+				sort.Slice(idx.Files, func(i, j int) bool { return idx.Files[i].Name < idx.Files[j].Name })
+				pinned = &peerMassSnapshot{index: idx, evidence: evidence}
+				held = false
+				heldReassess = false
+				heldReassessDelay = 0
+				queue.acceptPinned(id, idx.StoreEpoch, idx.Cursor, idx.Files, func(fi folder.FileInfo) bool {
+					return evidence.Allows(id, short, idx.StoreEpoch, idx.Cursor, fi)
+				})
+			} else {
+				if idx.StoreEpoch != "" {
+					observedEpoch, observedCursor = idx.StoreEpoch, idx.Cursor
+				}
+				refreshBaseline = false
+				held = true
+				heldReassess = true
+				if heldReassessDelay == 0 {
+					heldReassessDelay = time.Second
+				}
+				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+				d.changed()
+				if idx.StoreEpoch == "" {
+					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, time.Minute) {
+					case peerPollLAN:
+						addr, attempt = "", 0
+					case peerPollMassDecision:
+						refreshBaseline = true
+					default:
+						refreshBaseline = true
 					}
 				}
+				continue
 			}
-			if !haveCursor || idx.StoreEpoch != epoch || idx.Cursor != since || idx.Reset || len(idx.Files) != 0 {
-				queue.accept(id, idx.StoreEpoch, idx.Cursor, idx.Reset, idx.Files)
+		}
+		if protection && held && polling && idx == nil {
+			pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+			d.changed()
+			delay := time.Second
+			if observedEpoch == "" {
+				delay = time.Minute
+			}
+			switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, delay) {
+			case peerPollLAN:
+				addr, attempt = "", 0
+			case peerPollMassDecision:
+				refreshBaseline = true
+			default:
+				if observedEpoch == "" {
+					refreshBaseline = true
+				}
+			}
+			continue
+		}
+		if protection && pinned != nil {
+			if pinned.evidence.Permit() == nil && d.massChangeBlocksCollection() {
+				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+				d.changed()
+				sleepCtx(ctx, time.Second)
+				continue
+			}
+			if queue.pinnedInvalidated(id, pinned.index.StoreEpoch, pinned.index.Cursor) {
+				if permit := pinned.evidence.Permit(); permit != nil {
+					_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+				}
+				queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
+				pinned = nil
+				ackIndex = nil
+				held = false
+				refreshBaseline = true
+				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+				d.changed()
+				continue
+			}
+			if queue.pinnedNeedsWindow(id, pinned.index.StoreEpoch, pinned.index.Cursor) {
+				queue.acceptPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor, pinned.index.Files, func(fi folder.FileInfo) bool {
+					return pinned.evidence.Allows(id, short, pinned.index.StoreEpoch, pinned.index.Cursor, fi)
+				})
+			}
+			if queue.pinnedComplete(id, pinned.index.StoreEpoch, pinned.index.Cursor) {
+				completed, completeErr := d.folder.CompleteInboundSnapshot(
+					pinned.evidence, true, true, false, pinned.index.Files,
+				)
+				if completeErr != nil || !completed ||
+					!queue.publishPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor) {
+					if permit := pinned.evidence.Permit(); permit != nil {
+						_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+					}
+					queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
+					pinned = nil
+					ackIndex = nil
+					held = false
+					refreshBaseline = true
+					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+					d.changed()
+					continue
+				}
+				ackIndex = pinned.index
+				pinned = nil
+				held = false
 			}
 		}
 		due := queue.due(id, time.Now(), 64)
 		if len(due) > 0 {
 			pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateSyncing, true })
 			d.changed()
-			applied, failed := d.applyPeerDue(ctx, client, addr, id, short, queue.activeEpoch(id), queue.activeCursor(id), due, queue, peerProgress{d, pr})
+			var applied, failed int
+			var invalidated bool
+			if protection && pinned != nil {
+				applied, failed, invalidated = d.applyPeerDueWithEvidence(
+					ctx, client, addr, id, short, pinned.index.StoreEpoch, pinned.index.Cursor,
+					due, queue, peerProgress{d, pr}, pinned.evidence,
+				)
+			} else {
+				applied, failed = d.applyPeerDue(ctx, client, addr, id, short, queue.activeEpoch(id), queue.activeCursor(id), due, queue, peerProgress{d, pr})
+			}
 			pr.set(func(s *PeerStatus) { s.Syncing, s.Progress = false, nil })
 			if ctx.Err() != nil {
 				return // пауза или удаление пира: статус уже выставил syncPeers
+			}
+			if invalidated && pinned != nil {
+				if permit := pinned.evidence.Permit(); permit != nil {
+					_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+				}
+				queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
+				observedEpoch, observedCursor = pinned.index.StoreEpoch, pinned.index.Cursor
+				pinned = nil
+				ackIndex = nil
+				held = true
+				heldReassess = true
+				if heldReassessDelay == 0 {
+					heldReassessDelay = time.Second
+				}
+				refreshBaseline = false
+				pr.set(func(s *PeerStatus) { s.State, s.Failed = StateRetry, failed })
+				d.changed()
+				continue
 			}
 			if applied > 0 {
 				d.Log.Printf("%s: применено изменений: %d", pr.name(), applied)
@@ -969,7 +1222,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		pr.set(func(s *PeerStatus) { s.State, s.LastSync, s.Failed = StateSynced, time.Now(), 0 })
 		d.changed()
 
-		if now := time.Now(); lastCollect.IsZero() || now.Sub(lastCollect) >= time.Hour {
+		if now := time.Now(); (lastCollect.IsZero() || now.Sub(lastCollect) >= time.Hour) && !d.massChangeBlocksCollection() {
 			if _, err := d.folder.CollectTombstones(now); err != nil {
 				d.Log.Printf("tombstone collection: %v", err)
 			}

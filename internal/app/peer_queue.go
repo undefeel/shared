@@ -39,12 +39,16 @@ type peerPending struct {
 // peerIndex keeps only constant-size continuation state. FileInfo values live
 // in pending only until durable apply; replay advances from boundary.
 type peerIndex struct {
-	epoch     string
-	cursor    uint64
-	boundary  string
-	windowEnd string
-	remaining int
-	exhausted bool
+	epoch       string
+	cursor      uint64
+	boundary    string
+	windowEnd   string
+	remaining   int
+	offset      int
+	exhausted   bool
+	pinned      bool
+	published   bool
+	invalidated bool
 }
 
 func newPeerQueue() *peerQueue {
@@ -129,6 +133,127 @@ func (q *peerQueue) accept(peer, epoch string, cursor uint64, reset bool, files 
 	return true
 }
 
+// acceptPinned queues selected records from one already-sorted complete
+// snapshot. It retains only one bounded window; offset avoids rescanning the
+// full snapshot when a window drains.
+func (q *peerQueue) acceptPinned(peer, epoch string, cursor uint64, files []folder.FileInfo, allow func(folder.FileInfo) bool) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending == nil {
+		q.pending = make(map[peerItemKey]peerPending)
+	}
+	if q.indexes == nil {
+		q.indexes = make(map[string]peerIndex)
+	}
+	if q.cursors == nil {
+		q.cursors = make(map[string]peerCursor)
+	}
+	index, ok := q.indexes[peer]
+	if !ok || !index.pinned || index.published || index.invalidated || index.epoch != epoch || index.cursor != cursor {
+		for key := range q.pending {
+			if key.peer == peer {
+				delete(q.pending, key)
+			}
+		}
+		index = peerIndex{epoch: epoch, cursor: cursor, pinned: true}
+	}
+	if index.remaining != 0 || index.exhausted {
+		q.indexes[peer] = index
+		return index.exhausted && index.remaining == 0
+	}
+
+	space := peerPendingLimit - len(q.pending)
+	added := 0
+	var end string
+	for i := index.offset; i < len(files); {
+		fi := files[i]
+		if allow != nil && !allow(fi) {
+			i++
+			index.offset = i
+			continue
+		}
+		if added == space {
+			break
+		}
+		fi.Disk = ""
+		fi.Version = fi.Version.Copy()
+		q.pending[peerItemKey{peer, epoch, fi.Name}] = peerPending{info: fi}
+		end = fi.Name
+		added++
+		i++
+		index.offset = i
+	}
+	if added > 0 {
+		index.windowEnd = end
+		index.remaining = added
+	}
+	index.exhausted = index.offset == len(files)
+	q.indexes[peer] = index
+	return index.exhausted && index.remaining == 0
+}
+
+// pinnedInvalidated reports that an exhausted failure policy invalidated the
+// pinned set instead of completing it.
+func (q *peerQueue) pinnedInvalidated(peer, epoch string, cursor uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	index, ok := q.indexes[peer]
+	return ok && index.pinned && index.invalidated && index.epoch == epoch && index.cursor == cursor
+}
+
+// pinnedNeedsWindow reports that the prior bounded window drained before the
+// complete snapshot was exhausted.
+func (q *peerQueue) pinnedNeedsWindow(peer, epoch string, cursor uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	index, ok := q.indexes[peer]
+	return ok && index.pinned && !index.invalidated && index.epoch == epoch && index.cursor == cursor &&
+		index.remaining == 0 && !index.exhausted
+}
+
+// pinnedComplete reports that every selected record has left the queue and the
+// full snapshot was scanned, but it has not yet been published as a cursor.
+func (q *peerQueue) pinnedComplete(peer, epoch string, cursor uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	index, ok := q.indexes[peer]
+	return ok && index.pinned && !index.invalidated && index.epoch == epoch && index.cursor == cursor &&
+		index.remaining == 0 && index.exhausted && !index.published
+}
+
+// publishPinned exposes a provisional cursor only after folder-level exact-set
+// completion has been revalidated.
+func (q *peerQueue) publishPinned(peer, epoch string, cursor uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	index, ok := q.indexes[peer]
+	if !ok || !index.pinned || index.invalidated || index.epoch != epoch || index.cursor != cursor ||
+		index.remaining != 0 || !index.exhausted || index.published {
+		return false
+	}
+	index.published = true
+	q.indexes[peer] = index
+	q.cursors[peer] = peerCursor{epoch: epoch, cursor: cursor}
+	return true
+}
+
+// abandonPinned drops the provisional set but preserves the last published
+// cursor. The caller must force a fresh complete index before accepting again.
+func (q *peerQueue) abandonPinned(peer, epoch string, cursor uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	index, ok := q.indexes[peer]
+	if !ok || !index.pinned || index.epoch != epoch || index.cursor != cursor {
+		return
+	}
+	for key := range q.pending {
+		if key.peer == peer && key.epoch == epoch {
+			delete(q.pending, key)
+		}
+	}
+	delete(q.indexes, peer)
+}
+
 func samePeerVersion(a, b folder.FileInfo) bool {
 	return a.Hash == b.Hash && a.Version.Compare(b.Version) == folder.Equal
 }
@@ -166,7 +291,7 @@ func (q *peerQueue) completeEntry(peer, epoch string) {
 	index.remaining--
 	if index.remaining == 0 {
 		index.boundary = index.windowEnd
-		if index.exhausted {
+		if index.exhausted && !index.pinned {
 			q.cursors[peer] = peerCursor{epoch: index.epoch, cursor: index.cursor}
 		}
 	}
@@ -187,7 +312,12 @@ func (q *peerQueue) failed(peer, epoch string, info folder.FileInfo, now time.Ti
 		// поллинг возобновится, а запись вернётся из следующего окна, когда
 		// пир пришлёт её заново.
 		delete(q.pending, key)
-		q.completeEntry(peer, epoch)
+		if index, exists := q.indexes[peer]; exists && index.epoch == epoch && index.pinned {
+			index.invalidated = true
+			q.indexes[peer] = index
+		} else {
+			q.completeEntry(peer, epoch)
+		}
 		return
 	}
 	item.next = now.Add(peerRetryDelay(item.attempts))
@@ -275,6 +405,9 @@ func (q *peerQueue) canPoll(peer string) bool {
 	index, exists := q.indexes[peer]
 	if !exists {
 		return true
+	}
+	if index.pinned && !index.published {
+		return false
 	}
 	return index.remaining == 0 && len(q.pending) < peerPendingLimit
 }
