@@ -55,7 +55,8 @@
 | 07-06E | Общий резерв места, обслуживание и удаление версии | 07-06CF, 07-07AF | `internal/folder/history_policy.go`, бюджет, восстановление | L3 / luna | done | task_b978d5644493 | ctx_92e2663d5c37 |
 | 07-06EF | Первая версия, повторная проверка 10% и учёт поздней правки | 07-06E | `internal/folder/history_{policy,budget}.go`, тесты | L3 / luna | done | task_95e6bed53c29 | ctx_69010ea9f923 |
 | 07-06M | Восстановление и плановая очистка истории в демоне | 07-06EF | `internal/app/{daemon,history_maintenance}.go` | L3 / luna | done | task_71da16a7a5d0 | ctx_e24e1b39cbe4 |
-| 07-06 | Допуск входящих изменений по квотам и учёт сохранённых версий | 07-02F2, 07-06EF/M | `internal/folder/` — загрузки, подготовка, фиксация и учёт истории | L3 / luna | in_progress | task_695db7f140ec | ctx_632fc2642c7f |
+| 07-06 | Допуск входящих изменений по квотам и учёт сохранённых версий | 07-02F2, 07-06EF/M | `internal/folder/` — загрузки, подготовка, фиксация и учёт истории | L3 / luna | review | task_695db7f140ec | ctx_632fc2642c7f |
+| 07-06F | Согласованный допуск без полного обхода корня на каждый файл | 07-06 | `internal/folder/` — резервы, жизненный цикл корня и снимков | L3 / luna | in_progress | task_2e7a0079b3db | ctx_d68baeedcb12 |
 | 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | done | task_9cb28d069161 | ctx_62e4e3875d3d |
 | 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | done | task_0f4b16d3dcac | ctx_f38fc5b8594e |
 | 07-07B | Клиент control и CLI истории и решений | Контракт 07-control | `internal/app/control.go`, `cmd/sharedir/`, `internal/i18n/` | L3 / luna | done | task_fdcf888a8881 | ctx_f303336717b2 |
