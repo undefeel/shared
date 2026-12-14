@@ -7,7 +7,11 @@ import (
 
 // WriteStats is an immutable snapshot of persistence and staging activity
 // observed by one Folder lifetime. Persistence bytes count hooked writes;
-// clone and delta totals count their actual operations and payloads.
+// clone and delta totals count their actual operations and payloads. Full-body
+// counters are logical bytes at the staging-file, Fetcher-writer, and decoded
+// batch-result boundaries. They are not raw network frames or physical media
+// writes; unread transport data and OS/device write amplification are not
+// observable at these boundaries.
 type WriteStats struct {
 	IndexBytes               uint64 `json:"index_bytes"`
 	JournalBytes             uint64 `json:"journal_bytes"`
@@ -19,11 +23,17 @@ type WriteStats struct {
 	DeltaPatchBytes          uint64 `json:"delta_patch_bytes"`
 	DeltaPayloadBytes        uint64 `json:"delta_payload_bytes"`
 	DeltaNetworkBytesAvoided uint64 `json:"delta_network_bytes_avoided"`
-	DurableGroups            uint64 `json:"durable_groups"`
-	FsyncAttempts            uint64 `json:"fsync_attempts"`
-	FullSyncAttempts         uint64 `json:"full_sync_attempts"`
-	BarrierFsyncAttempts     uint64 `json:"barrier_fsync_attempts"`
-	FlushFailures            uint64 `json:"flush_failures"`
+	// FullBodyStagingBytes counts positive bytes accepted by full-body staging-file writes.
+	FullBodyStagingBytes uint64 `json:"full_body_staging_bytes"`
+	// SingleFetchPayloadBytes counts bytes delivered to the ordinary full-body Fetcher writer, including limit-rejected excess.
+	SingleFetchPayloadBytes uint64 `json:"single_fetch_payload_bytes"`
+	// BatchPayloadBytes counts decoded bodies returned by fetchBatch, including bodies unused during staging.
+	BatchPayloadBytes    uint64 `json:"batch_payload_bytes"`
+	DurableGroups        uint64 `json:"durable_groups"`
+	FsyncAttempts        uint64 `json:"fsync_attempts"`
+	FullSyncAttempts     uint64 `json:"full_sync_attempts"`
+	BarrierFsyncAttempts uint64 `json:"barrier_fsync_attempts"`
+	FlushFailures        uint64 `json:"flush_failures"`
 }
 
 // folderWriteAccounting keeps a bounded set of per-Folder atomic totals.
@@ -40,6 +50,9 @@ type folderWriteAccounting struct {
 	deltaPatchBytes          atomic.Uint64
 	deltaPayloadBytes        atomic.Uint64
 	deltaNetworkBytesAvoided atomic.Uint64
+	fullBodyStagingBytes     atomic.Uint64
+	singleFetchPayloadBytes  atomic.Uint64
+	batchPayloadBytes        atomic.Uint64
 	durableGroups            atomic.Uint64
 	fsyncAttempts            atomic.Uint64
 	fullSyncAttempts         atomic.Uint64
@@ -96,6 +109,23 @@ func (a *folderWriteAccounting) addDeltaPayloadBytes(n int) {
 		a.deltaPayloadBytes.Add(uint64(n))
 	}
 }
+func (a *folderWriteAccounting) addFullBodyStagingBytes(n int64) {
+	if a != nil && n > 0 {
+		a.fullBodyStagingBytes.Add(uint64(n))
+	}
+}
+
+func (a *folderWriteAccounting) addSingleFetchPayloadBytes(n uint64) {
+	if a != nil && n > 0 {
+		a.singleFetchPayloadBytes.Add(n)
+	}
+}
+
+func (a *folderWriteAccounting) addBatchPayloadBytes(n int) {
+	if a != nil && n > 0 {
+		a.batchPayloadBytes.Add(uint64(n))
+	}
+}
 
 func (a *folderWriteAccounting) addDeltaNetworkBytesAvoided(targetSize int64, received uint64) {
 	if a == nil || targetSize <= 0 {
@@ -136,6 +166,9 @@ func (a *folderWriteAccounting) snapshot() WriteStats {
 		DeltaPatchBytes:          a.deltaPatchBytes.Load(),
 		DeltaPayloadBytes:        a.deltaPayloadBytes.Load(),
 		DeltaNetworkBytesAvoided: a.deltaNetworkBytesAvoided.Load(),
+		FullBodyStagingBytes:     a.fullBodyStagingBytes.Load(),
+		SingleFetchPayloadBytes:  a.singleFetchPayloadBytes.Load(),
+		BatchPayloadBytes:        a.batchPayloadBytes.Load(),
 		DurableGroups:            a.durableGroups.Load(),
 		FsyncAttempts:            a.fsyncAttempts.Load(),
 		FullSyncAttempts:         a.fullSyncAttempts.Load(),

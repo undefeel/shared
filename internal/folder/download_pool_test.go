@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,42 @@ import (
 	"testing"
 	"time"
 )
+
+func TestBatchPayloadAccountingAtCallbackBoundary(t *testing.T) {
+	n := newNode(t, "A")
+	defer n.f.Close()
+	before := n.f.WriteStats()
+	records := []FileInfo{
+		incoming("body", Vector{"B": 1}, 200e9),
+		incoming("body", Vector{"B": 1}, 200e9),
+	}
+	records[0].Name = "batch-staged"
+	records[1].Name = "batch-missing"
+	fetchErr := errors.New("partial batch response")
+	applied, failed, err := n.f.ApplyRemoteBatch(context.Background(), "B", records, func(context.Context) (map[string][]byte, error) {
+		return map[string][]byte{
+			"batch-staged": []byte("body"),
+			"unused":       []byte("loose"),
+		}, fetchErr
+	}, nil, nil)
+	if !errors.Is(err, fetchErr) {
+		t.Fatalf("batch error=%v, want callback error", err)
+	}
+	if applied != 1 || failed != 1 {
+		t.Fatalf("batch applied=%d failed=%d, want 1/1", applied, failed)
+	}
+
+	after := n.f.WriteStats()
+	if got := after.BatchPayloadBytes - before.BatchPayloadBytes; got != uint64(len("body")+len("loose")) {
+		t.Fatalf("batch payload bytes=%d, want decoded returned body bytes %d", got, len("body")+len("loose"))
+	}
+	if got := after.FullBodyStagingBytes - before.FullBodyStagingBytes; got != uint64(len("body")) {
+		t.Fatalf("batch staging bytes=%d, want staged body bytes %d", got, len("body"))
+	}
+	if after.SingleFetchPayloadBytes != before.SingleFetchPayloadBytes {
+		t.Fatalf("single-fetch payload changed during batch: before=%d after=%d", before.SingleFetchPayloadBytes, after.SingleFetchPayloadBytes)
+	}
+}
 
 func TestDownloadPoolSharedAcrossApplyRemoteCalls(t *testing.T) {
 	n := newNode(t, "A")
