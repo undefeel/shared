@@ -13,6 +13,8 @@
 
 - Уточнение после 07-06D: оригинал сохраняется переименованием, отдельный снимок только при CoW. Без CoW поздняя правка меняет историческое содержимое. После 7/30 дней удалять только проверенные неизменённые версии; запись через старый дескриптор в момент очистки или позднее может потеряться. Одна операция — одна версия, одинаковые данные считать один раз, разошедшиеся — суммарно. Конфликт имён `.sharedir-history` блокирует синхронизацию без изменения чужого каталога.
 
+- Решение по 07-08D: для удалений и замен ждать 5 секунд тишины, максимум 2 минуты от начала серии; порог проверять сразу. Решение сохранять рядом с индексом в `mass-change.json` без миграции. Старый демон блокировку не понимает, откат при активной защите небезопасен. После перезапуска при частичном применении требовать повторного подтверждения остатка.
+
 ## Реестр ревью
 
 Это выводы статического ревью рабочего дерева, а не результаты воспроизведения. Перед исправлением подтвердить сценарий на временных данных. Если не подтверждается — зафиксировать, какой инвариант его исключает. Не выдавать риск за состоявшуюся потерю данных.
@@ -35,18 +37,22 @@
 |---|---|---|---|---|---|---|---|
 | 07-01 | Повтор очистки G5 без потери родителя | 06 | `internal/folder/{group_commit,apply_group,group_recovery}.go` | L3 / luna | done (интеграция координатором) | task_33948889e7a8 | ctx_e7134d67f3e6 |
 | 07-02A | Изоляция каталога истории | 07-06D | `internal/folder/history_root.go`, скан, корень | L3 / luna | in_progress | task_93af740cd280 | ctx_45ab74727ec5 |
-| 07-02B | Проверенный снимок только через CoW | 07-06D | `internal/folder/history_clone.go` | L3 / luna | in_progress | task_db7024f1b300 | ctx_2ec912578d42 |
-| 07-02C | Устойчивая запись метаданных версии | 07-06D | `internal/folder/history_manifest.go` | L3 / luna | in_progress | task_f398a1b2cd76 | ctx_0022472a89f8 |
+| 07-02B | Проверенный снимок только через CoW | 07-06D | `internal/folder/history_clone.go` | L3 / luna | review | task_db7024f1b300 | ctx_2ec912578d42 |
+| 07-02BF | Безопасная очистка и бит исполнения | 07-02B | `internal/folder/history_clone.go` | L2 / luna | in_progress | task_450fa0a430af | ctx_d7b0d0fce729 |
+| 07-02C | Устойчивая запись метаданных версии | 07-06D | `internal/folder/history_manifest.go` | L3 / luna | done | task_f398a1b2cd76 | ctx_0022472a89f8 |
 | 07-02 | Сохранение поздней правки при замене и удалении | 07-01, 07-02A/B/C | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / luna | in_progress | — | — |
 | 07-03 | Согласованные Pair, Unpair и Reload | 06 | `internal/app/daemon.go`, `internal/config/config.go`, `internal/folder/peerstate.go` | L3 / luna | done | task_663118048c9c | ctx_a8f9ea265df3 |
 | 07-03F | Сохранить имя из LAN и ограничить успешный повтор Unpair конкретным ID | 07-03 | `internal/app/{daemon,peer_membership_test}.go` | L2 / luna | done | task_1a8ba2346828 | ctx_6e0568e9a663 |
 | 07-04 | Восстановление watcher и честный лог | 07-03 при интеграции | `internal/app/{daemon,scan_schedule,daemon_watch_test}.go` | L2 / luna | done | task_cac3df5971d1 | ctx_fe0b5c6590dd |
 | 07-05 | Подписка Linux только внутри корня | 06 | `internal/folder/{watch_linux,watch_events,watch_test}.go` | L2 / luna | done (интеграция координатором) | task_0a162f515960 | ctx_07ecbd0cf15b |
 | 07-06D | Дизайн передачи захвата в историю | 06 | `plan/specs/07-06.plan.md` | L4 / luna | done | task_b68e8bfebb07 | ctx_10309e3c4116 |
-| 07-06A | Резервирование квот и сроки | 07-06D | `internal/folder/history_budget.go` | L3 / luna | in_progress | task_56978909d718 | ctx_02cbc9b563f9 |
+| 07-06A | Резервирование квот и сроки | 07-06D | `internal/folder/history_budget.go` | L3 / luna | done | task_56978909d718 | ctx_02cbc9b563f9 |
+| 07-06B | Учёт версий и поздних правок | 07-06A, 07-02C | `internal/folder/history_inventory.go` | L3 / luna | in_progress | task_5af15bd7e18d | ctx_d50e24d6d218 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
 | 07-07 | Просмотр и безопасное восстановление версий | 07-06 | `internal/folder/`, `internal/app/control.go`, `cmd/sharedir/` | L3 / sol | todo | — | — |
-| 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | in_progress | task_2a4a620f0e41 | ctx_7daf371e9008 |
+| 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | done | task_2a4a620f0e41 | ctx_7daf371e9008 |
+| 07-08A | Подсчёт и отпечаток набора | 07-08D | `internal/folder/mass_classify.go` | L3 / luna | in_progress | task_a1d8531b39f5 | ctx_9fc3dd20faae |
+| 07-08B | Отдельная запись решения | 07-08D | `internal/folder/mass_record.go` | L3 / luna | in_progress | task_0929526f355e | ctx_49f727b1dd6d |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
 | 07-09 | История и подтверждения в меню macOS | 07-08 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / sol | todo | — | — |
 | 07-10 | История и подтверждения в Linux | 07-08 | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / sol | todo | — | — |
