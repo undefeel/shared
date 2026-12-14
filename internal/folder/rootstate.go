@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -219,7 +220,31 @@ func (f *Folder) SetConfiguredRoot(configuredPath string) error {
 	if p == f.Root {
 		return nil
 	}
+	f.saveMu.Lock()
+	f.mu.Lock()
+	massEnabled := f.massEnabled
+	f.mu.Unlock()
+	if massEnabled {
+		current, err := f.ensureMassReadyLocked()
+		if err != nil {
+			f.saveMu.Unlock()
+			return err
+		}
+		if current != nil {
+			if err := f.persistMassRecordLocked(nil); err != nil {
+				f.saveMu.Unlock()
+				return err
+			}
+			f.invalidatePendingMassRequest(current, MassChangeCodeStale)
+		}
+		f.mu.Lock()
+		f.massPermit = nil
+		f.mu.Unlock()
+	}
+	f.saveMu.Unlock()
 	f.Root = p
+	f.scanWindow = nil
+	f.setOutboundDeadline(time.Time{})
 	f.mu.Lock()
 	f.blocked = nil
 	f.mu.Unlock()
@@ -264,7 +289,10 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	}
 	f.saveMu.Lock()
 	f.mu.Lock()
-	baseline := &scanBaseline{root: f.root, generation: f.generation, durable: f.durableGeneration, confirmed: f.confirmedGeneration, clock: f.clock, files: make(map[string]*FileInfo), ignore: append([]string(nil), f.ignore...)}
+	baseline := &scanBaseline{root: f.root, generation: f.generation, durable: f.durableGeneration, confirmed: f.confirmedGeneration, clock: f.clock, binding: f.binding, files: make(map[string]*FileInfo), ignore: append([]string(nil), f.ignore...)}
+	if f.store != nil {
+		baseline.storeID = f.store.state.StoreID
+	}
 	c := &Folder{Root: p, root: r, binding: binding, statePath: f.statePath, me: f.me, log: f.log,
 		confirmedGeneration: f.confirmedGeneration + 1, files: map[string]*FileInfo{}, clock: f.clock,
 		generation: f.generation, durableGeneration: f.durableGeneration, persistHooks: f.persistHooks,
@@ -288,6 +316,8 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	var patterns []string
 	var cache map[string]scanHashCache
 	var observed map[string]scanStat
+	var massPermit *MassChangePermit
+	var massAssessment MassChangeAssessment
 	if action == "rebind" {
 		indexed := make(map[string]bool, len(c.files))
 		for name, fi := range c.files {
@@ -327,6 +357,27 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	if err = c.validateHistoryCandidate(binding); err != nil {
 		return err
 	}
+	if action == "reset" {
+		f.mu.Lock()
+		massEnabled := f.massEnabled
+		f.mu.Unlock()
+		if massEnabled {
+			current, massErr := f.ensureMassReadyLocked()
+			if massErr != nil {
+				return massErr
+			}
+			if current != nil {
+				if massErr = f.persistMassRecordLocked(nil); massErr != nil {
+					return massErr
+				}
+				f.invalidatePendingMassRequest(current, MassChangeCodeStale)
+			}
+			f.mu.Lock()
+			f.massPermit = nil
+			f.outboundDeadline = time.Time{}
+			f.mu.Unlock()
+		}
+	}
 	if action == "reset" && f.store != nil {
 		c.files = map[string]*FileInfo{}
 		err = f.resetStore(c, token)
@@ -350,7 +401,8 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 		if c.store != nil {
 			c.wireStore()
 		}
-		err = c.commitScan(candidate, patterns, cache, true)
+		massPermit, massAssessment, err = c.commitScanForRebind(candidate, patterns, cache, f,
+			&MassChangeRootBinding{Path: binding.Path, Device: binding.Device, Inode: binding.Inode}, token)
 		if err == nil {
 			err = c.save()
 		}
@@ -374,6 +426,8 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	f.root, f.Root, f.binding, f.blocked = r, p, binding, nil
 	f.files, f.clock, f.confirmedGeneration = c.files, c.clock, c.confirmedGeneration
 	f.ignore, f.hashCache, f.lastScan = c.ignore, c.hashCache, c.lastScan
+	f.scanWindow = nil
+	f.outboundDeadline = time.Time{}
 	f.generation, f.durableGeneration = c.generation, c.durableGeneration
 	f.notify()
 	f.mu.Unlock()
@@ -388,7 +442,149 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	if old != nil {
 		_ = old.Close()
 	}
+	if massPermit != nil {
+		if err := f.CompleteMassChange(massPermit, massAssessment); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// revalidateRootOutbound performs a fresh full assessment for an outbound root
+// proposal. It deliberately leaves the root latch and candidate unpublished.
+func (f *Folder) revalidateRootOutbound(ctx context.Context) error {
+	f.scanMu.Lock()
+	if err := ctx.Err(); err != nil {
+		f.scanMu.Unlock()
+		return err
+	}
+	blocked := f.Blocked()
+	if blocked == nil {
+		f.scanMu.Unlock()
+		return massChangeError(MassChangeCodeRootBlocked)
+	}
+	p, err := filepath.Abs(f.Root)
+	if err != nil {
+		f.scanMu.Unlock()
+		return err
+	}
+	f.saveMu.Lock()
+	f.mu.Lock()
+	baseline := &scanBaseline{
+		root: f.root, generation: f.generation, durable: f.durableGeneration,
+		confirmed: f.confirmedGeneration, clock: f.clock, binding: f.binding,
+		files: make(map[string]*FileInfo, len(f.files)), ignore: append([]string(nil), f.ignore...),
+		cache: make(map[string]scanHashCache, len(f.hashCache)),
+	}
+	if f.store != nil {
+		baseline.storeID = f.store.state.StoreID
+	}
+	for name, fi := range f.files {
+		copy := *fi
+		copy.Version = fi.Version.Copy()
+		baseline.files[name] = &copy
+	}
+	f.mu.Unlock()
+	f.saveMu.Unlock()
+	f.scanMu.Unlock()
+
+	r, err := openRootFS(p)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	targetBinding, err := bindingOf(r, p)
+	if err != nil {
+		return err
+	}
+	c := &Folder{Root: p, root: r, binding: targetBinding, statePath: f.statePath, me: f.me,
+		files: baseline.files, clock: baseline.clock, ignore: baseline.ignore, changed: make(chan struct{})}
+	if err = c.validateHistoryCandidate(targetBinding); err != nil {
+		return err
+	}
+	indexed := make(map[string]bool, len(baseline.files))
+	for name, fi := range baseline.files {
+		if !fi.Deleted {
+			indexed[name] = true
+		}
+	}
+	scanPath := p
+	candidate, patterns, cache, observed, err := c.buildScan(ctx, c.rootScanIO(), r, indexed, true, &scanPath)
+	if err != nil {
+		return err
+	}
+	if err = c.validateHistoryCandidate(targetBinding); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	currentBlocked := f.Blocked()
+	if currentBlocked == nil || currentBlocked.Token != blocked.Token || f.Root != p || !f.baselineMatches(baseline) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	currentRoot, err := openRootFS(p)
+	if err != nil {
+		return err
+	}
+	currentBinding, bindingErr := bindingOf(currentRoot, p)
+	closeErr := currentRoot.Close()
+	if bindingErr != nil || closeErr != nil || currentBinding != targetBinding {
+		return ErrScanPending
+	}
+	if err = validateScan(r, observed, baseline.files, candidate, patterns); err != nil {
+		return err
+	}
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	plan, err := makeScanPlan(baseline.files, baseline.clock, baseline.ignore, candidate, patterns, cache, nil, nil, true, f.me)
+	if err != nil {
+		return err
+	}
+	assessment := MassChangeAssessment{
+		Direction: MassChangeOutbound, Source: MassChangeSourceRoot,
+		BaselineGeneration: baseline.durable, Baseline: plan.baseline,
+		Candidate: plan.candidate, Selected: plan.selected,
+		CandidateContextDigest: plan.contextDigest,
+		RootBinding:            &MassChangeRootBinding{Path: targetBinding.Path, Device: targetBinding.Device, Inode: targetBinding.Inode},
+	}
+	prepared, err := prepareMassAssessment(assessment)
+	if err != nil {
+		return err
+	}
+	admission, err := f.assessMassChangeLocked(prepared)
+	if isMassChangeCode(err, MassChangeCodeDeclined) {
+		f.scanWindow = nil
+		f.setOutboundDeadline(time.Time{})
+		return ErrScanHeld
+	}
+	if err != nil {
+		return err
+	}
+	if admission.State == MassChangeDecisionRequired || admission.State == MassChangeAwaitingRootConfirmation ||
+		admission.State == MassChangeInProgress || admission.State == MassChangeRevalidating {
+		f.scanWindow = nil
+		f.setOutboundDeadline(time.Time{})
+		return ErrScanHeld
+	}
+	if admission.State == MassChangeAllowed {
+		if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
+			now := f.persistHooks.clockNow()
+			window := f.stageOutboundWindowAt(plan, prepared, now)
+			if now.Before(window.scanDeadlineFor()) {
+				return ErrScanHeld
+			}
+			f.setOutboundDeadline(time.Time{})
+		} else {
+			f.scanWindow = nil
+			f.setOutboundDeadline(time.Time{})
+		}
+	}
+	// The root latch still requires an explicit retry of Confirm.
+	return ErrScanHeld
 }
 
 // A durable reset marker is the switch point. Restart completes replacement

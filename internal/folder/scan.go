@@ -550,18 +550,35 @@ func (f *Folder) buildScopedScan(ctx context.Context, ioops scanIO, r *rootFS, i
 }
 
 func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool) error {
+	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, nil, nil)
+}
+
+func (f *Folder) commitScanScoped(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string) error {
+	return f.commitScanWithAdmission(found, patterns, hashCache, allowEmpty, scopes, nil)
+}
+
+func (f *Folder) commitScanForRebind(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, owner *Folder, rootBinding *MassChangeRootBinding, rootToken string) (*MassChangePermit, MassChangeAssessment, error) {
+	gate := &scanCommitAdmission{owner: owner, source: MassChangeSourceRoot, rootBinding: rootBinding, rootToken: rootToken}
+	err := f.commitScanWithAdmission(found, patterns, hashCache, true, nil, gate)
+	return gate.permit, gate.assessment, err
+}
+
+func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []string, hashCache map[string]scanHashCache, allowEmpty bool, scopes []string, gate *scanCommitAdmission) error {
+	owner := f
+	source := MassChangeSourceScan
+	if gate != nil {
+		owner, source = gate.owner, gate.source
+		if owner == nil {
+			return massChangeError(MassChangeCodeInvalid)
+		}
+	}
 	if err := f.validateHistoryRoot(); err != nil {
 		if allowEmpty {
 			return err
 		}
 		return f.latchHistoryCollision(err)
 	}
-	// Keep the final binding check in the commit path: a root replaced after
-	// the walk must not publish a candidate collected from another directory.
-	// scanMu is held by Scan; guardRoot persists any resulting latch itself.
 	if allowEmpty {
-		// A private confirmation candidate must never persist a latch into the
-		// live store if its new root changed during preparation.
 		current, err := openRootFS(f.Root)
 		if err != nil {
 			return ErrScanPending
@@ -575,22 +592,19 @@ func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashC
 	} else if err := f.guardRoot(); err != nil {
 		return err
 	}
+
 	f.saveMu.Lock()
-	// Локальный скан фиксируется кадром мимо группового коммита: сначала
-	// обрабатываем оставшийся интент, чтобы не обгонять группу.
 	if err := f.resolvePendingIntentLocked(); err != nil {
 		f.saveMu.Unlock()
 		return err
 	}
-	f.mu.Lock()
-	next := make(map[string]*FileInfo, len(f.files)+len(found))
-	for k, v := range f.files {
-		c := *v
-		c.Version = v.Version.Copy()
-		next[k] = &c
+	var protection bool
+	if owner != f {
+		owner.mu.Lock()
+		protection = owner.massEnabled
+		owner.mu.Unlock()
 	}
-	// Decide against the same current files snapshot used to build next. Release
-	// both locks before blockRoot persists the latch through saveMu.
+	f.mu.Lock()
 	visibleExisting := false
 	for name := range f.files {
 		if !ignoredWith(patterns, name) {
@@ -603,70 +617,158 @@ func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashC
 		f.saveMu.Unlock()
 		return f.blockRoot("root_empty", "scan found no regular files in a nonempty index")
 	}
-	defer f.saveMu.Unlock()
-	clock := f.clock
-	tick := func(v Vector) uint64 {
-		for _, n := range v {
-			if n > clock {
-				clock = n
+	if owner == f {
+		protection = f.massEnabled
+		if protection && f.massRecord != nil && f.massRecord.Status.Direction == string(MassChangeInbound) {
+			// The inbound gate owns the sidecar until its existing apply/recovery
+			// protocol finishes. Keep ordinary local scans compatible and discard
+			// only the in-memory outbound debounce evidence.
+			protection = false
+			f.scanWindow = nil
+			f.outboundDeadline = time.Time{}
+		}
+	}
+	var window *outboundScanWindow
+	if owner == f && protection && scopes != nil {
+		window = f.scanWindow
+		if window != nil {
+			storeID := [16]byte{}
+			if f.store != nil {
+				storeID = f.store.state.StoreID
+			}
+			baselineDigest, digestErr := massDigest(visibleMassFiles(f.files, f.ignore))
+			if digestErr != nil {
+				f.mu.Unlock()
+				f.saveMu.Unlock()
+				return massChangeError(MassChangeCodeInvalid)
+			}
+			if window.binding != f.binding || window.storeID != storeID ||
+				window.confirmed != f.confirmedGeneration || window.durable != f.durableGeneration ||
+				window.baselineDigest != baselineDigest {
+				f.mu.Unlock()
+				f.saveMu.Unlock()
+				return errScanFullRequired
 			}
 		}
-		clock++
-		return clock
 	}
-	changed := 0
-	dirty := false
-	for name, fi := range found {
-		old := f.files[name]
-		if old == nil || old.Deleted || old.Size != fi.Size || old.ModTime != fi.ModTime || old.Exec != fi.Exec || old.Hash != fi.Hash || old.Disk != fi.Disk {
-			dirty = true
-		}
-		if old != nil && !old.Deleted && old.Hash == fi.Hash && old.Exec == fi.Exec {
-			fi.Version = old.Version.Copy()
-		} else {
-			if old != nil {
-				fi.Version = old.Version.Copy()
-			} else {
-				fi.Version = Vector{}
-			}
-			fi.Version[f.me] = tick(fi.Version)
-			changed++
-		}
-		next[name] = fi
-	}
-	for name, fi := range f.files {
-		if fi.Deleted || found[name] != nil || ignoredWith(patterns, name) {
-			continue
-		}
-		v := fi.Version.Copy()
-		v[f.me] = tick(v)
-		next[name] = &FileInfo{Name: name, Deleted: true, ModTime: time.Now().UnixNano(), Version: v}
-		changed++
-		dirty = true
-	}
-	var p persisted
-	ignoreChanged := !equalStrings(f.ignore, patterns)
-	if ignoreChanged {
-		dirty = true
-	}
-	if dirty {
-		p = persisted{Generation: f.generation + 1, Clock: clock, Files: make([]*FileInfo, 0, len(next))}
-		for _, fi := range next {
-			c := *fi
-			c.Version = fi.Version.Copy()
-			p.Files = append(p.Files, &c)
-		}
-	}
+	plan, planErr := makeScanPlan(f.files, f.clock, f.ignore, found, patterns, hashCache, scopes, window, protection, f.me)
 	f.mu.Unlock()
+	if planErr != nil {
+		f.saveMu.Unlock()
+		return planErr
+	}
+	var assessment MassChangeAssessment
+	var prepared preparedMassAssessment
+	var admission MassChangeAdmission
+	var permit *MassChangePermit
+	if protection {
+		assessment = MassChangeAssessment{
+			Direction: MassChangeOutbound, Source: source,
+			BaselineGeneration: owner.durableGeneration,
+			Baseline:           plan.baseline, Candidate: plan.candidate, Selected: plan.selected,
+			CandidateContextDigest: plan.contextDigest,
+		}
+		if gate != nil {
+			assessment.RootBinding = gate.rootBinding
+			gate.assessment = assessment
+		}
+		prepared, planErr = prepareMassAssessment(assessment)
+		if planErr != nil {
+			f.saveMu.Unlock()
+			return planErr
+		}
+		owner.mu.Lock()
+		if owner.store != nil {
+			prepared.evidence.storeID = owner.store.state.StoreID
+		}
+		prepared.evidence.confirmedGeneration = owner.confirmedGeneration
+		if gate != nil && gate.rootBinding != nil {
+			prepared.evidence.binding = rootBinding{
+				Path: gate.rootBinding.Path, Device: gate.rootBinding.Device, Inode: gate.rootBinding.Inode,
+			}
+		} else {
+			prepared.evidence.binding = owner.binding
+		}
+		owner.mu.Unlock()
+		admission, planErr = owner.assessMassChangeLocked(prepared)
+		if planErr != nil && !isMassChangeCode(planErr, MassChangeCodeDeclined) {
+			f.saveMu.Unlock()
+			return planErr
+		}
+		if planErr != nil {
+			admission.State = MassChangeDeclinedState
+		}
+		if gate != nil && admission.State == MassChangeAwaitingRootConfirmation {
+			permit, planErr = owner.authorizeMassChangeRootRebindLocked(prepared, gate.rootToken)
+			if planErr != nil {
+				f.saveMu.Unlock()
+				return planErr
+			}
+			admission.State = MassChangePermitGranted
+		} else if admission.State == MassChangePermitGranted {
+			permit = admission.Permit
+		}
+		if gate != nil {
+			gate.permit = permit
+		}
+	}
+
+	if protection {
+		if admission.State == MassChangeDecisionRequired || admission.State == MassChangeDeclinedState ||
+			admission.State == MassChangeInProgress || admission.State == MassChangeRevalidating ||
+			(gate != nil && admission.State == MassChangeAwaitingRootConfirmation) {
+			if gate == nil {
+				f.stageOutboundWindow(owner, plan, prepared)
+			} else {
+				owner.scanWindow = nil
+			}
+			owner.setOutboundDeadline(time.Time{})
+			f.saveMu.Unlock()
+			return ErrScanHeld
+		}
+		if admission.State == MassChangeAllowed {
+			if admission.Counts.DeleteCount+admission.Counts.ReplaceCount > 0 {
+				now := owner.persistHooks.clockNow()
+				window := owner.stageOutboundWindowAt(plan, prepared, now)
+				if now.Before(window.scanDeadlineFor()) {
+					f.saveMu.Unlock()
+					return ErrScanHeld
+				}
+			} else {
+				owner.scanWindow = nil
+				owner.setOutboundDeadline(time.Time{})
+			}
+		}
+	}
+
+	var p persisted
+	if plan.dirty {
+		p = persisted{Generation: f.generation + 1, Clock: plan.clock, Files: make([]*FileInfo, 0, len(plan.names))}
+		for _, name := range plan.names {
+			fi := plan.files[name]
+			copy := *fi
+			copy.Version = fi.Version.Copy()
+			p.Files = append(p.Files, &copy)
+		}
+	}
 	publish := func() {
-		f.files, f.clock, f.ignore, f.hashCache = next, clock, append([]string(nil), patterns...), hashCache
-		if changed > 0 || ignoreChanged {
+		f.files, f.clock, f.ignore, f.hashCache = plan.files, plan.clock, append([]string(nil), plan.patterns...), plan.hashCache
+		if plan.changed > 0 || plan.ignoreChanged {
 			f.notify()
 		}
 		f.lastScan = time.Now()
+		f.outboundDeadline = time.Time{}
 	}
-	if dirty {
+	if plan.dirty {
 		if err := f.commitLocked(p, nil, publish); err != nil {
+			if permit != nil {
+				owner.mu.Lock()
+				if owner.massPermit != nil && owner.massPermit.nonce == permit.nonce {
+					owner.massPermit = nil
+				}
+				owner.mu.Unlock()
+			}
+			f.saveMu.Unlock()
 			return err
 		}
 	} else {
@@ -674,8 +776,19 @@ func (f *Folder) commitScan(found map[string]*FileInfo, patterns []string, hashC
 		publish()
 		f.mu.Unlock()
 	}
-	if changed > 0 && f.log != nil {
-		f.log.Printf("скан: локальных изменений: %d", changed)
+	if protection {
+		owner.scanWindow = nil
+		owner.setOutboundDeadline(time.Time{})
+	}
+	if protection && permit != nil && gate == nil {
+		if err := owner.completeMassChangeLocked(permit, prepared, assessment); err != nil {
+			f.saveMu.Unlock()
+			return err
+		}
+	}
+	f.saveMu.Unlock()
+	if plan.changed > 0 && f.log != nil {
+		f.log.Printf("скан: локальных изменений: %d", plan.changed)
 	}
 	return nil
 }
@@ -695,6 +808,9 @@ func equalStrings(a, b []string) bool {
 func (f *Folder) recordScanResult(err error, scanPath string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if errors.Is(err, ErrScanHeld) {
+		return
+	}
 	if err == nil {
 		f.scanError = nil
 		return

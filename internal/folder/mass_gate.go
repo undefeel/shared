@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"reflect"
+	"time"
 )
 
 const massRequestHistoryLimit = 64
@@ -89,6 +90,9 @@ type MassChangeAssessment struct {
 	RemoteEpoch        string
 	RemoteCursor       uint64
 	RootBinding        *MassChangeRootBinding
+	// CandidateContextDigest binds producer-specific state such as the exact
+	// ignore rules without changing the bounded sidecar schema.
+	CandidateContextDigest [32]byte
 }
 
 // MassChangeCounts is the threshold result plus bounded canonical examples.
@@ -303,6 +307,7 @@ func (f *Folder) EnableMassProtection() error {
 	f.massFault = false
 	f.massPermit = nil
 	f.massWake = make(chan struct{}, 1)
+	f.outboundDeadline = time.Time{}
 	f.massResults = make(map[string]MassChangeDecisionResult)
 	f.massTokens = make(map[[32]byte]massRequestMeta)
 	f.massOrder = nil
@@ -397,7 +402,21 @@ func (f *Folder) assessMassChangeLocked(prepared preparedMassAssessment) (MassCh
 		return f.createMassProposalLocked(prepared.evidence, string(prepared.evidence.source), nil)
 	}
 	if !sameMassOwner(current, prepared.evidence) {
-		return MassChangeAdmission{}, massChangeError(MassChangeCodeBusy)
+		outboundReassessment := current.Status.Direction == string(MassChangeOutbound) &&
+			prepared.evidence.direction == MassChangeOutbound &&
+			(current.Source == string(MassChangeSourceScan) && prepared.evidence.source == MassChangeSourceRoot ||
+				current.Source == string(MassChangeSourceRoot) && prepared.evidence.source == MassChangeSourceScan)
+		if !outboundReassessment || activePermit != nil && permitMatchesRecord(activePermit, current) {
+			return MassChangeAdmission{}, massChangeError(MassChangeCodeBusy)
+		}
+		if !prepared.evidence.counts.exceeded() {
+			if err := f.persistMassRecordLocked(nil); err != nil {
+				return MassChangeAdmission{}, err
+			}
+			f.invalidatePendingMassRequest(current, MassChangeCodeStale)
+			return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
+		}
+		return f.createMassProposalLocked(prepared.evidence, string(prepared.evidence.source), current)
 	}
 
 	// A consumed inbound permit is never replaced by another assessment. The
@@ -634,6 +653,9 @@ func prepareMassAssessment(a MassChangeAssessment) (preparedMassAssessment, erro
 	if err != nil {
 		return preparedMassAssessment{}, massChangeError(MassChangeCodeInvalid)
 	}
+	if a.CandidateContextDigest != ([32]byte{}) {
+		candidateDigest = combineScanCandidateDigest(candidateDigest, a.CandidateContextDigest)
+	}
 	baselineDigest, err := massDigest(baseline)
 	if err != nil {
 		return preparedMassAssessment{}, massChangeError(MassChangeCodeInvalid)
@@ -841,6 +863,9 @@ func (f *Folder) RequestMassChangeDecision(direction MassChangeDirection, peerID
 		peerID:    peerID,
 		decision:  decision,
 	}, MassChangeDecisionResult{RequestID: requestID, State: "pending"})
+	if direction == MassChangeOutbound {
+		f.outboundDeadline = time.Time{}
+	}
 	if f.massWake != nil {
 		select {
 		case f.massWake <- struct{}{}:
@@ -1033,6 +1058,10 @@ func (f *Folder) CompleteMassChange(permit *MassChangePermit, completed MassChan
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
+	return f.completeMassChangeLocked(permit, prepared, completed)
+}
+
+func (f *Folder) completeMassChangeLocked(permit *MassChangePermit, prepared preparedMassAssessment, completed MassChangeAssessment) error {
 	current, err := f.ensureMassReadyLocked()
 	if err != nil {
 		return err
@@ -1072,6 +1101,9 @@ func (f *Folder) CompleteMassChange(permit *MassChangePermit, completed MassChan
 			return massChangeError(MassChangeCodePersistence)
 		}
 		durableCandidate := massCandidateDigestFromDigest(MassChangeOutbound, "", "", 0, durableDigest)
+		if completed.CandidateContextDigest != ([32]byte{}) {
+			durableCandidate = combineScanCandidateDigest(durableCandidate, completed.CandidateContextDigest)
+		}
 		if durableCandidate != permit.evidence.candidateDigest {
 			return f.invalidateMassPermitLocked(permit, current, MassChangeCodeStale)
 		}
@@ -1172,6 +1204,10 @@ func (f *Folder) AuthorizeMassChangeRootRebind(a MassChangeAssessment, rootToken
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
+	return f.authorizeMassChangeRootRebindLocked(prepared, rootToken)
+}
+
+func (f *Folder) authorizeMassChangeRootRebindLocked(prepared preparedMassAssessment, rootToken string) (*MassChangePermit, error) {
 	current, err := f.ensureMassReadyLocked()
 	if err != nil {
 		return nil, err
@@ -1363,6 +1399,7 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.mu.Lock()
 	old := cloneMassRecord(f.massRecord)
 	f.massFault = true
+	f.outboundDeadline = time.Time{}
 	f.mu.Unlock()
 	if err := f.writeMassRecord(next); err != nil {
 		// Try to restore the prior evidence. Even if restoration fails, retain
@@ -1377,6 +1414,7 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.mu.Lock()
 	f.massRecord = cloneMassRecord(next)
 	f.massFault = false
+	f.outboundDeadline = time.Time{}
 	f.mu.Unlock()
 	return nil
 }

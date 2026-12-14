@@ -12,6 +12,8 @@ import (
 type scanBaseline struct {
 	root                                  *rootFS
 	generation, durable, confirmed, clock uint64
+	binding                               rootBinding
+	storeID                               [16]byte
 	files                                 map[string]*FileInfo
 	ignore                                []string
 	cache                                 map[string]scanHashCache
@@ -28,7 +30,10 @@ func (f *Folder) snapshotScan() (*scanBaseline, error) {
 	}
 	f.saveMu.Lock()
 	f.mu.Lock()
-	b := &scanBaseline{root: r, generation: f.generation, durable: f.durableGeneration, confirmed: f.confirmedGeneration, clock: f.clock, files: make(map[string]*FileInfo, len(f.files)), ignore: append([]string(nil), f.ignore...), cache: make(map[string]scanHashCache, len(f.hashCache))}
+	b := &scanBaseline{root: r, generation: f.generation, durable: f.durableGeneration, confirmed: f.confirmedGeneration, clock: f.clock, binding: f.binding, files: make(map[string]*FileInfo, len(f.files)), ignore: append([]string(nil), f.ignore...), cache: make(map[string]scanHashCache, len(f.hashCache))}
+	if f.store != nil {
+		b.storeID = f.store.state.StoreID
+	}
 	for k, v := range f.files {
 		c := *v
 		c.Version = v.Version.Copy()
@@ -50,7 +55,13 @@ func (f *Folder) baselineMatches(b *scanBaseline) bool {
 	defer f.saveMu.Unlock()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.generation == b.generation && f.durableGeneration == b.durable && f.confirmedGeneration == b.confirmed && f.clock == b.clock && reflect.DeepEqual(f.files, b.files) && equalStrings(f.ignore, b.ignore)
+	storeID := [16]byte{}
+	if f.store != nil {
+		storeID = f.store.state.StoreID
+	}
+	return f.binding == b.binding && storeID == b.storeID && f.generation == b.generation &&
+		f.durableGeneration == b.durable && f.confirmedGeneration == b.confirmed && f.clock == b.clock &&
+		reflect.DeepEqual(f.files, b.files) && equalStrings(f.ignore, b.ignore)
 }
 
 func scanStatAt(r *rootFS, name string) (scanStat, error) {

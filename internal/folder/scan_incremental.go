@@ -112,9 +112,14 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	f.scanMu.Lock()
 	scanPath = f.Root
 	b, err := f.snapshotScan()
+	fullRequired := err == nil && !f.scanWindowMatchesBaseline(b)
 	f.scanMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if fullRequired {
+		b.root.releaseLease()
+		return full()
 	}
 	if expected != nil && b.confirmed != *expected {
 		b.root.releaseLease()
@@ -172,5 +177,8 @@ func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, io
 	if err = validateScan(b.root, observed, b.files, candidate, patterns); err != nil {
 		return err
 	}
-	return f.commitScan(candidate, patterns, cache, false)
+	if !f.scanWindowMatchesBaseline(b) {
+		return errScanFullRequired
+	}
+	return f.commitScanScoped(candidate, patterns, cache, false, scopes)
 }

@@ -162,6 +162,8 @@ type Folder struct {
 	applyCoordinator *groupCoordinator
 	downloadMu       sync.Mutex
 	downloadPool     *downloadPool
+	// scanWindow is protected by scanMu; its deadline mirror is protected by mu.
+	scanWindow *outboundScanWindow
 	// Lock order: scanMu → saveMu → mu. I/O never holds mu.
 	saveMu            sync.Mutex
 	generation        uint64 // saveMu; attempts, including failed saves
@@ -180,6 +182,7 @@ type Folder struct {
 	massFault    bool
 	massPermit   *MassChangePermit
 	massWake     chan struct{}
+	outboundDeadline time.Time
 	massResults  map[string]MassChangeDecisionResult
 	massTokens   map[[32]byte]massRequestMeta
 	massOrder    []string
