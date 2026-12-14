@@ -68,7 +68,9 @@
 | 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | done | task_6b919892ac98 | ctx_be6dd5180d40 |
 | 07-08SF | Защита при встречных изменениях и проверка отложенных путей | 07-08S | `internal/folder/` — сканы | L3 / luna | done | task_29c4ddfa25be | ctx_23c75aaae6a6 |
 | 07-08SF2 | Не блокировать безопасные добавления при отказе от входящих изменений | 07-08SF | `internal/folder/` — сканы | L3 / luna | done | task_bc897a291d15 | ctx_ce1113c5a0fa |
-| 07-08W | Планировщик отложенной отправки и решений | 07-08SF2, 07-08QF2 | `internal/app/` — демон и диспетчер | L3 / luna | in_progress | task_877853e420b4 | ctx_6350b5131026 |
+| 07-08W | Планировщик отложенной отправки и решений | 07-08SF2, 07-08QF2 | `internal/app/` — демон и диспетчер | L3 / luna | review | task_877853e420b4 | ctx_6350b5131026 |
+| 07-08WF | Повторы при ошибках, пробуждения и закрытие папки | 07-08W | `internal/app/` — демон и диспетчер | L3 / luna | in_progress | task_b7c622456a6c | ctx_30ec80d39b9d |
+| 07-08P | Проект отзыва решений при отвязке устройства | 07-08QF2 | `plan/specs/07-08P.plan.md` | L3 / luna | in_progress | task_0a0ccda96676 | ctx_c91a437f217e |
 | 07-08G | Проверка допуска перед записью журнала | 07-06, 07-08QF2 | `internal/folder/` — применение группы, `internal/app/peer_pipeline.go` | L3 / luna | todo | — | — |
 | 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | done | task_da0787040f02 | ctx_9525fb80d11e |
 | 07-08IF | Проверка векторов удалений до принятия входящего набора | 07-08I | `internal/folder/mass_inbound.go`, тесты | L3 / luna | done | task_74917cd9df5a | ctx_b83a57f60976 |
