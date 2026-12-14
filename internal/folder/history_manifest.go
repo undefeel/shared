@@ -439,9 +439,6 @@ func (f *Folder) replaceHistoryManifestAfterSnapshotRemoval(dir *os.File, old, n
 	if err = unix.Renameat(int(dir.Fd()), tempLeaf, int(dir.Fd()), old.ID.manifestLeaf()); err != nil {
 		return err
 	}
-	if err = temp.Close(); err != nil {
-		return err
-	}
 	return f.syncHistoryDirectory(dir)
 }
 

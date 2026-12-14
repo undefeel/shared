@@ -100,6 +100,9 @@ func (f *Folder) collectHistory(dir *os.File, now time.Time) (int, error) {
 		if m.State != "retained" {
 			continue
 		}
+		if item.StaleGeneration || m.ConfirmedGeneration != f.confirmedGeneration {
+			continue
+		}
 		if item.Changed {
 			next := m
 			next.State = "protected-conflict"
@@ -108,8 +111,7 @@ func (f *Folder) collectHistory(dir *os.File, now time.Time) (int, error) {
 			}
 			continue
 		}
-		if item.StaleGeneration || m.ConfirmedGeneration != f.confirmedGeneration ||
-			!historyExpired(m.Event, m.CreatedAt, now) {
+		if !historyExpired(m.Event, m.CreatedAt, now) {
 			continue
 		}
 		removed, deleteErr := f.startHistoryDeletion(dir, m, "gc")
@@ -188,7 +190,7 @@ func (f *Folder) recoverHistoryDeletes(dir *os.File) error {
 	}
 	sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i][:], ids[j][:]) < 0 })
 
-	preserved := false
+	records := make([]historyDeleteMarker, 0, len(ids))
 	for _, id := range ids {
 		marker, file, readErr := f.readHistoryDeleteMarker(dir, id)
 		if readErr != nil {
@@ -198,6 +200,14 @@ func (f *Folder) recoverHistoryDeletes(dir *os.File) error {
 		if closeErr != nil {
 			return closeErr
 		}
+		if err := f.validateHistoryDeleteAuthority(marker); err != nil {
+			return err
+		}
+		records = append(records, marker)
+	}
+
+	preserved := false
+	for _, marker := range records {
 		wasPreserved, replayErr := f.replayHistoryDelete(dir, marker)
 		if errors.Is(replayErr, errHistoryDeletePreserved) {
 			preserved = true
@@ -477,9 +487,27 @@ func (marker historyDeleteMarker) validate() error {
 	return nil
 }
 
+func (f *Folder) validateHistoryDeleteAuthority(marker historyDeleteMarker) error {
+	if f == nil || f.store == nil {
+		return fmt.Errorf("history deletion authority requires a current store")
+	}
+	original, err := historyManifestFromJSON(marker.Original)
+	if err != nil {
+		return err
+	}
+	if original.StoreID != f.store.state.StoreID || original.Binding != f.binding ||
+		original.ConfirmedGeneration != f.confirmedGeneration {
+		return fmt.Errorf("history deletion marker does not match the current store, root binding, and generation")
+	}
+	return nil
+}
+
 func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (bool, error) {
 	if err := marker.validate(); err != nil {
 		return false, fmt.Errorf("invalid history deletion marker: %w", err)
+	}
+	if err := f.validateHistoryDeleteAuthority(marker); err != nil {
+		return false, err
 	}
 	id, _ := parseHistoryID(marker.ID)
 	original, _ := historyManifestFromJSON(marker.Original)
@@ -701,45 +729,35 @@ func (f *Folder) replayCommittedHistoryDelete(dir *os.File, marker historyDelete
 				return false, verifyErr
 			}
 			if snapshotExists {
+				if !sameHistoryDeleteObservation(snapshot, snapshotNow) {
+					_ = snapshotFile.Close()
+					return false, fmt.Errorf("history snapshot changed before deletion")
+				}
+				if err := snapshotFile.Close(); err != nil {
+					return false, err
+				}
 				carrier, carrierErr := historyDeleteObjectFor(marker, id.carrierLeaf())
 				if carrierErr != nil {
-					_ = snapshotFile.Close()
 					return false, carrierErr
 				}
 				carrierFile, carrierNow, carrierExists, carrierErr := pinHistoryDeleteObject(dir, carrier)
 				if carrierErr != nil {
-					_ = snapshotFile.Close()
 					return false, carrierErr
 				}
 				if !carrierExists {
-					_ = snapshotFile.Close()
 					return false, fmt.Errorf("history carrier disappeared before its snapshot")
 				}
 				if !sameHistoryDeleteObservation(carrier, carrierNow) {
 					_ = carrierFile.Close()
-					_ = snapshotFile.Close()
 					if err := f.protectChangedDeletingHistory(dir, marker, deleting); err != nil {
 						return false, err
 					}
 					return true, errHistoryDeletePreserved
 				}
 				if err := carrierFile.Close(); err != nil {
-					_ = snapshotFile.Close()
 					return false, err
 				}
-				if !sameHistoryDeleteObservation(snapshot, snapshotNow) {
-					_ = snapshotFile.Close()
-					return false, fmt.Errorf("history snapshot changed before deletion")
-				}
-				if err := verifyHistoryLeaf(dir, snapshot.Leaf, snapshotFile); err != nil {
-					_ = snapshotFile.Close()
-					return false, err
-				}
-				if err := unix.Unlinkat(int(dir.Fd()), snapshot.Leaf, 0); err != nil {
-					_ = snapshotFile.Close()
-					return false, err
-				}
-				if err := snapshotFile.Close(); err != nil {
+				if err := unlinkVerifiedHistorySnapshot(dir, snapshot); err != nil {
 					return false, err
 				}
 				if err := syncHistoryGCDirectory(f, dir); err != nil {
@@ -920,6 +938,26 @@ func inspectHistoryDeleteObject(dir *os.File, leaf string, identity captureIdent
 		Leaf: leaf, Identity: actual, Size: info.Size(), Hash: hash,
 		Exec: info.Mode().Perm()&0o100 != 0,
 	}, nil
+}
+
+func unlinkVerifiedHistorySnapshot(dir *os.File, expected historyDeleteObject) error {
+	file, actual, exists, err := pinHistoryDeleteObject(dir, expected)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("history snapshot disappeared before unlink")
+	}
+	if !sameHistoryDeleteObservation(expected, actual) {
+		return errors.Join(fmt.Errorf("history snapshot changed before unlink"), file.Close())
+	}
+	if err := verifyHistoryLeaf(dir, expected.Leaf, file); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	if err := unix.Unlinkat(int(dir.Fd()), expected.Leaf, 0); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	return file.Close()
 }
 
 func pinHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (*os.File, historyDeleteObject, bool, error) {

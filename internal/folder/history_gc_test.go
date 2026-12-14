@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -45,7 +46,7 @@ func TestHistoryCollectRetentionAndCadence(t *testing.T) {
 	_, carrier7Late, snapshot7Late := addHistoryGCTestRecord(t, fx, historyID{2}, "replaced", 7, now.Add(-sevenDays).Add(time.Nanosecond).UnixNano(), "version2", "version2", true, "retained")
 	remove30, carrier30, snapshot30 := addHistoryGCTestRecord(t, fx, historyID{3}, "deleted", 7, now.Add(-thirtyDays).UnixNano(), "version3", "version3", true, "retained")
 	_, carrier30Late, snapshot30Late := addHistoryGCTestRecord(t, fx, historyID{4}, "deleted", 7, now.Add(-thirtyDays).Add(time.Nanosecond).UnixNano(), "version4", "version4", true, "retained")
-	_, staleCarrier, staleSnapshot := addHistoryGCTestRecord(t, fx, historyID{5}, "replaced", 6, now.Add(-10*sevenDays).UnixNano(), "version5", "version5", true, "retained")
+	stale, staleCarrier, staleSnapshot := addHistoryGCTestRecord(t, fx, historyID{5}, "replaced", 6, now.Add(-10*sevenDays).UnixNano(), "version5", "version5", true, "retained")
 	_, protectedCarrier, protectedSnapshot := addHistoryGCTestRecord(t, fx, historyID{6}, "replaced", 7, now.Add(-10*sevenDays).UnixNano(), "version6", "version6", true, "protected-conflict")
 	changed, changedCarrier, changedSnapshot := addHistoryGCTestRecord(t, fx, historyID{7}, "replaced", 7, now.Add(-sevenDays).UnixNano(), "samebody", "samebody", true, "retained")
 
@@ -62,6 +63,26 @@ func TestHistoryCollectRetentionAndCadence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(changedCarrier, beforeWrite.ModTime(), beforeWrite.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	staleWriter, err := os.OpenFile(staleCarrier, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleStat, err := staleWriter.Stat()
+	if err != nil {
+		_ = staleWriter.Close()
+		t.Fatal(err)
+	}
+	if _, err := staleWriter.WriteAt([]byte("X"), 0); err != nil {
+		_ = staleWriter.Close()
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staleCarrier, staleStat.ModTime(), staleStat.ModTime()); err != nil {
+		_ = staleWriter.Close()
+		t.Fatal(err)
+	}
+	if err := staleWriter.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -85,6 +106,10 @@ func TestHistoryCollectRetentionAndCadence(t *testing.T) {
 	changedAfter, err := fx.folder.readHistoryManifest(fx.dir, changed.ID)
 	if err != nil || changedAfter.State != "protected-conflict" {
 		t.Fatalf("same-size late edit was not durably protected: %#v, %v", changedAfter, err)
+	}
+	staleAfter, err := fx.folder.readHistoryManifest(fx.dir, stale.ID)
+	if err != nil || staleAfter.State != "retained" {
+		t.Fatalf("stale-generation change was promoted to protected: %#v, %v", staleAfter, err)
 	}
 	cursor, _, hasCursor, err := fx.folder.readHistoryGCCursor(fx.dir)
 	if err != nil || !hasCursor || cursor != now.UnixNano() {
@@ -401,4 +426,138 @@ func TestHistoryDeleteIdentityAndExplicitAuthority(t *testing.T) {
 			t.Fatalf("surviving carrier is not a regular file: %v", err)
 		}
 	})
+}
+
+func TestHistoryDeleteReplayRejectsChangedAuthority(t *testing.T) {
+	for _, operation := range []string{"gc", "manual"} {
+		for _, authority := range []string{"generation", "store", "binding"} {
+			t.Run(operation+"/"+authority, func(t *testing.T) {
+				fx := newHistoryGCFixture(t)
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				m, _, _ := addHistoryGCTestRecord(t, fx, historyID{41}, "replaced", 7, now.Add(-7*24*time.Hour).UnixNano(), "authority", "authority", true, "retained")
+				fault := errors.New("stop after committed deletion authorization")
+				calls := 0
+				fx.folder.persistHooks.syncDir = func(dir *os.File) error {
+					calls++
+					if err := syncDir(dir); err != nil {
+						return err
+					}
+					if calls == 3 {
+						return fault
+					}
+					return nil
+				}
+				var startErr error
+				if operation == "gc" {
+					_, startErr = fx.folder.collectHistory(fx.dir, now)
+				} else {
+					startErr = fx.folder.deleteHistoryItem(fx.dir, m.ID)
+				}
+				if !errors.Is(startErr, fault) {
+					t.Fatalf("interrupted %s deletion = %v", operation, startErr)
+				}
+				marker, markerFile, err := fx.folder.readHistoryDeleteMarker(fx.dir, m.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := markerFile.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !marker.Committed {
+					t.Fatal("injected interruption did not leave committed authorization")
+				}
+
+				paths := []string{
+					filepath.Join(fx.path, m.ID.carrierLeaf()),
+					filepath.Join(fx.path, m.ID.snapshotLeaf()),
+					filepath.Join(fx.path, m.ID.manifestLeaf()),
+					filepath.Join(fx.path, historyDeleteLeaf(m.ID)),
+				}
+				before := make([][]byte, len(paths))
+				for i, path := range paths {
+					before[i], err = os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("read pre-replay artifact %s: %v", path, err)
+					}
+				}
+
+				originalGeneration := fx.folder.confirmedGeneration
+				originalStoreID := fx.folder.store.state.StoreID
+				originalBinding := fx.folder.binding
+				switch authority {
+				case "generation":
+					fx.folder.confirmedGeneration++
+				case "store":
+					changedStoreID := originalStoreID
+					changedStoreID[0] ^= 0xff
+					fx.folder.store.state.StoreID = changedStoreID
+				case "binding":
+					fx.folder.binding.Inode++
+				}
+
+				var replayErr error
+				if operation == "gc" {
+					_, replayErr = fx.folder.collectHistory(fx.dir, now)
+				} else {
+					replayErr = fx.folder.deleteHistoryItem(fx.dir, m.ID)
+				}
+				if replayErr == nil {
+					t.Fatalf("%s replay accepted changed %s authority", operation, authority)
+				}
+				for i, path := range paths {
+					after, readErr := os.ReadFile(path)
+					if readErr != nil || !bytes.Equal(after, before[i]) {
+						t.Fatalf("changed authority altered artifact %s: %v", path, readErr)
+					}
+				}
+
+				fx.folder.confirmedGeneration = originalGeneration
+				fx.folder.store.state.StoreID = originalStoreID
+				fx.folder.binding = originalBinding
+				if err := fx.folder.recoverHistoryDeletes(fx.dir); err != nil {
+					t.Fatalf("recovery after restoring authority: %v", err)
+				}
+				for _, path := range paths {
+					if historyPathExists(path) {
+						t.Fatalf("restored-authority recovery left %s", path)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestHistoryDeleteSnapshotRevalidation(t *testing.T) {
+	fx := newHistoryGCFixture(t)
+	m, _, snapshot := addHistoryGCTestRecord(t, fx, historyID{42}, "replaced", 7, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).UnixNano(), "snapshot", "carrier", true, "retained")
+	expected, err := inspectHistoryDeleteObject(fx.dir, m.ID.snapshotLeaf(), m.Snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.OpenFile(snapshot, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeWrite, err := writer.Stat()
+	if err != nil {
+		_ = writer.Close()
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("X"), 0); err != nil {
+		_ = writer.Close()
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(snapshot, beforeWrite.ModTime(), beforeWrite.ModTime()); err != nil {
+		_ = writer.Close()
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unlinkVerifiedHistorySnapshot(fx.dir, expected); err == nil {
+		t.Fatal("snapshot edit after the earlier observation was unlinked")
+	}
+	if got, err := os.ReadFile(snapshot); err != nil || string(got) != "Xnapshot" {
+		t.Fatalf("changed snapshot was not preserved: %q, %v", got, err)
+	}
 }
