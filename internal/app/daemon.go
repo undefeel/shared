@@ -268,8 +268,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 // watcherHandle — текущий наблюдатель папки: stop останавливает его,
 // done закрывается, когда его горутина вышла.
 type watcherHandle struct {
-	stop func()
-	done <-chan struct{}
+	stop     func()
+	done     <-chan struct{}
+	recovery bool
 }
 
 // watchPaths создаёт наблюдателя папки; в тестах подменяется hook'ом.
@@ -280,26 +281,67 @@ func (d *Daemon) watchPaths(ctx context.Context, emit func(folder.WatchBatch)) (
 	return d.folder.WatchPaths(ctx, emit)
 }
 
-// restartWatcher пересоздаёт наблюдателя после потери событий с нарастающей
-// паузой между попытками (1 с → удвоение до 60 с). Каждая неудача
-// логируется; новый наблюдатель отдаётся в канал out, чтобы основной цикл
-// продолжал периодические полные сканы, пока идёт восстановление.
+// restartWatcher owns the active watcher and the single retry chain. The loop
+// keeps scanning while registration is unavailable and receives handles only
+// after a subscription is live.
 func (d *Daemon) restartWatcher(ctx context.Context, out chan<- watcherHandle, emit func(folder.WatchBatch)) {
 	delay := watchRestartMinDelay
+	recovery := false
 	for ctx.Err() == nil {
 		stop, done, err := d.watchPaths(ctx, emit)
-		if err == nil {
-			select {
-			case out <- watcherHandle{stop: stop, done: done}:
-			case <-ctx.Done():
-				stop()
+		if err != nil {
+			stopWatcher(watcherHandle{stop: stop, done: done})
+			if ctx.Err() != nil {
+				return
 			}
+			d.Log.Printf("watcher unavailable, retry in %s: %v", delay, err)
+			sleepCtx(ctx, delay)
+			if ctx.Err() != nil {
+				return
+			}
+			delay = min(delay*2, watchRestartMaxDelay)
+			recovery = true
+			continue
+		}
+
+		w := watcherHandle{stop: stop, done: done, recovery: recovery}
+		select {
+		case out <- w:
+		case <-ctx.Done():
+			stopWatcher(w)
 			return
 		}
-		next := min(delay*2, watchRestartMaxDelay)
-		d.Log.Printf("не удалось восстановить watcher, повтор через %s: %v", next, err)
-		sleepCtx(ctx, delay)
-		delay = next
+
+		// A live subscription starts a fresh backoff window. Every later loss
+		// still goes through this same retry chain.
+		delay = watchRestartMinDelay
+		select {
+		case <-done:
+			stopWatcher(w)
+			if ctx.Err() != nil {
+				return
+			}
+			recovery = true
+			d.Log.Printf("watcher stopped, retry in %s", delay)
+			sleepCtx(ctx, delay)
+			if ctx.Err() != nil {
+				return
+			}
+			delay = min(delay*2, watchRestartMaxDelay)
+		case <-ctx.Done():
+			stopWatcher(w)
+			return
+		}
+	}
+}
+
+// stopWatcher releases a subscription and waits for its goroutine when available.
+func stopWatcher(w watcherHandle) {
+	if w.stop != nil {
+		w.stop()
+	}
+	if w.done != nil {
+		<-w.done
 	}
 }
 
@@ -318,28 +360,26 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 		default:
 		}
 	}
-	watchStop, watcherDone, err := d.watchPaths(ctx, emit)
-	healthy := err == nil
-	if !healthy {
-		d.Log.Printf("watcher unavailable, periodic scans only: %v", err)
-	}
-	// При выходе останавливаем текущий watcher (он мог быть заменён
-	// восстановлением) и дожидаемся его горутины.
-	defer func() {
-		if watchStop != nil {
-			watchStop()
-			<-watcherDone
-		}
+
+	restarted := make(chan watcherHandle)
+	retryCtx, cancelRetry := context.WithCancel(ctx)
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		d.restartWatcher(retryCtx, restarted, emit)
 	}()
-	// Восстановленный watcher приходит из restartWatcher; пока его нет,
-	// цикл продолжает периодические полные сканы.
-	restarted := make(chan watcherHandle, 1)
-	restarting := false
+
+	healthy := false
+	var watcherDone <-chan struct{}
 	var deadline scanDeadline
 	deadline.set(time.Now(), healthy)
 	flush := time.NewTicker(2 * time.Second)
 	defer flush.Stop()
 	defer d.act.flush()
+	defer func() {
+		cancelRetry()
+		<-retryDone
+	}()
 	var retryAt time.Time
 	for {
 		delay := time.Until(deadline.at)
@@ -363,29 +403,25 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 		case <-watcherDone:
 			timer.Stop()
 			healthy = false
-			// Старый watcher мёртв (overflow fsnotify/FSEvents и т.п.):
-			// останавливаем его и просим полный скан, пока наблюдения нет.
-			if watchStop != nil {
-				watchStop()
-			}
-			watchStop, watcherDone = nil, nil
+			watcherDone = nil
+			// A lost subscription requires a full scan while retries continue.
 			qmu.Lock()
 			q.merge(folder.WatchBatch{FullRequired: true, Generation: generation})
 			qmu.Unlock()
 			deadline.set(time.Now(), false)
-			if !restarting {
-				restarting = true
-				go d.restartWatcher(ctx, restarted, emit)
-			}
 		case w := <-restarted:
 			timer.Stop()
-			watchStop, watcherDone = w.stop, w.done
-			restarting = false
+			watcherDone = w.done
 			healthy = true
-			// Новый watcher тегирует события текущим поколением; выровняем
-			// generation-фенс полных сканов с ним.
 			generation = d.folder.ConfirmedGeneration()
 			deadline.set(time.Now(), true)
+			if w.recovery {
+				// Reconcile changes made while registration was unavailable, even
+				// when the preceding loss scan already succeeded.
+				qmu.Lock()
+				q.merge(folder.WatchBatch{FullRequired: true, Generation: generation})
+				qmu.Unlock()
+			}
 		case <-timer.C:
 		}
 		if ctx.Err() != nil {

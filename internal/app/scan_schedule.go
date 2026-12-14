@@ -13,8 +13,8 @@ const (
 	watchRestartMaxDelay  = 60 * time.Second
 )
 
-// watchRestartMinDelay — стартовая пауза между попытками восстановить watcher
-// после потери событий; переменная, чтобы тесты её уменьшали.
+// watchRestartMinDelay — начальная пауза между попытками регистрации watcher
+// после ошибки запуска или потери событий; переменная, чтобы тесты её уменьшали.
 var watchRestartMinDelay = time.Second
 
 // scanQueue coalesces watcher callbacks without ever blocking the watcher.
