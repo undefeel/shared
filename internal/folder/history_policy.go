@@ -964,6 +964,7 @@ func (f *Folder) MaintainHistory(ctx context.Context) error {
 		return historyError(HistoryUnavailable, "history inventory is unavailable", err)
 	}
 	if gcErr != nil {
+		policy.fail(key, gcErr)
 		return historyError(HistoryUnavailable, "history maintenance did not complete cleanly", gcErr)
 	}
 	if recoveryErr != nil {
