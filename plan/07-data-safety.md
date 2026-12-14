@@ -40,7 +40,8 @@
 | 07-02B | Проверенный снимок только через CoW | 07-06D | `internal/folder/history_clone.go` | L3 / luna | done | task_db7024f1b300 | ctx_2ec912578d42 |
 | 07-02BF | Безопасная очистка и бит исполнения | 07-02B | `internal/folder/history_clone.go` | L2 / luna | done | task_450fa0a430af | ctx_d7b0d0fce729 |
 | 07-02C | Устойчивая запись метаданных версии | 07-06D | `internal/folder/history_manifest.go` | L3 / luna | done | task_f398a1b2cd76 | ctx_0022472a89f8 |
-| 07-02 | Сохранение поздней правки при замене и удалении | 07-01, 07-02A/B/C | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / luna | in_progress | task_cb3785c657b5 | ctx_93a47bdd0933 |
+| 07-02 | Сохранение поздней правки при замене и удалении | 07-01, 07-02A/B/C | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / luna | review | task_cb3785c657b5 | ctx_93a47bdd0933 |
+| 07-02F | Сохранение неподтверждённых временных файлов и безопасный откат | 07-02 | `internal/folder/history_handoff.go`, восстановление | L3 / luna | in_progress | task_dd2884360a0d | ctx_a1c595fb2e99 |
 | 07-03 | Согласованные Pair, Unpair и Reload | 06 | `internal/app/daemon.go`, `internal/config/config.go`, `internal/folder/peerstate.go` | L3 / luna | done | task_663118048c9c | ctx_a8f9ea265df3 |
 | 07-03F | Сохранить имя из LAN и ограничить успешный повтор Unpair конкретным ID | 07-03 | `internal/app/{daemon,peer_membership_test}.go` | L2 / luna | done | task_1a8ba2346828 | ctx_6e0568e9a663 |
 | 07-04 | Восстановление watcher и честный лог | 07-03 при интеграции | `internal/app/{daemon,scan_schedule,daemon_watch_test}.go` | L2 / luna | done | task_cac3df5971d1 | ctx_fe0b5c6590dd |
@@ -52,7 +53,7 @@
 | 07-06CF | Запрет повтора удаления после смены корня, хранилища или поколения | 07-06C | `internal/folder/history_gc.go`, тесты | L2 / luna | done | task_eb7fd13ff56a | ctx_b61d0f0bc724 |
 | 07-06E | Общий резерв места, обслуживание и удаление версии | 07-06CF, 07-07AF | `internal/folder/history_policy.go`, бюджет, восстановление | L3 / luna | done | task_b978d5644493 | ctx_92e2663d5c37 |
 | 07-06EF | Первая версия, повторная проверка 10% и учёт поздней правки | 07-06E | `internal/folder/history_{policy,budget}.go`, тесты | L3 / luna | done | task_95e6bed53c29 | ctx_69010ea9f923 |
-| 07-06M | Восстановление и плановая очистка истории в демоне | 07-06EF | `internal/app/{daemon,history_maintenance}.go` | L3 / luna | in_progress | task_71da16a7a5d0 | ctx_e24e1b39cbe4 |
+| 07-06M | Восстановление и плановая очистка истории в демоне | 07-06EF | `internal/app/{daemon,history_maintenance}.go` | L3 / luna | done | task_71da16a7a5d0 | ctx_e24e1b39cbe4 |
 | 07-06 | Локальная история, место и очистка | 07-02 | `internal/folder/` — захват, восстановление, скан, исключения, новое хранилище истории | L4 / sonnet | todo | — | — |
 | 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | done | task_9cb28d069161 | ctx_62e4e3875d3d |
 | 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | done | task_0f4b16d3dcac | ctx_f38fc5b8594e |
@@ -63,11 +64,13 @@
 | 07-08B | Отдельная запись решения | 07-08D | `internal/folder/mass_record.go` | L3 / luna | done | task_0929526f355e | ctx_49f727b1dd6d |
 | 07-08C | Проверка и применение решений | 07-08A/B | `internal/folder/mass_gate.go`, `index.go` | L3 / luna | done | task_ecf032a4b104 | ctx_80bc7612c4fb |
 | 07-08CF | Повторное решение после прерывания и смены курсора | 07-08C | `internal/folder/mass_gate.go`, тесты | L3 / luna | done | task_6ef8f6ec491b | ctx_001bf47e3083 |
-| 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | in_progress | task_6b919892ac98 | ctx_be6dd5180d40 |
+| 07-08S | Исходящие сканы, накопление изменений и подтверждение смены корня | 07-08CF | `internal/folder/` — сканы и смена корня | L3 / luna | review | task_6b919892ac98 | ctx_be6dd5180d40 |
+| 07-08SF | Защита при встречных изменениях и проверка отложенных путей | 07-08S | `internal/folder/` — сканы | L3 / luna | in_progress | task_29c4ddfa25be | ctx_23c75aaae6a6 |
 | 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | done | task_da0787040f02 | ctx_9525fb80d11e |
 | 07-08IF | Проверка векторов удалений до принятия входящего набора | 07-08I | `internal/folder/mass_inbound.go`, тесты | L3 / luna | done | task_74917cd9df5a | ctx_b83a57f60976 |
 | 07-08Q | Допуск до очереди, загрузки и подтверждения приёма | 07-08IF | `internal/app/` — runPeer, очередь и передача, `internal/folder/mass_session.go` | L3 / luna | review | task_839e6f37942f | ctx_a95adbb3523d |
-| 07-08QF | Возобновление второго пира, доставка решения и остановка устаревшей загрузки | 07-08Q | `internal/app/` — очередь и передача, `internal/folder/mass_session.go` | L3 / luna | in_progress | task_714c95695937 | ctx_1cd8c90675f6 |
+| 07-08QF | Возобновление второго пира, доставка решения и остановка устаревшей загрузки | 07-08Q | `internal/app/` — очередь и передача, `internal/folder/mass_session.go` | L3 / luna | review | task_714c95695937 | ctx_1cd8c90675f6 |
+| 07-08QF2 | Сохранение параллельности при обычном приёме и проверка исходных версий | 07-08QF | `internal/app/peer_pipeline.go`, `internal/folder/mass_inbound.go` | L3 / luna | in_progress | task_5fd255902b0f | ctx_6b771d36403d |
 | 07-08V | Отличать пустой индекс от неполного ответа | 07-08IF | `internal/transport/transport.go`, тесты | L3 / luna | done | task_9b88cd931768 | ctx_494525e68591 |
 | 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
