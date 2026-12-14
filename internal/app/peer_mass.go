@@ -15,6 +15,7 @@ const (
 	peerPollNoInterrupt peerPollInterrupt = iota
 	peerPollLAN
 	peerPollMassDecision
+	peerPollReassess
 )
 
 type peerMassSnapshot struct {
@@ -67,22 +68,34 @@ func (d *Daemon) pendingInboundMassRequest(pr *peerRunner) string {
 	return request.RequestID
 }
 
-func pollPeerIndex(ctx context.Context, pr *peerRunner, client *transport.Client, addr, epoch string, since uint64, watchLAN bool) (*transport.IndexResponse, error, peerPollInterrupt) {
+func pollPeerIndex(ctx context.Context, pr *peerRunner, client *transport.Client, addr, epoch string, since uint64, watchLAN bool, reassessAfter time.Duration) (*transport.IndexResponse, error, peerPollInterrupt) {
 	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	done := make(chan struct{})
+	watchDone := make(chan struct{})
 	interrupted := make(chan peerPollInterrupt, 1)
 	var lan <-chan struct{}
 	if watchLAN {
 		lan = pr.lan
 	}
 	massWake := (<-chan struct{})(pr.massWakeChannel())
+	var timer *time.Timer
+	var reassess <-chan time.Time
+	if reassessAfter > 0 {
+		timer = time.NewTimer(reassessAfter)
+		reassess = timer.C
+		defer timer.Stop()
+	}
 	go func() {
+		defer close(watchDone)
 		var reason peerPollInterrupt
 		select {
 		case <-lan:
 			reason = peerPollLAN
 		case <-massWake:
 			reason = peerPollMassDecision
+		case <-reassess:
+			reason = peerPollReassess
 		case <-ctx.Done():
 			return
 		case <-done:
@@ -97,6 +110,7 @@ func pollPeerIndex(ctx context.Context, pr *peerRunner, client *transport.Client
 	idx, err := client.IndexSince(pollCtx, addr, epoch, since, "")
 	close(done)
 	cancel()
+	<-watchDone
 	select {
 	case reason := <-interrupted:
 		return idx, err, reason

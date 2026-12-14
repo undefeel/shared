@@ -1,6 +1,7 @@
 package folder
 
 import (
+	"errors"
 	"sort"
 
 	"sharedir/internal/identity"
@@ -146,6 +147,65 @@ func (e *InboundSnapshotEvidence) Allows(peerID, decisionPeer, remoteEpoch strin
 	selected, ok := e.selected[fi.Name]
 	return ok && sameMassRecord(selected, fi)
 }
+
+// ValidateInboundSnapshotEvidence checks that selected work still belongs to
+// the active local root and admission before the caller starts a body fetch.
+// Commit paths must recheck the same context evidence at their G2 boundary.
+func (f *Folder) ValidateInboundSnapshotEvidence(evidence *InboundSnapshotEvidence, peerID, decisionPeer, remoteEpoch string, remoteCursor uint64, fi FileInfo) error {
+	if f == nil || evidence == nil ||
+		!evidence.Allows(peerID, decisionPeer, remoteEpoch, remoteCursor, fi) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	if err := f.guardRootWithSaveLock(true); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
+		f.store.state.StoreID != evidence.storeID || f.binding != evidence.binding ||
+		f.confirmedGeneration != evidence.confirmedGeneration {
+		return massChangeError(MassChangeCodeStale)
+	}
+	permit := evidence.Permit()
+	if permit == nil {
+		if f.massPermit != nil || f.massRecord != nil || f.durableGeneration != evidence.baselineGeneration {
+			return massChangeError(MassChangeCodeStale)
+		}
+	} else {
+		record := f.massRecord
+		if f.massPermit == nil || f.massPermit.nonce != permit.nonce || f.massPermit.requestID != permit.requestID ||
+			permit.evidence.peerID != evidence.peerID || permit.evidence.remoteEpoch != evidence.remoteEpoch ||
+			permit.evidence.remoteCursor != evidence.remoteCursor || permit.evidence.candidateDigest != evidence.candidateDigest ||
+			record == nil || record.Status.State != "applying" || record.Status.Direction != string(MassChangeInbound) ||
+			record.Status.PeerID != evidence.peerID || record.RequestID != permit.requestID ||
+			record.RemoteEpoch != evidence.remoteEpoch || record.RemoteCursor != evidence.remoteCursor ||
+			record.CandidateDigest != evidence.candidateDigest || f.durableGeneration < evidence.baselineGeneration {
+			return massChangeError(MassChangeCodeStale)
+		}
+	}
+	if ignoredWith(f.ignore, fi.Name) || f.retiredCoversLocked(fi) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	var local *FileInfo
+	if current := f.files[fi.Name]; current != nil {
+		copy := *current
+		copy.Version = current.Version.Copy()
+		local = &copy
+	}
+	action := f.decide(local, &fi, decisionPeer)
+	if action == skip && !(local != nil && fi.Deleted && !local.Deleted && fi.Version.Compare(local.Version) == Concurrent) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	return nil
+}
+
+// ErrInboundSnapshotInvalidated stops a batch before any returned body can be
+// staged or committed after exact evidence is known to be stale.
+var ErrInboundSnapshotInvalidated = errors.New("inbound snapshot evidence invalidated")
 
 type inboundSnapshotState struct {
 	assessment         MassChangeAssessment

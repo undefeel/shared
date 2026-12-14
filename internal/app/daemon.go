@@ -745,6 +745,8 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 	var held bool
 	var observedEpoch string
 	var observedCursor uint64
+	var heldReassess bool
+	var heldReassessDelay time.Duration
 	lastMassRequestID := ""
 	defer func() {
 		if pinned != nil {
@@ -754,13 +756,13 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		}
 	}()
 	for ctx.Err() == nil {
-		if addr == "" {
-			if protection && pinned == nil {
-				if requestID := d.pendingInboundMassRequest(pr); requestID != "" && requestID != lastMassRequestID {
-					lastMassRequestID = requestID
-					refreshBaseline = true
-				}
+		if protection && pinned == nil {
+			if requestID := d.pendingInboundMassRequest(pr); requestID != "" && requestID != lastMassRequestID {
+				lastMassRequestID = requestID
+				refreshBaseline = true
 			}
+		}
+		if addr == "" {
 			cands := d.addrs(id)
 			if len(cands) == 0 {
 				reconnect.failure(time.Now(), "offline")
@@ -857,7 +859,14 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		}
 		if polling && protection {
 			var interrupt peerPollInterrupt
-			idx, err, interrupt = pollPeerIndex(ctx, pr, client, addr, epoch, since, addr == transport.RelayHost)
+			reassessAfter := time.Duration(0)
+			if held && heldReassess {
+				reassessAfter = heldReassessDelay
+				if reassessAfter <= 0 {
+					reassessAfter = time.Second
+				}
+			}
+			idx, err, interrupt = pollPeerIndex(ctx, pr, client, addr, epoch, since, addr == transport.RelayHost, reassessAfter)
 			switch interrupt {
 			case peerPollLAN:
 				d.Log.Printf("%s: пир в локальной сети, переключаюсь с relay напрямую", reconnect.peer)
@@ -865,6 +874,13 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				lastMassRequestID = ""
 				continue
 			case peerPollMassDecision:
+				refreshBaseline = true
+				continue
+			case peerPollReassess:
+				heldReassessDelay *= 2
+				if heldReassessDelay > 30*time.Second {
+					heldReassessDelay = 30 * time.Second
+				}
 				refreshBaseline = true
 				continue
 			}
@@ -962,11 +978,23 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				if held {
 					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
 					d.changed()
-					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, time.Second) {
+					delay := time.Second
+					if heldReassess && heldReassessDelay > 0 {
+						delay = heldReassessDelay
+					}
+					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, delay) {
 					case peerPollLAN:
 						addr, attempt = "", 0
 					case peerPollMassDecision:
 						refreshBaseline = true
+					default:
+						if heldReassess {
+							heldReassessDelay *= 2
+							if heldReassessDelay > 30*time.Second {
+								heldReassessDelay = 30 * time.Second
+							}
+							refreshBaseline = true
+						}
 					}
 					continue
 				}
@@ -978,13 +1006,26 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				)
 				if assessErr != nil || (admission.State != folder.MassChangeAllowed && admission.State != folder.MassChangePermitGranted) {
 					held = true
+					exactDecisionWait := admission.State == folder.MassChangeDecisionRequired ||
+						admission.State == folder.MassChangeDeclinedState
+					heldReassess = !exactDecisionWait
+					if heldReassess && heldReassessDelay == 0 {
+						heldReassessDelay = time.Second
+					}
+					if exactDecisionWait {
+						heldReassessDelay = 0
+					}
 					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
 					d.changed()
 					continue
 				}
+				heldReassess = false
+				heldReassessDelay = 0
 				sort.Slice(idx.Files, func(i, j int) bool { return idx.Files[i].Name < idx.Files[j].Name })
 				pinned = &peerMassSnapshot{index: idx, evidence: evidence}
 				held = false
+				heldReassess = false
+				heldReassessDelay = 0
 				queue.acceptPinned(id, idx.StoreEpoch, idx.Cursor, idx.Files, func(fi folder.FileInfo) bool {
 					return evidence.Allows(id, short, idx.StoreEpoch, idx.Cursor, fi)
 				})
@@ -994,6 +1035,10 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				}
 				refreshBaseline = false
 				held = true
+				heldReassess = true
+				if heldReassessDelay == 0 {
+					heldReassessDelay = time.Second
+				}
 				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
 				d.changed()
 				if idx.StoreEpoch == "" {
@@ -1099,10 +1144,15 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 					_ = d.folder.AbortMassChange(permit, "interrupted_apply")
 				}
 				queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
+				observedEpoch, observedCursor = pinned.index.StoreEpoch, pinned.index.Cursor
 				pinned = nil
 				ackIndex = nil
-				held = false
-				refreshBaseline = true
+				held = true
+				heldReassess = true
+				if heldReassessDelay == 0 {
+					heldReassessDelay = time.Second
+				}
+				refreshBaseline = false
 				pr.set(func(s *PeerStatus) { s.State, s.Failed = StateRetry, failed })
 				d.changed()
 				continue

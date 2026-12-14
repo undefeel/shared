@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"time"
 
@@ -17,13 +18,15 @@ func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, add
 }
 
 func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress, evidence *folder.InboundSnapshotEvidence) (int, int, bool) {
+	applyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if evidence != nil {
 		for _, fi := range due {
-			if !evidence.Allows(peerID, short, epoch, cursor, fi) {
+			if err := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); err != nil {
 				return 0, 0, true
 			}
 		}
-		ctx = folder.WithInboundSnapshot(ctx, evidence)
+		applyCtx = folder.WithInboundSnapshot(applyCtx, evidence)
 	}
 	var small, singles []folder.FileInfo
 	var bytes int64
@@ -46,10 +49,42 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 			byID[id] = fi
 		}
 		var changed []folder.FileInfo
-		a, f, _ := d.folder.ApplyRemoteBatch(ctx, short, small, func(batchCtx context.Context) (map[string][]byte, error) {
-			attemptCtx, cancel := context.WithTimeout(batchCtx, 20*time.Second)
-			defer cancel()
-			got, err := client.FetchFiles(attemptCtx, addr, items)
+		a, f, _ := d.folder.ApplyRemoteBatch(applyCtx, short, small, func(batchCtx context.Context) (map[string][]byte, error) {
+			if evidence != nil {
+				for _, fi := range small {
+					if err := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); err != nil {
+						invalidated.Store(true)
+						return nil, folder.ErrInboundSnapshotInvalidated
+					}
+				}
+			}
+			attemptCtx, stopAttempt := context.WithTimeout(batchCtx, 20*time.Second)
+			defer stopAttempt()
+			var stopEvidence bool
+			var got map[string]transport.BatchResult
+			var err error
+			if evidence != nil {
+				got, stopEvidence, err = client.FetchFilesUntil(attemptCtx, addr, items, func(header transport.BatchHeader) bool {
+					if header.Status == "version_changed" || header.Status == "not_found" {
+						invalidated.Store(true)
+						return true
+					}
+					return false
+				})
+			} else {
+				got, err = client.FetchFiles(attemptCtx, addr, items)
+			}
+			if stopEvidence {
+				return nil, folder.ErrInboundSnapshotInvalidated
+			}
+			if evidence != nil {
+				for _, fi := range small {
+					if validateErr := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); validateErr != nil {
+						invalidated.Store(true)
+						return nil, folder.ErrInboundSnapshotInvalidated
+					}
+				}
+			}
 			bodies := make(map[string][]byte)
 			for id, result := range got {
 				if result.Header.Status == "ok" {
@@ -67,7 +102,7 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 		}, progress, func(fi folder.FileInfo, err error) {
 			qe := queue.activeEpoch(peerID)
 			if err != nil {
-				if evidence != nil && isMassGateError(err) {
+				if evidence != nil && (invalidated.Load() || isMassGateError(err)) {
 					invalidated.Store(true)
 				} else {
 					queue.failed(peerID, qe, fi, time.Now())
@@ -83,38 +118,117 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 				refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
 			}
 		}
+		if invalidated.Load() {
+			return 0, 0, true
+		}
 	}
 	if len(singles) > 0 {
 		var changed []folder.FileInfo
-		a, f := d.folder.ApplyRemoteResults(folder.WithDeltaFetcher(ctx, client.DeltaFetcher(addr)), short, singles, client.Fetcher(addr), progress, func(fi folder.FileInfo, err error) {
-			qe := queue.activeEpoch(peerID)
-			if err != nil {
-				if evidence != nil && isMassGateError(err) {
-					invalidated.Store(true)
-				} else {
+		fetch := client.Fetcher(addr)
+		delta := client.DeltaFetcher(addr)
+		if evidence == nil {
+			a, f := d.folder.ApplyRemoteResults(folder.WithDeltaFetcher(applyCtx, delta), short, singles, fetch, progress, func(fi folder.FileInfo, err error) {
+				qe := queue.activeEpoch(peerID)
+				if err != nil {
 					queue.failed(peerID, qe, fi, time.Now())
-				}
-				// A known unavailable/stale response can race the index snapshot.
-				// An exact refresh is harmless: only a returned record replaces work.
-				if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) {
-					if evidence != nil {
-						invalidated.Store(true)
-					} else {
+					if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) {
+						changed = append(changed, fi)
+					} else if errors.Is(err, transport.ErrPeerPaused) {
 						changed = append(changed, fi)
 					}
-				} else if evidence == nil && errors.Is(err, transport.ErrPeerPaused) {
-					changed = append(changed, fi)
+				} else {
+					queue.applied(peerID, qe, fi)
 				}
-			} else {
-				queue.applied(peerID, qe, fi)
-			}
-		})
-		applied += a
-		failed += f
-		if evidence == nil {
+			})
+			applied += a
+			failed += f
 			for _, old := range changed {
 				refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
 			}
+			return applied, failed, false
+		}
+
+		byName := make(map[string]folder.FileInfo, len(singles))
+		for _, fi := range singles {
+			byName[fi.Name] = fi
+		}
+		guardedFetch := folder.Fetcher(func(fetchCtx context.Context, fi folder.FileInfo, w io.Writer) error {
+			if invalidated.Load() {
+				return folder.ErrInboundSnapshotInvalidated
+			}
+			if err := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); err != nil {
+				invalidated.Store(true)
+				cancel()
+				return err
+			}
+			err := fetch(fetchCtx, fi, w)
+			if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) {
+				invalidated.Store(true)
+				cancel()
+				return err
+			}
+			if err == nil {
+				if validateErr := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); validateErr != nil {
+					invalidated.Store(true)
+					cancel()
+					return validateErr
+				}
+			}
+			return err
+		})
+		guardedDelta := folder.DeltaFetcher(func(fetchCtx context.Context, request folder.DeltaRequest, emit func(folder.DeltaBlock) error) error {
+			if invalidated.Load() {
+				return folder.ErrInboundSnapshotInvalidated
+			}
+			fi, ok := byName[request.Name]
+			if !ok {
+				invalidated.Store(true)
+				cancel()
+				return folder.ErrInboundSnapshotInvalidated
+			}
+			if err := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); err != nil {
+				invalidated.Store(true)
+				cancel()
+				return err
+			}
+			err := delta(fetchCtx, request, emit)
+			if errors.Is(err, transport.ErrVersionChanged) || errors.Is(err, transport.ErrFileUnavailable) {
+				invalidated.Store(true)
+				cancel()
+				return err
+			}
+			if err == nil {
+				if validateErr := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); validateErr != nil {
+					invalidated.Store(true)
+					cancel()
+					return validateErr
+				}
+			}
+			return err
+		})
+		for _, fi := range singles {
+			if invalidated.Load() {
+				break
+			}
+			if err := d.folder.ValidateInboundSnapshotEvidence(evidence, peerID, short, epoch, cursor, fi); err != nil {
+				invalidated.Store(true)
+				cancel()
+				break
+			}
+			a, f := d.folder.ApplyRemoteResults(folder.WithDeltaFetcher(applyCtx, guardedDelta), short, []folder.FileInfo{fi}, guardedFetch, progress, func(item folder.FileInfo, err error) {
+				qe := queue.activeEpoch(peerID)
+				if err != nil {
+					if invalidated.Load() || isMassGateError(err) {
+						invalidated.Store(true)
+					} else {
+						queue.failed(peerID, qe, item, time.Now())
+					}
+				} else {
+					queue.applied(peerID, qe, item)
+				}
+			})
+			applied += a
+			failed += f
 		}
 	}
 	return applied, failed, invalidated.Load()

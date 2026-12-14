@@ -57,6 +57,9 @@ func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []Fi
 	}
 	bodies, fetchErr := fetchBatch(ctx)
 	releaseStream()
+	if errors.Is(fetchErr, ErrInboundSnapshotInvalidated) {
+		return 0, 0, fetchErr
+	}
 	var payload uint64
 	for _, body := range bodies {
 		payload += uint64(len(body))
