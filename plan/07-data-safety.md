@@ -40,9 +40,9 @@
 | 07-02B | Проверенный снимок только через CoW | 07-06D | `internal/folder/history_clone.go` | L3 / luna | done | task_db7024f1b300 | ctx_2ec912578d42 |
 | 07-02BF | Безопасная очистка и бит исполнения | 07-02B | `internal/folder/history_clone.go` | L2 / luna | done | task_450fa0a430af | ctx_d7b0d0fce729 |
 | 07-02C | Устойчивая запись метаданных версии | 07-06D | `internal/folder/history_manifest.go` | L3 / luna | done | task_f398a1b2cd76 | ctx_0022472a89f8 |
-| 07-02 | Сохранение поздней правки при замене и удалении | 07-01, 07-02A/B/C | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / luna | review | task_cb3785c657b5 | ctx_93a47bdd0933 |
-| 07-02F | Сохранение неподтверждённых временных файлов и безопасный откат | 07-02 | `internal/folder/history_handoff.go`, восстановление | L3 / luna | review | task_dd2884360a0d | ctx_a1c595fb2e99 |
-| 07-02F2 | Повторный откат после удаления временного снимка | 07-02F | `internal/folder/{group_intent,history_handoff}.go` | L3 / luna | in_progress | task_0443ce72e89a | ctx_037ceaa55b9a |
+| 07-02 | Сохранение поздней правки при замене и удалении | 07-01, 07-02A/B/C | `internal/folder/{capture,apply,group_commit,group_recovery,group_intent}.go` | L3 / luna | done | task_cb3785c657b5 | ctx_93a47bdd0933 |
+| 07-02F | Сохранение неподтверждённых временных файлов и безопасный откат | 07-02 | `internal/folder/history_handoff.go`, восстановление | L3 / luna | done | task_dd2884360a0d | ctx_a1c595fb2e99 |
+| 07-02F2 | Повторный откат после удаления временного снимка | 07-02F | `internal/folder/{group_intent,history_handoff}.go` | L3 / luna | done | task_0443ce72e89a | ctx_037ceaa55b9a |
 | 07-03 | Согласованные Pair, Unpair и Reload | 06 | `internal/app/daemon.go`, `internal/config/config.go`, `internal/folder/peerstate.go` | L3 / luna | done | task_663118048c9c | ctx_a8f9ea265df3 |
 | 07-03F | Сохранить имя из LAN и ограничить успешный повтор Unpair конкретным ID | 07-03 | `internal/app/{daemon,peer_membership_test}.go` | L2 / luna | done | task_1a8ba2346828 | ctx_6e0568e9a663 |
 | 07-04 | Восстановление watcher и честный лог | 07-03 при интеграции | `internal/app/{daemon,scan_schedule,daemon_watch_test}.go` | L2 / luna | done | task_cac3df5971d1 | ctx_fe0b5c6590dd |
@@ -55,7 +55,7 @@
 | 07-06E | Общий резерв места, обслуживание и удаление версии | 07-06CF, 07-07AF | `internal/folder/history_policy.go`, бюджет, восстановление | L3 / luna | done | task_b978d5644493 | ctx_92e2663d5c37 |
 | 07-06EF | Первая версия, повторная проверка 10% и учёт поздней правки | 07-06E | `internal/folder/history_{policy,budget}.go`, тесты | L3 / luna | done | task_95e6bed53c29 | ctx_69010ea9f923 |
 | 07-06M | Восстановление и плановая очистка истории в демоне | 07-06EF | `internal/app/{daemon,history_maintenance}.go` | L3 / luna | done | task_71da16a7a5d0 | ctx_e24e1b39cbe4 |
-| 07-06 | Допуск входящих изменений по квотам и учёт сохранённых версий | 07-02F2, 07-06EF/M | `internal/folder/` — загрузки, подготовка, фиксация и учёт истории | L3 / luna | todo | — | — |
+| 07-06 | Допуск входящих изменений по квотам и учёт сохранённых версий | 07-02F2, 07-06EF/M | `internal/folder/` — загрузки, подготовка, фиксация и учёт истории | L3 / luna | in_progress | task_695db7f140ec | ctx_632fc2642c7f |
 | 07-07A | Выборка версий и восстановление в свободное имя | 07-02A/B/C, 07-06B; интеграция после 07-06 | `internal/folder/{history_api,history_restore}.go` | L3 / luna | done | task_9cb28d069161 | ctx_62e4e3875d3d |
 | 07-07AF | Проверка содержимого перед публикацией восстановленной копии | 07-07A | `internal/folder/history_restore.go`, тесты | L2 / luna | done | task_0f4b16d3dcac | ctx_f38fc5b8594e |
 | 07-07B | Клиент control и CLI истории и решений | Контракт 07-control | `internal/app/control.go`, `cmd/sharedir/`, `internal/i18n/` | L3 / luna | done | task_fdcf888a8881 | ctx_f303336717b2 |
