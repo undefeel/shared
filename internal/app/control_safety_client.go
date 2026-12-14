@@ -242,7 +242,7 @@ func decodeControlJSON(data []byte, out any, required ...string) error {
 		return errors.New("response is not a JSON object")
 	}
 	for _, key := range required {
-		if _, ok := fields[key]; !ok {
+		if value, ok := fields[key]; !ok || bytes.Equal(value, []byte("null")) {
 			return fmt.Errorf("response is missing %q", key)
 		}
 	}

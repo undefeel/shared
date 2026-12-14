@@ -323,7 +323,7 @@ func TestHistoryCLIJSONUsesZeroGenerationAndRefreshesActions(t *testing.T) {
 	if err != nil || !strings.Contains(humanDelete, "both retained versions") || !strings.Contains(humanDelete, "late changes") {
 		t.Fatalf("human delete output = %q, error %v", humanDelete, err)
 	}
-	if listCalls.Load() != 5 || restoreCalls.Load() != 2 || deleteCalls.Load() != 2 {
+	if listCalls.Load() != 1 || restoreCalls.Load() != 2 || deleteCalls.Load() != 2 {
 		t.Fatalf("fixture calls: lists=%d restores=%d deletes=%d", listCalls.Load(), restoreCalls.Load(), deleteCalls.Load())
 	}
 }

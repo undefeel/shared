@@ -38,7 +38,7 @@ func startSafetyControlFixture(t *testing.T, handler http.Handler) *Ctl {
 		_ = server.Close()
 		_ = listener.Close()
 	})
-	return ctlForPath(socket, 2*time.Second)
+	return NewCtl(home)
 }
 
 func TestHistoryCtlWireContract(t *testing.T) {
@@ -117,6 +117,8 @@ func TestHistoryCtlRejectsMalformedOrUnconfirmedReplies(t *testing.T) {
 			_, _ = io.WriteString(w, `{"generation":0,"entries":[],"next_cursor":""}`)
 		case 2:
 			_, _ = io.WriteString(w, `{"generation":0,"entries":[]}`)
+		case 3:
+			_, _ = io.WriteString(w, `{"generation":null,"entries":[],"next_cursor":""}`)
 		default:
 			_, _ = io.WriteString(w, `{"generation":0,"generation":0,"entries":[],"next_cursor":""}`)
 		}
@@ -125,7 +127,11 @@ func TestHistoryCtlRejectsMalformedOrUnconfirmedReplies(t *testing.T) {
 		_, _ = io.WriteString(w, `{"name":""}`)
 	})
 	mux.HandleFunc("POST /history/delete", func(w http.ResponseWriter, _ *http.Request) {
-		deleteCalls.Add(1)
+		if deleteCalls.Add(1) == 2 {
+			w.Header().Set("Location", "/history/delete")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
 		_, _ = io.WriteString(w, `{"deleted":false}`)
 	})
 	ctl := startSafetyControlFixture(t, mux)
@@ -140,6 +146,9 @@ func TestHistoryCtlRejectsMalformedOrUnconfirmedReplies(t *testing.T) {
 	}
 	if _, err := ctl.HistoryList(HistoryListRequest{Generation: 0, Limit: 1}); err == nil {
 		t.Fatal("accepted history page missing next_cursor")
+	}
+	if _, err := ctl.HistoryList(HistoryListRequest{Generation: 0, Limit: 1}); err == nil {
+		t.Fatal("accepted null generation as zero")
 	}
 	if _, err := ctl.HistoryList(HistoryListRequest{Generation: 0, Limit: 1}); err == nil {
 		t.Fatal("accepted duplicate JSON fields")
@@ -161,6 +170,9 @@ func TestHistoryCtlRejectsMalformedOrUnconfirmedReplies(t *testing.T) {
 	}
 	if deleteCalls.Load() != 1 {
 		t.Fatalf("confirmed delete calls = %d, want one", deleteCalls.Load())
+	}
+	if _, err := ctl.HistoryDelete(HistoryDeleteRequest{ID: "0123456789abcdef0123456789abcdef", Confirm: true}); err == nil || deleteCalls.Load() != 2 {
+		t.Fatalf("redirect must not replay deletion: calls=%d err=%v", deleteCalls.Load(), err)
 	}
 }
 

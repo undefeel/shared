@@ -156,6 +156,8 @@ func NewCtl(home string) *Ctl {
 	p, pathErr := config.SocketPath(home)
 	return &Ctl{http: &http.Client{
 		Timeout: 10 * time.Second,
+		// A redirect must never replay a local destructive POST.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			if pathErr != nil {
 				return nil, pathErr

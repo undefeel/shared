@@ -49,8 +49,8 @@ const usage = `sharedir — синхронизация папки между м�
 
 func showUsage(home string) {
 	fmt.Printf(usage, home)
-	fmt.Println("  " + i18n.T("Manage retained local file history with an explicit generation."))
-	fmt.Println("  " + i18n.T("Approve or decline one exact pending mass-change set."))
+	fmt.Println("  history list|restore|delete         " + i18n.T("Manage retained local file history with an explicit generation."))
+	fmt.Println("  mass-change approve|decline         " + i18n.T("Approve or decline one exact pending mass-change set."))
 }
 
 func main() {

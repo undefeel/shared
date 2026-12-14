@@ -177,7 +177,6 @@ func cmdHistoryRestore(home string, args []string) error {
 	if err != nil {
 		return commandErrorFromControl(err)
 	}
-	refreshHistoryViews(ctl, generation)
 	if *asJSON {
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}
@@ -210,7 +209,6 @@ func cmdHistoryDelete(home string, args []string) error {
 	if err != nil {
 		return commandErrorFromControl(err)
 	}
-	refreshHistoryViews(ctl, generation)
 	if *asJSON {
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}
@@ -218,10 +216,6 @@ func cmdHistoryDelete(home string, args []string) error {
 	return nil
 }
 
-func refreshHistoryViews(ctl *app.Ctl, generation uint64) {
-	_, _ = ctl.HistoryList(app.HistoryListRequest{Generation: generation, Limit: 1})
-	_, _ = ctl.Status()
-}
 func printHistoryStatus(status *app.HistoryStatus) {
 	if status == nil {
 		return
