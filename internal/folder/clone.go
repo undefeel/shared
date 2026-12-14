@@ -177,3 +177,19 @@ func (r *rootFS) cloneFileWithOps(src *os.File, name string, size int64, ops clo
 }
 
 var errCloneChanged = errors.New("clone source changed")
+
+func duplicateCloseOnExec(file *os.File) (*os.File, error) {
+	fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), file.Name()), nil
+}
+
+func verifyCloneLeaf(dir *os.File, leaf string, expected *os.File) error {
+	err := verifyHistoryLeaf(dir, leaf, expected)
+	if errors.Is(err, unix.ENOENT) {
+		return errCloneChanged
+	}
+	return err
+}

@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-func TestDeltaCleanupPreservesSubstitutedTemp(t *testing.T) {
+func TestDeltaSuccessRejectsSubstitutedTemp(t *testing.T) {
 	n := newNode(t, "A")
 	defer n.f.Close()
 	base := bytes.Repeat([]byte{1}, 8<<20)
@@ -54,7 +54,7 @@ func TestDeltaCleanupPreservesSubstitutedTemp(t *testing.T) {
 		if err := os.WriteFile(temp, []byte("replacement"), 0600); err != nil {
 			return err
 		}
-		return errors.New("reject after substitution")
+		return nil
 	})
 	_, err := n.f.downloadOrReuse(ctx, fi, func(context.Context, FileInfo, io.Writer) error {
 		t.Fatal("full fallback ran after cleanup identity mismatch")

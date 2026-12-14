@@ -8,8 +8,6 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -125,12 +123,10 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 		}
 		_ = parent.Close()
 	}()
-	identityFD, e := unix.Dup(int(dst.Fd()))
+	identity, e = duplicateCloseOnExec(dst)
 	if e != nil {
 		return name, false, e
 	}
-	unix.CloseOnExec(identityFD)
-	identity = os.NewFile(uintptr(identityFD), name)
 	cleanupExpected = identity
 	req := DeltaRequest{Protocol: 2, Name: fi.Name, TargetHash: fi.Hash, TargetSize: fi.Size, BaseHash: hash, BaseSize: base.Size, BlockSize: DeltaBlockSize, Blocks: blocks}
 	var received atomic.Uint64
@@ -180,6 +176,9 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 		e = closeErr
 	}
 	src = nil
+	if e == nil {
+		e = verifyCloneLeaf(parent, leaf, identity)
+	}
 	if e != nil {
 		if ctx.Err() != nil {
 			return name, false, ctx.Err()
