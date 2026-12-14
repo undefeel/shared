@@ -58,7 +58,8 @@
 | 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | done | task_2a4a620f0e41 | ctx_7daf371e9008 |
 | 07-08A | Подсчёт и отпечаток набора | 07-08D | `internal/folder/mass_classify.go` | L3 / luna | done | task_a1d8531b39f5 | ctx_9fc3dd20faae |
 | 07-08B | Отдельная запись решения | 07-08D | `internal/folder/mass_record.go` | L3 / luna | done | task_0929526f355e | ctx_49f727b1dd6d |
-| 07-08C | Проверка и применение решений | 07-08A/B | `internal/folder/mass_gate.go`, `index.go` | L3 / luna | in_progress | task_ecf032a4b104 | ctx_80bc7612c4fb |
+| 07-08C | Проверка и применение решений | 07-08A/B | `internal/folder/mass_gate.go`, `index.go` | L3 / luna | review | task_ecf032a4b104 | ctx_80bc7612c4fb |
+| 07-08CF | Повторное решение после прерывания и смены курсора | 07-08C | `internal/folder/mass_gate.go`, тесты | L3 / luna | in_progress | task_6ef8f6ec491b | ctx_001bf47e3083 |
 | 07-08 | Остановка массовых изменений на обеих сторонах | 07-07 | `internal/folder/{scan,scan_stage,apply,index}.go`, `internal/app/{daemon,peer_pipeline,control}.go`, `internal/transport/`, `cmd/sharedir/` | L4 / sonnet | todo | — | — |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | in_progress | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-09F | Актуальность статуса перед действием и сверка ответов | 07-09 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L2 / luna | in_progress | task_6de9c7a9879e | ctx_df724ec2ba99 |
