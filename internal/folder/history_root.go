@@ -116,7 +116,7 @@ func (f *Folder) historyAliasExists() (bool, error) {
 		return false, err
 	}
 	for _, entry := range entries {
-		if strings.EqualFold(entry.Name(), historyDir) {
+		if entry.Name() != historyDir && strings.EqualFold(entry.Name(), historyDir) {
 			return true, nil
 		}
 	}
@@ -241,6 +241,15 @@ func (f *Folder) validateHistoryRoot() error {
 	if dir != nil {
 		if err = dir.Close(); err != nil {
 			return historyCollision("cannot close validated %s directory: %v", historyDir, err)
+		}
+		// On case-sensitive volumes a second, user-owned spelling can
+		// coexist with the private directory. Never silently ignore it.
+		alias, aliasErr := f.historyAliasExists()
+		if aliasErr != nil {
+			return historyCollision("cannot verify reserved %s name: %v", historyDir, aliasErr)
+		}
+		if alias {
+			return historyCollision("root contains a case-insensitive alias of reserved %s; it was left untouched", historyDir)
 		}
 	}
 	f.mu.Lock()

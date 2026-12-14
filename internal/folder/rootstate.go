@@ -322,6 +322,11 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 			f.saveMu.Unlock()
 		}
 	}()
+	// Reject a changed candidate before resetStore or save commits the new
+	// binding. A failure after that point would leave the live root behind.
+	if err = c.validateHistoryCandidate(binding); err != nil {
+		return err
+	}
 	if action == "reset" && f.store != nil {
 		c.files = map[string]*FileInfo{}
 		err = f.resetStore(c, token)
@@ -349,9 +354,6 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 		if err == nil {
 			err = c.save()
 		}
-	}
-	if err == nil {
-		err = c.validateHistoryCandidate(binding)
 	}
 	if err != nil {
 		if f.store != nil {
