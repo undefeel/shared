@@ -238,28 +238,19 @@ func (f *Folder) SetConfiguredRoot(configuredPath string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Every active proposal is bound to the root being left. Retire it durably
+	// before the new path is applied: interrupted inbound work becomes a dormant
+	// fence, so a remaining destructive candidate cannot apply below threshold
+	// after the switch. A refused or crashed switch keeps that protection.
 	f.saveMu.Lock()
-	f.mu.Lock()
-	massEnabled := f.massEnabled
-	f.mu.Unlock()
-	if massEnabled {
-		current, err := f.ensureMassReadyLocked()
-		if err != nil {
-			f.saveMu.Unlock()
-			return err
-		}
-		if current != nil {
-			if err := f.persistMassRecordLocked(nil); err != nil {
-				f.saveMu.Unlock()
-				return err
-			}
-			f.invalidatePendingMassRequest(current, MassChangeCodeStale)
-		}
-		f.mu.Lock()
-		f.massPermit = nil
-		f.mu.Unlock()
-	}
+	retireErr := f.retireMassEvidenceForRootSwitchLocked(false)
 	f.saveMu.Unlock()
+	if retireErr != nil {
+		return retireErr
+	}
+	f.mu.Lock()
+	f.massPermit = nil
+	f.mu.Unlock()
 	f.Root = p
 	f.scanWindow = nil
 	f.setOutboundDeadline(time.Time{})
@@ -542,26 +533,20 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// The pending switch cannot consume gate evidence bound to the previous root
+	// or, for a reset, to the store identity it replaces. Retire it durably first;
+	// an interrupted inbound owner survives as a dormant fence for its full peer
+	// ID. A rebind keeps its own outbound root proposal for this confirmation.
+	if err = f.retireMassEvidenceForRootSwitchLocked(action == "rebind"); err != nil {
+		return err
+	}
 	if action == "reset" {
+		// Resetting discards the published baseline, so no outbound window and no
+		// in-process permit may survive the switch.
 		f.mu.Lock()
-		massEnabled := f.massEnabled
+		f.massPermit = nil
+		f.outboundDeadline = time.Time{}
 		f.mu.Unlock()
-		if massEnabled {
-			current, massErr := f.ensureMassReadyLocked()
-			if massErr != nil {
-				return massErr
-			}
-			if current != nil {
-				if massErr = f.persistMassRecordLocked(nil); massErr != nil {
-					return massErr
-				}
-				f.invalidatePendingMassRequest(current, MassChangeCodeStale)
-			}
-			f.mu.Lock()
-			f.massPermit = nil
-			f.outboundDeadline = time.Time{}
-			f.mu.Unlock()
-		}
 	}
 	if action == "reset" && f.store != nil {
 		c.files = map[string]*FileInfo{}
