@@ -139,6 +139,8 @@
 07-11 task_44374babbd74
 07-11F task_4978b5a7ff45
 07-12 task_d51a6c774340
+07-06R task_e5810422e90c
+07-13 task_afa0a65fe192
 07-08V2 task_5b2ad9dd5a64
 07-08V2F task_0297e3c78fd9
 07-08SF task_29c4ddfa25be
