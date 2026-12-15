@@ -143,6 +143,8 @@ var ru = {
   "searching": "поиск",
   "Incompatible version": "Несовместимая версия",
   "Update the other machine to the same sharedir version": "Обновите sharedir на другом компьютере до той же версии",
+  "Invalid index": "Некорректный индекс",
+  "The other device sent an invalid file index; retrying automatically": "Другое устройство прислало некорректный индекс файлов; повтор автоматически",
   "paused": "пауза",
   "peer paused": "пауза у пира",
   "retrying": "повтор",
@@ -237,9 +239,17 @@ function dayLabel(language, date, isToday) {
   return (language === "ru" ? ruDays : enDays)[d.getDay()]
 }
 
+// Некорректный индекс от пира: демон сам повторяет приём, файлов не применено.
+// Другие коды и счётчик failed оставляют обычную подпись повтора.
+function invalidPeerIndex(peer) {
+  return !!peer && peer.state === "retry" && peer.error_code === "invalid_peer_index" &&
+    !(peer.failed > 0)
+}
+
 // Короткое состояние пира справа от имени.
 function peerBadge(language, peer) {
   if (peer.state === "incompatible" || peer.error_code === "protocol_incompatible") return t(language, "Incompatible version")
+  if (invalidPeerIndex(peer)) return t(language, "Invalid index")
   if (peer.progress && peer.progress.bytes > 0)
     return Math.round(100 * peer.progress.done_bytes / peer.progress.bytes) + "%"
   switch (peer.state) {
@@ -257,6 +267,7 @@ function peerBadge(language, peer) {
 // Подпись под прогресс-баром пира.
 function peerCaption(language, peer) {
   if (peer.state === "incompatible" || peer.error_code === "protocol_incompatible") return t(language, "Update the other machine to the same sharedir version")
+  if (invalidPeerIndex(peer)) return t(language, "The other device sent an invalid file index; retrying automatically")
   var p = peer.progress
   if (p) return t(language, "Receiving %1 of %2 · %3 left", [p.done_files, p.files, bytes(p.bytes - p.done_bytes)])
   switch (peer.state) {

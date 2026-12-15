@@ -301,3 +301,32 @@ test('missing status is down and error-code-only peers have an incompatible badg
   for (const language of ['en', 'ru'])
     assert.equal(strings.peerBadge(language, peer), strings.t(language, 'Incompatible version'))
 })
+
+test('invalid peer index is explained per device without raw peer text', () => {
+  const peer = {state: 'retry', error_code: 'invalid_peer_index',
+    error_message: 'raw peer detail 0123456789abcdef', failed: 0}
+  for (const language of ['en', 'ru']) {
+    assert.equal(strings.peerBadge(language, peer), strings.t(language, 'Invalid index'))
+    const caption = strings.peerCaption(language, peer)
+    assert.equal(caption, strings.t(language,
+      'The other device sent an invalid file index; retrying automatically'))
+    assert.ok(!caption.includes('raw peer detail') && !caption.includes('0123456789abcdef'))
+  }
+  assert.notEqual(strings.peerBadge('ru', peer), 'Invalid index')
+
+  const ordinaryRetry = {state: 'retry', failed: 0}
+  assert.notEqual(strings.peerCaption('en', ordinaryRetry), strings.peerCaption('en', peer))
+  assert.equal(strings.peerCaption('en', ordinaryRetry), strings.t('en', '%1 files failed, retrying', [0]))
+  assert.equal(strings.peerBadge('en', ordinaryRetry), strings.t('en', 'retrying'))
+  const failed = {state: 'retry', error_code: 'invalid_peer_index', failed: 3}
+  assert.equal(strings.peerCaption('en', failed), strings.t('en', '%1 files failed, retrying', [3]))
+
+  const incompatible = {state: 'incompatible', error_code: 'protocol_incompatible'}
+  assert.equal(strings.peerBadge('en', incompatible), strings.t('en', 'Incompatible version'))
+  assert.equal(strings.peerCaption('en', incompatible),
+    strings.t('en', 'Update the other machine to the same sharedir version'))
+  const recovered = {state: 'synced', last_sync: '2026-12-15T12:00:00Z'}
+  assert.equal(strings.peerBadge('en', recovered), strings.t('en', 'online'))
+  assert.ok(!/invalid/i.test(strings.peerBadge('en', recovered)))
+  assert.ok(!/invalid/i.test(strings.peerCaption('en', recovered)))
+})

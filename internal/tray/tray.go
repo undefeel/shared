@@ -1562,16 +1562,7 @@ func (m *menu) refreshBase(st app.Status) {
 			item.Hide()
 			continue
 		}
-		peer := st.Peers[i]
-		dot := "○"
-		if peer.Connected {
-			dot = "●"
-		}
-		title := fmt.Sprintf("%s %s — %s", dot, sanitizeMenuText(peer.Name, 80), i18n.T(peer.State, peer.Failed))
-		if !peer.LastSync.IsZero() && peer.Connected {
-			title += ", " + peer.LastSync.Format("15:04")
-		}
-		item.SetTitle(sanitizeMenuText(title, 140))
+		item.SetTitle(sanitizeMenuText(peerTitle(st.Peers[i]), 140))
 		item.Show()
 	}
 	candidateIDs := make([]string, len(st.Candidates))
