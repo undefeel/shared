@@ -166,6 +166,57 @@ func isMassGateError(err error) bool {
 	return errors.As(err, &gateErr)
 }
 
+// invalidPeerIndexCode marks a complete snapshot the local side rejected as
+// malformed. It is never shown with peer-supplied text or a file name.
+const (
+	invalidPeerIndexCode    = "invalid_peer_index"
+	invalidPeerIndexMessage = "Peer sent an invalid file index. Retrying."
+	invalidPeerIndexMaxWait = 30 * time.Second
+)
+
+// invalidPeerIndex reports a decoded index or assessment that the peer's own
+// content invalidated: bad record identity, duplicates, an incomplete reset
+// envelope, or an empty deletion vector. Pending approval, stale evidence, and
+// local persistence failures are separate outcomes and must not match.
+func invalidPeerIndex(err error) bool {
+	if errors.Is(err, transport.ErrInvalidIndex) {
+		return true
+	}
+	var gateErr *folder.MassChangeError
+	return errors.As(err, &gateErr) && gateErr.Code == folder.MassChangeCodeInvalid
+}
+
+// markInvalidPeerIndex is the single status transition for both rejection
+// paths. It reports the reason instead of an older retry counter: a stale
+// file-failure count would otherwise hide the index reason in clients.
+func markInvalidPeerIndex(s *PeerStatus) {
+	s.State, s.Syncing, s.Progress = StateRetry, false, nil
+	s.Failed = 0
+	s.ErrorCode, s.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
+	s.ExpectedProtocol, s.ReceivedProtocol = 0, ""
+}
+
+// clearInvalidPeerIndex drops a stale rejected-index reason once a valid
+// response or a replacing state has been observed.
+func clearInvalidPeerIndex(s *PeerStatus) {
+	if s.ErrorCode == invalidPeerIndexCode {
+		s.ErrorCode, s.ErrorMessage = "", ""
+	}
+}
+
+// nextInvalidPeerIndexWait grows the retry delay for repeated rejected
+// snapshots within a bounded range instead of spinning on the same response.
+func nextInvalidPeerIndexWait(previous time.Duration) time.Duration {
+	if previous < peerRetryMin {
+		return peerRetryMin
+	}
+	delay := previous * 2
+	if delay > invalidPeerIndexMaxWait {
+		delay = invalidPeerIndexMaxWait
+	}
+	return delay
+}
+
 func (d *Daemon) massChangeBlocksCollection() bool {
 	if d == nil || d.folder == nil {
 		return false

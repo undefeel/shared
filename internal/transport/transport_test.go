@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -487,4 +488,89 @@ func TestLongPollRevocation(t *testing.T) {
 	w := httptest.NewRecorder()
 	readyHandler(s).ServeHTTP(w, r)
 	requireEqualf(t, w.Code, 403, "long-poll returned %d", w.Code)
+}
+
+func TestIndexSinceClassifiesInvalidIndexContent(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"record name limit", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[{"name":"` + strings.Repeat("x", 4097) + `"}]}`},
+		{"duplicate files", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[],"files":[]}`},
+		{"incomplete reset envelope", `{"protocol":2,"storeEpoch":"store","reset":true,"files":[]}`},
+		{"malformed JSON", `{"seq":1,"files":[}`},
+		{"truncated body", `{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, addr, closeServer := indexClient(tc.body, 1<<20)
+			defer closeServer()
+			_, err := c.IndexSince(context.Background(), addr, "", 0, "")
+			var invalid *InvalidIndexError
+			if !errors.Is(err, ErrInvalidIndex) || !errors.As(err, &invalid) || invalid.Reason == "" {
+				t.Fatalf("classification is_invalid=%v as_invalid=%v err=%v", errors.Is(err, ErrInvalidIndex), errors.As(err, &invalid), err)
+			}
+			if strings.Contains(err.Error(), strings.Repeat("x", 200)) {
+				t.Fatalf("invalid index error leaked a peer-supplied name: %v", err)
+			}
+			if errors.Is(err, ErrPeerPaused) {
+				t.Fatalf("invalid index reported as paused peer: %v", err)
+			}
+		})
+	}
+}
+
+func TestIndexSinceDistinguishesTransportAndProtocolFailures(t *testing.T) {
+	t.Run("valid empty reset", func(t *testing.T) {
+		c, addr, closeServer := indexClient(`{"protocol":2,"storeEpoch":"store","cursor":0,"reset":true,"files":[]}`, 1<<20)
+		defer closeServer()
+		out, err := c.IndexSince(context.Background(), addr, "", 0, "")
+		if err != nil {
+			t.Fatalf("valid empty reset rejected: %v", err)
+		}
+		if out.Protocol != ProtocolVersion || out.StoreEpoch != "store" || !out.Reset || out.Files == nil || len(out.Files) != 0 {
+			t.Fatalf("empty reset decoded as %+v", out)
+		}
+		if errors.Is(err, ErrInvalidIndex) {
+			t.Fatal("valid empty reset classified invalid")
+		}
+	})
+
+	t.Run("network error", func(t *testing.T) {
+		s := httptest.NewTLSServer(http.NotFoundHandler())
+		c, addr := clientFor(s)
+		s.Close()
+		_, err := c.Index(context.Background(), addr, 0)
+		if err == nil || errors.Is(err, ErrInvalidIndex) {
+			t.Fatalf("network failure classified as invalid index: %v", err)
+		}
+	})
+
+	t.Run("peer paused", func(t *testing.T) {
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+		defer s.Close()
+		c, addr := clientFor(s)
+		if _, err := c.Index(context.Background(), addr, 0); !errors.Is(err, ErrPeerPaused) || errors.Is(err, ErrInvalidIndex) {
+			t.Fatalf("paused peer classified as %v", err)
+		}
+	})
+
+	t.Run("server error", func(t *testing.T) {
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }))
+		defer s.Close()
+		c, addr := clientFor(s)
+		_, err := c.Index(context.Background(), addr, 0)
+		if err == nil || errors.Is(err, ErrInvalidIndex) || errors.Is(err, ErrPeerPaused) {
+			t.Fatalf("server error classified as %v", err)
+		}
+	})
+
+	t.Run("protocol mismatch", func(t *testing.T) {
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "old", http.StatusBadRequest) }))
+		defer s.Close()
+		hc := s.Client()
+		hc.Transport = &helloTransport{base: hc.Transport}
+		c := &Client{http: hc, BodyIdleTimeout: time.Second}
+		_, err := c.IndexSince(context.Background(), strings.TrimPrefix(s.URL, "https://"), "", 0, "")
+		var protocolErr *ProtocolError
+		if !errors.As(err, &protocolErr) || errors.Is(err, ErrInvalidIndex) {
+			t.Fatalf("protocol mismatch classified as %v", err)
+		}
+	})
 }
