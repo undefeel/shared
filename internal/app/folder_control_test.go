@@ -186,6 +186,8 @@ func TestUnpairWaitsForRunnerDrainWithoutDaemonLock(t *testing.T) {
 	d.mu.Lock()
 	d.cfg.Peers = append(d.cfg.Peers, config.Peer{ID: id, Name: "temporary"})
 	d.mu.Unlock()
+	cfg := d.Config()
+	requireNoError(t, cfg.Save(d.Home))
 	ctx, cancel := context.WithCancel(context.Background())
 	runnerDone := make(chan struct{})
 	pr := &peerRunner{cancel: cancel, done: runnerDone, st: PeerStatus{ID: id}}
@@ -219,6 +221,8 @@ func TestUnpairPausedPeerWithoutRunnerDoesNotWait(t *testing.T) {
 	d.cfg.Paused = true
 	d.cfg.Peers = append(d.cfg.Peers, config.Peer{ID: id, Name: "paused"})
 	d.mu.Unlock()
+	cfg := d.Config()
+	requireNoError(t, cfg.Save(d.Home))
 	d.syncPeers()
 	d.mu.Lock()
 	pr := d.peers[id]

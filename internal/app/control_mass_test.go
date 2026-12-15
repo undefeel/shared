@@ -88,8 +88,11 @@ func massControlAssessment(t *testing.T, f *folder.Folder) (folder.MassChangeAss
 		candidate[i].Version["remote"]++
 		selected = append(selected, candidate[i])
 	}
-	_, generation := f.DurableCursor()
 	peerID := massControlPeerID()
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
+	_, generation := f.DurableCursor()
 	return folder.MassChangeAssessment{
 		Direction:          folder.MassChangeInbound,
 		Source:             folder.MassChangeSourcePeer,

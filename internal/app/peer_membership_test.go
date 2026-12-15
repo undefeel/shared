@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/base32"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"sharedir/internal/config"
+	"sharedir/internal/folder"
+	"sharedir/internal/identity"
 )
 
 func membershipTestID(seed byte) string {
@@ -27,6 +31,9 @@ func installMembershipConfig(t *testing.T, d *Daemon, peers []config.Peer) {
 	d.cfg = &cfg
 	d.mu.Unlock()
 	requireNoError(t, d.folder.SetPeers(peerIDs(peers)))
+	if !d.folder.MassProtectionEnabled() {
+		requireNoError(t, d.folder.EnableMassProtection())
+	}
 }
 
 func assertPeerConfig(t *testing.T, d *Daemon, want []config.Peer) {
@@ -263,5 +270,74 @@ func TestReloadSerializesPeerMembershipChanges(t *testing.T) {
 	_, _, members := d.folder.PeerACKState()
 	if !reflect.DeepEqual(members, []string{id}) {
 		t.Fatalf("durable membership = %v, want %v", members, []string{id})
+	}
+}
+
+func TestUnpairPersistsRevocationWhenMassDocumentExceedsByteLimit(t *testing.T) {
+	d, _ := newMassControlFixture(t)
+	id := membershipTestID(9)
+	installMembershipConfig(t, d, []config.Peer{{ID: id, Name: "oversized evidence"}})
+	root := d.Config().Folder
+	for i := range 5 {
+		name := filepath.Join(root, fmt.Sprintf("item-%d", i))
+		if err := os.WriteFile(name, []byte(fmt.Sprintf("body-%d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.folder.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	baseline, _ := d.folder.Snapshot()
+	candidate := make([]folder.FileInfo, len(baseline))
+	for i := range baseline {
+		candidate[i] = baseline[i]
+		candidate[i].Version = baseline[i].Version.Copy()
+	}
+	for i := range 2 {
+		candidate[i].Deleted = true
+		candidate[i].Version["remote"]++
+	}
+	admission, _, err := d.folder.AssessInboundSnapshot(
+		id, "oversized evidence", identity.ShortID(id), "00000000000000000000000000000000",
+		1, true, true, false, candidate,
+	)
+	if err != nil || admission.State != folder.MassChangeDecisionRequired {
+		t.Fatalf("create protected decision: %+v, %v", admission, err)
+	}
+
+	path := filepath.Join(d.Home, "mass-change.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) >= 1<<20 {
+		t.Fatalf("fixture document unexpectedly large: %d bytes", len(before))
+	}
+	oversized := append(append([]byte(nil), before...), make([]byte, (1<<20)+1-len(before))...)
+	if err := os.WriteFile(path, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Unpair(id); !errors.Is(err, folder.ErrMassDocumentCapacity) {
+		t.Fatalf("Unpair with oversized sidecar = %v, want capacity failure after revocation", err)
+	}
+	if d.isPeer(id) {
+		t.Fatal("oversized sidecar kept the removed peer authorized")
+	}
+	cfg, err := config.Load(d.Home)
+	if err != nil {
+		t.Fatalf("load config after capacity failure: %v", err)
+	}
+	if len(cfg.Peers) != 0 {
+		t.Fatalf("persisted peers after capacity failure = %#v", cfg.Peers)
+	}
+	if _, _, members := d.folder.PeerACKState(); len(members) != 0 {
+		t.Fatalf("durable membership after capacity failure = %v", members)
+	}
+	if d.folder.MassProtectionHealthy() {
+		t.Fatal("oversized sidecar did not keep synchronization fail-closed")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(oversized) {
+		t.Fatalf("capacity failure rewrote durable evidence: %v", err)
 	}
 }

@@ -196,6 +196,9 @@ func (f *Folder) validateInboundSnapshotEvidenceLocked(evidence *InboundSnapshot
 		identity.ShortID(peerID) != decisionPeer {
 		return massChangeError(MassChangeCodeStale)
 	}
+	if _, err := f.ensureMassReadyLocked(); err != nil {
+		return err
+	}
 	peerSetEpoch, member := f.peerMembershipLocked(peerID)
 	if !member || peerSetEpoch != evidence.peerSetEpoch {
 		return massChangeError(MassChangeCodeStale)
@@ -204,7 +207,10 @@ func (f *Folder) validateInboundSnapshotEvidenceLocked(evidence *InboundSnapshot
 	defer f.mu.Unlock()
 	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
 		f.store.state.StoreID != evidence.storeID || f.store.state.Generation != f.durableGeneration ||
-		f.binding != evidence.binding || f.confirmedGeneration != evidence.confirmedGeneration {
+		f.binding != evidence.binding || f.confirmedGeneration != evidence.confirmedGeneration ||
+		f.massDoc == nil || f.massDoc.RemovalIntent == peerID ||
+		f.massDoc.Active != nil && (f.massDoc.MembershipEpoch == nil ||
+			*f.massDoc.MembershipEpoch != peerSetEpoch) {
 		return massChangeError(MassChangeCodeStale)
 	}
 	permit := evidence.Permit()
@@ -221,6 +227,8 @@ func (f *Folder) validateInboundSnapshotEvidenceLocked(evidence *InboundSnapshot
 			permitEvidence.baselineGeneration != evidence.baselineGeneration || permitEvidence.baselineDigest != evidence.baselineDigest ||
 			permitEvidence.storeID != evidence.storeID || permitEvidence.binding != evidence.binding ||
 			permitEvidence.confirmedGeneration != evidence.confirmedGeneration ||
+			permitEvidence.peerSetEpoch != evidence.peerSetEpoch ||
+			permitEvidence.peerSetEpoch != peerSetEpoch ||
 			record == nil || record.Status.State != "applying" || record.Status.Direction != string(MassChangeInbound) ||
 			(record.Source != "peer" && record.Source != "interrupted_apply") || record.Decision != "approve" ||
 			record.Status.PeerID != evidence.peerID || record.RequestID != permit.requestID ||
@@ -272,6 +280,9 @@ func (f *Folder) ValidateInboundSnapshotMembership(evidence *InboundSnapshotEvid
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
+	if _, err := f.ensureMassReadyLocked(); err != nil {
+		return err
+	}
 	if err := f.guardRootWithSaveLock(true); err != nil {
 		return err
 	}
@@ -284,7 +295,9 @@ func (f *Folder) ValidateInboundSnapshotMembership(evidence *InboundSnapshotEvid
 	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
 		f.store.state.StoreID != evidence.storeID || f.store.state.Generation != f.durableGeneration ||
 		f.binding != evidence.binding || f.confirmedGeneration != evidence.confirmedGeneration ||
-		f.massPermit != nil || f.massRecord != nil {
+		f.massPermit != nil || f.massRecord != nil || f.massDoc == nil ||
+		f.massDoc.Active != nil && (f.massDoc.MembershipEpoch == nil ||
+			*f.massDoc.MembershipEpoch != peerSetEpoch) || f.massDoc.RemovalIntent == evidence.peerID {
 		return massChangeError(MassChangeCodeStale)
 	}
 	return nil
@@ -406,7 +419,8 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	if snapshotErr != nil {
 		return false, snapshotErr
 	}
-	if state.peerSetEpoch != evidence.peerSetEpoch {
+	if state.peerSetEpoch != evidence.peerSetEpoch ||
+		evidence.permit != nil && evidence.permit.evidence.peerSetEpoch != evidence.peerSetEpoch {
 		return false, massChangeError(MassChangeCodeStale)
 	}
 	if evidence.permit != nil &&
@@ -527,6 +541,10 @@ func (f *Folder) inboundSnapshotLocked(
 		return state, massChangeError(MassChangeCodeStale)
 	}
 	f.mu.Lock()
+	if !f.massEnabled || f.massFault || f.massDoc != nil && f.massDoc.RemovalIntent == peerID {
+		f.mu.Unlock()
+		return state, massChangeError(MassChangeCodeStale)
+	}
 	if f.store == nil || f.store.state.Generation != f.durableGeneration {
 		f.mu.Unlock()
 		return state, massChangeError(MassChangeCodePersistence)
@@ -629,6 +647,7 @@ func (f *Folder) inboundSnapshotLocked(
 			peerName:            peerName,
 			remoteEpoch:         remoteEpoch,
 			remoteCursor:        remoteCursor,
+			peerSetEpoch:        state.peerSetEpoch,
 			storeID:             state.storeID,
 			binding:             state.binding,
 			confirmedGeneration: state.confirmed,
@@ -638,7 +657,8 @@ func (f *Folder) inboundSnapshotLocked(
 			selectedDigest:      selectedDigest,
 			counts:              counts,
 		},
-		selectedCount: len(selected),
+		selectedCount:           len(selected),
+		completeInboundSnapshot: true,
 	}
 	return state, nil
 }

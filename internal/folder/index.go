@@ -176,25 +176,27 @@ type Folder struct {
 	persistHooks      persistHooks // set before concurrent use, for fault injection
 	waitEntered       func()       // Test barrier, set before concurrent use; nil in production.
 
-	mu               sync.Mutex
-	files            map[string]*FileInfo
-	clock            uint64
-	seq              uint64
-	changed          chan struct{}
-	massEnabled      bool
-	massRecord       *massRecord
-	massFault        bool
-	massPermit       *MassChangePermit
-	massWake         chan struct{}
-	outboundDeadline time.Time
-	massResults      map[string]MassChangeDecisionResult
-	massTokens       map[[32]byte]massRequestMeta
-	massOrder        []string
-	lastScan         time.Time
-	ignore           []string
-	hashCache        map[string]scanHashCache
-	contentNames     map[string]map[string]struct{}
-	stability        *stabilityTracker
+	mu                  sync.Mutex
+	files               map[string]*FileInfo
+	clock               uint64
+	seq                 uint64
+	changed             chan struct{}
+	massEnabled         bool
+	massRecord          *massRecord
+	massDoc             *massDocument
+	massFault           bool
+	massMembershipFault bool
+	massPermit          *MassChangePermit
+	massWake            chan struct{}
+	outboundDeadline    time.Time
+	massResults         map[string]MassChangeDecisionResult
+	massTokens          map[[32]byte]massRequestMeta
+	massOrder           []string
+	lastScan            time.Time
+	ignore              []string
+	hashCache           map[string]scanHashCache
+	contentNames        map[string]map[string]struct{}
+	stability           *stabilityTracker
 }
 
 type persistHooks struct {
