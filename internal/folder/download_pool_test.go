@@ -223,6 +223,7 @@ func TestDownloadPoolIndependentFIFOAndOversizedStream(t *testing.T) {
 func TestDownloadPoolBoundsProducersWhileCommitBlocked(t *testing.T) {
 	n := newNode(t, "A")
 	defer n.f.Close()
+	setHistoryPolicyVolume(n.f, 1<<40, 2<<40)
 	n.f.scanMu.Lock()
 	records := func(peer string, start, count int) []FileInfo {
 		out := make([]FileInfo, count)
@@ -289,6 +290,7 @@ func TestDownloadPoolBoundsProducersWhileCommitBlocked(t *testing.T) {
 func TestDownloadPoolBlocksByteBudgetAndOversizedProducers(t *testing.T) {
 	n := newNode(t, "A")
 	defer n.f.Close()
+	setHistoryPolicyVolume(n.f, 1<<40, 2<<40)
 	n.f.SetDownloadConcurrency(8)
 	gate := make(chan struct{})
 	entered := make(chan string, 4)

@@ -93,6 +93,32 @@ func TestHistoryPolicyFirstDemandCreatesVerifiedDirectoryAfterOpen(t *testing.T)
 	folder.releaseHistoryReservation(retry)
 }
 
+func TestHistoryPolicyDoesNotForgetMissingKnownDirectory(t *testing.T) {
+	fixture := newHistoryAPIFixture(t)
+	setHistoryPolicyVolume(fixture.folder, 1<<40, 2<<40)
+
+	receipt, err := fixture.folder.reserveHistory(context.Background(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.folder.releaseHistoryReservation(receipt)
+	historyPath := filepath.Join(fixture.root, historyDir)
+	if err := os.RemoveAll(historyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.folder.reserveHistory(context.Background(), nil, 0); err == nil {
+		t.Fatal("missing previously inventoried history directory was adopted as empty")
+	} else {
+		requireHistoryError(t, err, HistoryUnavailable)
+	}
+	if _, err := os.Lstat(historyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing known history directory was recreated: %v", err)
+	}
+	if status := fixture.folder.HistoryStatus(); !status.Blocked {
+		t.Fatalf("missing known history directory did not block policy: %#v", status)
+	}
+}
+
 func TestHistoryPolicySharedReservationsAndStatus(t *testing.T) {
 	t.Run("cached inventory", historyPolicyCachesVerifiedInventoryAndStatus)
 	t.Run("concurrent reservations", historyPolicyConcurrentReservationsShareCapacity)

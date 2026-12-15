@@ -378,5 +378,8 @@ func (f *Folder) resolvePendingIntentLocked() error {
 	if err = f.cleanupGroup(&g); err != nil {
 		return fmt.Errorf("group cleanup retry: %w", err)
 	}
+	if err = f.reconcileHistoryAfterIntentLocked(g); err != nil {
+		return fmt.Errorf("history inventory after group cleanup: %w", err)
+	}
 	return nil
 }

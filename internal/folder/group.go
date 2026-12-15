@@ -27,6 +27,7 @@ type groupRequest struct {
 	Names      []string
 	Generation uint64
 	Bytes      int64
+	History    *historyReservationReceipt
 	ready      time.Time
 	done       chan error
 }
@@ -62,6 +63,9 @@ func (c *groupCoordinator) submit(ctx context.Context, names []string, generatio
 	r := &groupRequest{Context: ctx, Names: append([]string(nil), names...), Generation: generation, Bytes: bytes, done: make(chan error, 1)}
 	if len(payload) != 0 {
 		r.apply = payload[0]
+		if r.apply != nil && r.apply.staged != nil {
+			r.History = r.apply.staged.reservation
+		}
 	}
 	for {
 		c.mu.Lock()

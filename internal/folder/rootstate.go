@@ -185,8 +185,10 @@ func (f *Folder) initRoot(data []byte) error {
 func (f *Folder) Close() error {
 	f.DrainApply()
 	f.scanMu.Lock()
+	f.mu.Lock()
 	root := f.root
 	f.root = nil
+	f.mu.Unlock()
 	f.scanMu.Unlock()
 	var err error
 	if root != nil {

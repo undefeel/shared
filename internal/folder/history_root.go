@@ -58,16 +58,28 @@ func (f *Folder) openHistoryDir(create bool) (*os.File, error) {
 	}
 	dir, err := f.root.openDir(historyDir, false)
 	if err == nil {
+		if policy := f.historyPolicyState(); policy != nil {
+			policy.invalidateNoHistoryDirectory()
+		}
 		return f.validateHistoryDir(dir, binding)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
+		if policy := f.historyPolicyState(); policy != nil {
+			policy.invalidateNoHistoryDirectory()
+		}
 		return nil, historyCollision("reserved %s name is not an owned directory: %v", historyDir, err)
 	}
 	alias, aliasErr := f.historyAliasExists()
 	if aliasErr != nil {
+		if policy := f.historyPolicyState(); policy != nil {
+			policy.invalidateNoHistoryDirectory()
+		}
 		return nil, historyCollision("cannot verify reserved %s name: %v", historyDir, aliasErr)
 	}
 	if alias {
+		if policy := f.historyPolicyState(); policy != nil {
+			policy.invalidateNoHistoryDirectory()
+		}
 		return nil, historyCollision("root contains a case-insensitive alias of reserved %s; it was left untouched", historyDir)
 	}
 	if !create {
@@ -83,7 +95,13 @@ func (f *Folder) openHistoryDir(create bool) (*os.File, error) {
 		if err != nil {
 			return nil, historyCollision("reserved %s name appeared without a valid directory: %v", historyDir, err)
 		}
+		if policy := f.historyPolicyState(); policy != nil {
+			policy.invalidateNoHistoryDirectory()
+		}
 		return f.validateHistoryDir(dir, binding)
+	}
+	if policy := f.historyPolicyState(); policy != nil {
+		policy.invalidateNoHistoryDirectory()
 	}
 	dir, err = f.root.openDir(historyDir, false)
 	if err != nil {
@@ -260,6 +278,27 @@ func (f *Folder) validateHistoryRoot() error {
 		}
 	}
 	return nil
+}
+
+func (f *Folder) observeInitialNoHistoryDirectory() {
+	policy := f.historyPolicyState()
+	if policy == nil {
+		return
+	}
+	dir, err := f.openHistoryDir(false)
+	if dir != nil {
+		_ = dir.Close()
+		return
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	f.saveMu.Lock()
+	key, keyErr := f.historyPolicyKeyLocked()
+	f.saveMu.Unlock()
+	if keyErr == nil {
+		policy.markNoHistoryDirectory(key)
+	}
 }
 
 func (f *Folder) validateHistoryCandidate(binding rootBinding) error {

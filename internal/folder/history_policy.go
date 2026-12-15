@@ -70,6 +70,9 @@ type historyPolicyState struct {
 	cache  *historyPolicyCache
 	status HistoryStatus
 
+	noHistoryDirectoryKey      historyPolicyKey
+	noHistoryDirectoryVerified bool
+
 	// Folder-local test seams, installed before concurrent use.
 	volume  func(*os.File) (historyPolicyVolume, error)
 	inspect func(*Folder, *os.File, historyManifest) (historyItem, error)
@@ -82,10 +85,12 @@ type historyPolicyState struct {
 type historyReservationReceipt struct {
 	key           historyPolicyKey
 	demand        []historyDemand
+	activeDemand  []historyDemand
 	knownIDs      map[historyID]struct{}
 	downloadBytes int64
 	reservation   *historyReservation
-	state         atomic.Uint32 // 0 active, 1 settled, 2 released
+	state         atomic.Uint32 // 0 active, 1 settled, 2 released, 3 split
+	pending       atomic.Bool
 }
 
 func newHistoryPolicyState() *historyPolicyState {
@@ -143,6 +148,9 @@ func (p *historyPolicyState) forKey(key historyPolicyKey) (*historyBudget, *hist
 		p.hasKey = true
 		p.budget = &historyBudget{}
 		p.cache = nil
+		if p.noHistoryDirectoryKey != key {
+			p.noHistoryDirectoryVerified = false
+		}
 		p.status = HistoryStatus{
 			Generation: key.generation, LimitBytes: historyMaxLogicalBytes,
 			Blocked: true, ReasonCode: historyReasonUnavailable,
@@ -160,7 +168,38 @@ func (p *historyPolicyState) publish(key historyPolicyKey, cache *historyPolicyC
 	if p.hasKey && p.key == key {
 		p.cache = cache
 		p.status = cache.status
+		if cache.directory == (captureIdentity{}) && len(cache.items) == 0 {
+			p.noHistoryDirectoryKey = key
+			p.noHistoryDirectoryVerified = true
+		} else if p.noHistoryDirectoryKey == key {
+			p.noHistoryDirectoryVerified = false
+		}
 	}
+	p.mu.Unlock()
+}
+
+func (p *historyPolicyState) markNoHistoryDirectory(key historyPolicyKey) {
+	p.mu.Lock()
+	if p.hasKey && p.key == key && p.cache != nil &&
+		(p.cache.directory != (captureIdentity{}) || len(p.cache.items) != 0) {
+		p.mu.Unlock()
+		return
+	}
+	p.noHistoryDirectoryKey = key
+	p.noHistoryDirectoryVerified = true
+	p.mu.Unlock()
+}
+
+func (p *historyPolicyState) hasVerifiedNoHistoryDirectory(key historyPolicyKey) bool {
+	p.mu.RLock()
+	verified := p.noHistoryDirectoryVerified && p.noHistoryDirectoryKey == key
+	p.mu.RUnlock()
+	return verified
+}
+
+func (p *historyPolicyState) invalidateNoHistoryDirectory() {
+	p.mu.Lock()
+	p.noHistoryDirectoryVerified = false
 	p.mu.Unlock()
 }
 
@@ -252,6 +291,12 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 	if policy == nil {
 		return nil, historyErrorf(HistoryUnavailable, "history policy is unavailable")
 	}
+	if len(demand) == 0 {
+		receipt, fast, err := f.reservePhysicalOnlyHistory(ctx, policy, downloadBytes)
+		if err != nil || fast {
+			return receipt, err
+		}
+	}
 	f.scanMu.Lock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
@@ -274,6 +319,9 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 	budget, _ := policy.forKey(key)
 	if err = f.pendingHistoryIntentLocked(); err != nil {
 		return nil, f.historyPolicyFailure(policy, err)
+	}
+	if err = f.settlePendingHistoryReservationsLocked(); err != nil {
+		return nil, historyAdmissionError(err)
 	}
 	cache, _, err := f.refreshHistoryPolicyLocked(ctx, nil)
 	if err != nil {
@@ -325,7 +373,7 @@ func (f *Folder) reserveHistory(ctx context.Context, demand []historyDemand, dow
 			copiedDemand[i].Before.Version = item.Before.Version.Copy()
 		}
 	}
-	return &historyReservationReceipt{key: key, demand: copiedDemand, knownIDs: knownIDs,
+	return &historyReservationReceipt{key: key, demand: copiedDemand, activeDemand: cloneHistoryDemand(copiedDemand), knownIDs: knownIDs,
 		downloadBytes: downloadBytes, reservation: reservation}, nil
 }
 
@@ -428,10 +476,10 @@ func (f *Folder) settleHistoryReservationLocked(ctx context.Context, receipt *hi
 	if refreshErr != nil && !errors.Is(refreshErr, errHistoryDeletePreserved) {
 		return historyAdmissionError(refreshErr)
 	}
-	if len(ids) != len(receipt.demand) {
+	if len(ids) != len(receipt.activeDemand) {
 		return f.historyPolicyFailure(policy, errors.New("settlement IDs do not match reserved history demand"))
 	}
-	matched := make([]bool, len(receipt.demand))
+	matched := make([]bool, len(receipt.activeDemand))
 	seen := make(map[historyID]struct{}, len(ids))
 	for _, id := range ids {
 		if id == (historyID{}) {
@@ -449,7 +497,7 @@ func (f *Folder) settleHistoryReservationLocked(ctx context.Context, receipt *hi
 			return f.historyPolicyFailure(policy, errors.New("settlement ID is absent or belongs to another history lifetime"))
 		}
 		match := -1
-		for i, demand := range receipt.demand {
+		for i, demand := range receipt.activeDemand {
 			if !matched[i] && demand.Name == item.item.Manifest.Before.Name && reflect.DeepEqual(demand.Before, item.item.Manifest.Before) {
 				match = i
 				break
@@ -480,7 +528,7 @@ func (f *Folder) settleHistoryReservationLocked(ctx context.Context, receipt *hi
 // receipt. It takes no Folder locks and is safe after cancellation, rollback,
 // rebind, or an earlier release.
 func (f *Folder) releaseHistoryReservation(receipt *historyReservationReceipt) {
-	if receipt == nil || !receipt.state.CompareAndSwap(0, 2) {
+	if receipt == nil || receipt.pending.Load() || !receipt.state.CompareAndSwap(0, 2) {
 		return
 	}
 	receipt.reservation.release()
@@ -712,7 +760,7 @@ func historyPolicyDeleteMarkerIDs(dir *os.File) (map[historyID]struct{}, error) 
 }
 
 func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.File, key historyPolicyKey, directory captureIdentity, previous *historyPolicyCache, allowedMissing map[historyID]struct{}) (*historyPolicyCache, []historyID, error) {
-	entries, err := historyDirectoryEntries(dir)
+	entries, err := f.historyInventoryEntriesLocked(ctx, dir, &key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -733,7 +781,7 @@ func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.F
 		case strings.HasPrefix(leaf, historyDeleteLeafPrefix):
 			return nil, nil, fmt.Errorf("history deletion marker %q remains unresolved", leaf)
 		case strings.HasPrefix(leaf, "stage-"):
-			return nil, nil, fmt.Errorf("unresolved history stage %q remains after G5 recovery", leaf)
+			// historyInventoryEntriesLocked already verified the live registration and inode.
 		case strings.HasPrefix(leaf, "carrier-"):
 			id, parseErr := historyPolicyObjectID(leaf, "carrier-")
 			if parseErr != nil {

@@ -47,6 +47,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 		if e = f.cleanupGroup(&old); e != nil {
 			return e
 		}
+		if e = f.reconcileHistoryAfterIntentLocked(old); e != nil {
+			return fmt.Errorf("history inventory after pending group cleanup: %w", e)
+		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
@@ -102,7 +105,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	// window): no latch, a retryable error goes back to the coordinator.
 	rolledBack := false
 	defer func() {
-		if err != nil && !rolledBack && (intentStarted || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && err != errLocalChanged)) {
+		retryable := err == errLocalChanged || errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) || historyAdmissionRetryable(err)
+		if err != nil && !rolledBack && (intentStarted || !retryable) {
 			f.mu.Lock()
 			if f.blocked == nil {
 				f.blocked = &RootError{Code: "commit_failed", Message: err.Error(), Token: captureToken()}

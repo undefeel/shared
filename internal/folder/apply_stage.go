@@ -3,6 +3,8 @@ package folder
 import (
 	"context"
 	"os"
+
+	"golang.org/x/sys/unix"
 )
 
 // stagedApply owns only private downloads and pinned local descriptors. It has
@@ -10,20 +12,27 @@ import (
 // must drain ApplyRemote, as they already do for downloads.
 type stagedApply struct {
 	tmp, disk, hash string
+	root            *rootFS
 	local           *os.File
 	info            os.FileInfo
 	history         *historyTicket
+	reservation     *historyReservationReceipt
 }
 
 func (s *stagedApply) close(f *Folder) {
 	if s.local != nil {
-		s.local.Close()
+		_ = s.local.Close()
 	}
 	if s.history != nil {
 		s.history.close(f)
 	}
-	if s.tmp != "" {
-		_ = f.root.unlink(s.tmp, false)
+	f.releaseHistoryReservation(s.reservation)
+	if s.tmp != "" && s.root != nil {
+		_ = s.root.unlink(s.tmp, false)
+	}
+	if s.root != nil {
+		_ = s.root.Close()
+		s.root = nil
 	}
 }
 
@@ -36,6 +45,21 @@ func (f *Folder) stageApply(ctx context.Context, st step, fetch Fetcher) (_ *sta
 			s.close(f)
 		}
 	}()
+	f.mu.Lock()
+	if f.root != nil && f.root.root != nil {
+		var fd int
+		fd, err = unix.Dup(int(f.root.root.Fd()))
+		if err == nil {
+			s.root = &rootFS{root: os.NewFile(uintptr(fd), "pinned-apply-root")}
+		}
+	}
+	f.mu.Unlock()
+	if err != nil || s.root == nil {
+		if err == nil {
+			err = errLocalChanged
+		}
+		return nil, err
+	}
 	if st.act != mergeOnly && st.needsDownload() {
 		s.tmp, err = f.downloadOrReuse(ctx, st.r, fetch)
 		if err != nil {
@@ -55,7 +79,7 @@ func (f *Folder) stageApply(ctx context.Context, st step, fetch Fetcher) (_ *sta
 		return nil, errLocalChanged
 	}
 	if live {
-		s.local, err = f.root.openRead(s.disk)
+		s.local, err = s.root.openRead(s.disk)
 		if err != nil {
 			return nil, err
 		}

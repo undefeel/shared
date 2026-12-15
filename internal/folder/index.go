@@ -157,12 +157,15 @@ type Folder struct {
 
 	// scanMu сериализует сканирование и запись файлов с пира, чтобы скан
 	// не принял только что записанный файл за удалённый (и наоборот).
-	scanMu           sync.Mutex
-	applyMu          sync.Mutex
-	applyCoordinator *groupCoordinator
-	downloadMu       sync.Mutex
-	downloadPool     *downloadPool
-	historyPolicy    *historyPolicyState
+	scanMu                    sync.Mutex
+	applyMu                   sync.Mutex
+	applyCoordinator          *groupCoordinator
+	downloadMu                sync.Mutex
+	downloadPool              *downloadPool
+	historyPolicy             *historyPolicyState
+	historyStageMu            sync.Mutex
+	historyStages             map[historyID]historyStageRegistration
+	pendingHistorySettlements map[[16]byte]pendingHistorySettlement
 	// scanWindow is protected by scanMu; its deadline mirror is protected by mu.
 	scanWindow *outboundScanWindow
 	// Lock order: scanMu → saveMu → mu. I/O never holds mu.
@@ -287,6 +290,9 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		f.Close()
 		return nil, err
 	}
+	if f.root != nil && !f.historyBlocked() {
+		f.observeInitialNoHistoryDirectory()
+	}
 	return f, nil
 }
 
@@ -374,6 +380,9 @@ func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHoo
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if f.root != nil && !f.historyBlocked() {
+		f.observeInitialNoHistoryDirectory()
 	}
 	return f, nil
 }

@@ -2,6 +2,7 @@ package folder
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -105,21 +106,9 @@ func (f *Folder) historyInventory(dir *os.File) ([]historyItem, historyUsage, er
 		return nil, historyUsage{}, fmt.Errorf("history inventory directory: %w", err)
 	}
 
-	// Opening "." relative to the pinned descriptor creates a new open file
-	// description and therefore an independent directory offset. dup would
-	// share the caller's offset and mutate its stream.
-	fd, err := unix.Openat(int(dir.Fd()), ".", dirFlags, 0)
+	entries, err := f.historyInventoryEntriesLocked(context.Background(), dir, nil)
 	if err != nil {
-		return nil, historyUsage{}, fmt.Errorf("open history inventory stream: %w", err)
-	}
-	stream := os.NewFile(uintptr(fd), "history inventory")
-	entries, readErr := stream.ReadDir(-1)
-	closeErr := stream.Close()
-	if readErr != nil {
-		return nil, historyUsage{}, fmt.Errorf("read history inventory directory: %w", readErr)
-	}
-	if closeErr != nil {
-		return nil, historyUsage{}, fmt.Errorf("close history inventory stream: %w", closeErr)
+		return nil, historyUsage{}, fmt.Errorf("read history inventory directory: %w", err)
 	}
 
 	items := make([]historyItem, 0, len(entries))

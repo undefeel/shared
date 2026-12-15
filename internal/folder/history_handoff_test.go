@@ -989,3 +989,82 @@ func TestHistoryRollbackPartialCleanupReopensWithoutDuplicateConflicts(t *testin
 		t.Fatalf("late write did not remain on the protected inode: %q %v", body, readErr)
 	}
 }
+func TestHistoryInventoryWaitsForRegisteredStageWithoutHoldingStageLock(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	dir, err := fixture.f.openHistoryDir(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	id := historyID{14}
+	leaf := id.stageLeaf()
+	stagePath := filepath.Join(fixture.root, historyDir, leaf)
+	if err := os.WriteFile(stagePath, []byte("private stage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	identity, exists, err := historyLeafIdentity(dir, leaf)
+	if err != nil || !exists {
+		t.Fatalf("stage identity = %#v, exists=%v, err=%v", identity, exists, err)
+	}
+	fixture.f.saveMu.Lock()
+	key, err := fixture.f.historyPolicyKeyLocked()
+	fixture.f.saveMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled := make(chan struct{})
+	fixture.f.historyStageMu.Lock()
+	fixture.f.historyStages = make(map[historyID]historyStageRegistration)
+	fixture.f.historyStages[id] = historyStageRegistration{
+		key: key, binding: key.binding, settled: settled,
+	}
+	fixture.f.historyStageMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		_, inventoryErr := fixture.f.historyInventoryEntriesLocked(ctx, dir, &key)
+		result <- inventoryErr
+	}()
+	<-started
+	select {
+	case err := <-result:
+		t.Fatalf("inventory did not wait for live stage identity: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	updated := make(chan struct{})
+	go func() {
+		fixture.f.historyStageMu.Lock()
+		registration := fixture.f.historyStages[id]
+		registration.identity = identity
+		registration.ready = true
+		close(registration.settled)
+		registration.settled = nil
+		fixture.f.historyStages[id] = registration
+		fixture.f.historyStageMu.Unlock()
+		close(updated)
+	}()
+	select {
+	case <-updated:
+	case <-ctx.Done():
+		t.Fatal("live stage update deadlocked on inventory lock")
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("inventory after stage registration completed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("inventory deadlocked while waiting for a live stage")
+	}
+	fixture.f.historyStageMu.Lock()
+	delete(fixture.f.historyStages, id)
+	fixture.f.historyStageMu.Unlock()
+	if err := os.Remove(stagePath); err != nil {
+		t.Fatal(err)
+	}
+}

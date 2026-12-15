@@ -113,10 +113,12 @@ func (b *historyBudget) reserve(used historyUsage, demand []historyDemand, downl
 		}
 	}
 
-	committedBytes := uint64(used.Bytes)
-	if b.reservedLogicalBytes > historyMaxLogicalBytes-committedBytes ||
-		logicalBytes > historyMaxLogicalBytes-committedBytes-b.reservedLogicalBytes {
-		return nil, errHistoryTotalLimit
+	if len(pathCounts) > 0 {
+		committedBytes := uint64(used.Bytes)
+		if b.reservedLogicalBytes > historyMaxLogicalBytes-committedBytes ||
+			logicalBytes > historyMaxLogicalBytes-committedBytes-b.reservedLogicalBytes {
+			return nil, errHistoryTotalLimit
+		}
 	}
 
 	floor := totalBytes / 10
@@ -180,7 +182,14 @@ func (r *historyReservation) release() {
 // every receipt's remaining obligation. Materialized bytes are never credited
 // back to physical availability; statfs already accounts for them.
 func (b *historyBudget) revalidate(r *historyReservation, materializedDownloadBytes uint64, used historyUsage, availableBytes, totalBytes uint64) error {
-	if b == nil || r == nil || r.budget != b || totalBytes == 0 || availableBytes > totalBytes || used.Bytes < 0 {
+	return b.revalidateMany([]*historyReservation{r}, []uint64{materializedDownloadBytes}, used, availableBytes, totalBytes)
+}
+
+// revalidateMany updates a ready group's staged obligations in one budget
+// critical section. This prevents a staged sibling from being counted once by
+// statfs and again as another member's outstanding reservation.
+func (b *historyBudget) revalidateMany(reservations []*historyReservation, materialized []uint64, used historyUsage, availableBytes, totalBytes uint64) error {
+	if b == nil || totalBytes == 0 || availableBytes > totalBytes || used.Bytes < 0 || len(reservations) != len(materialized) {
 		return errInvalidHistoryBudget
 	}
 	if uint64(used.Bytes) > historyMaxLogicalBytes {
@@ -191,13 +200,18 @@ func (b *historyBudget) revalidate(r *historyReservation, materializedDownloadBy
 			return errInvalidHistoryBudget
 		}
 	}
-
+	seen := make(map[*historyReservation]struct{}, len(reservations))
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if r.released {
-		return errInvalidHistoryBudget
+	for i, r := range reservations {
+		if r == nil || r.budget != b || r.released || materialized[i] > r.downloadBytes {
+			return errInvalidHistoryBudget
+		}
+		if _, duplicate := seen[r]; duplicate {
+			return errInvalidHistoryBudget
+		}
+		seen[r] = struct{}{}
 	}
-
 	committedBytes := uint64(used.Bytes)
 	if b.reservedLogicalBytes > historyMaxLogicalBytes-committedBytes {
 		return errHistoryTotalLimit
@@ -208,24 +222,30 @@ func (b *historyBudget) revalidate(r *historyReservation, materializedDownloadBy
 			return errHistoryPathLimit
 		}
 	}
-	oldObligation := historyUnmaterializedBytes(r.downloadBytes, r.materializedDownloadBytes)
-	newObligation := historyUnmaterializedBytes(r.downloadBytes, materializedDownloadBytes)
-	if oldObligation > b.reservedUnmaterializedDownloadBytes {
-		return errInvalidHistoryBudget
-	}
-	otherObligations := b.reservedUnmaterializedDownloadBytes - oldObligation
-	if newObligation > ^uint64(0)-otherObligations {
-		return errInvalidHistoryBudget
-	}
-	b.reservedUnmaterializedDownloadBytes = otherObligations + newObligation
-	r.materializedDownloadBytes = materializedDownloadBytes
 
+	obligations := b.reservedUnmaterializedDownloadBytes
+	for i, r := range reservations {
+		old := historyUnmaterializedBytes(r.downloadBytes, r.materializedDownloadBytes)
+		next := historyUnmaterializedBytes(r.downloadBytes, materialized[i])
+		if old > obligations {
+			return errInvalidHistoryBudget
+		}
+		obligations -= old
+		if next > ^uint64(0)-obligations {
+			return errInvalidHistoryBudget
+		}
+		obligations += next
+	}
 	floor := totalBytes / 10
 	if totalBytes%10 != 0 {
 		floor++
 	}
-	if availableBytes < floor || b.reservedUnmaterializedDownloadBytes > availableBytes-floor {
+	if availableBytes < floor || obligations > availableBytes-floor {
 		return errHistoryFreeFloor
+	}
+	b.reservedUnmaterializedDownloadBytes = obligations
+	for i, r := range reservations {
+		r.materializedDownloadBytes = materialized[i]
 	}
 	return nil
 }
