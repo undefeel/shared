@@ -102,12 +102,13 @@ func TestReuseValidationPreservesSubstitutedLeaf(t *testing.T) {
 	r := incoming("body", Vector{"B": 1}, 200e9)
 	fetchCalls := 0
 	var replacedPath string
-	tmp, err := n.f.downloadOrReuseWith(context.Background(), r, func(_ context.Context, _ FileInfo, w io.Writer) error {
+	root := n.f.root
+	tmp, err := n.f.downloadOrReuseWith(context.Background(), root, r, func(_ context.Context, _ FileInfo, w io.Writer) error {
 		fetchCalls++
 		_, err := io.WriteString(w, "body")
 		return err
 	}, func(src *os.File, name string, size int64) (*os.File, error) {
-		dst, err := n.f.root.cloneFile(src, name, size)
+		dst, err := root.cloneFile(src, name, size)
 		if err != nil {
 			return dst, err
 		}
@@ -123,14 +124,14 @@ func TestReuseValidationPreservesSubstitutedLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.f.root.unlink(tmp, false)
+	defer tmp.close()
 	if fetchCalls != 1 {
 		t.Fatalf("fetch calls=%d, want fallback once", fetchCalls)
 	}
-	if tmp == filepath.Base(replacedPath) {
+	if tmp.name == filepath.Base(replacedPath) {
 		t.Fatal("returned substituted staging leaf")
 	}
-	got, err := os.ReadFile(filepath.Join(n.f.Root, tmp))
+	got, err := os.ReadFile(filepath.Join(n.f.Root, tmp.name))
 	if err != nil || string(got) != "body" {
 		t.Fatalf("returned body=%q err=%v", got, err)
 	}
@@ -147,12 +148,13 @@ func TestReuseChangedDuringCloneFallsBack(t *testing.T) {
 	n := reuseSeed(t)
 	r := incoming("body", Vector{"B": 1}, 200e9)
 	calls := 0
-	tmp, e := n.f.downloadOrReuseWith(context.Background(), r, func(_ context.Context, _ FileInfo, w io.Writer) error {
+	root := n.f.root
+	tmp, e := n.f.downloadOrReuseWith(context.Background(), root, r, func(_ context.Context, _ FileInfo, w io.Writer) error {
 		calls++
 		_, e := io.WriteString(w, "body")
 		return e
 	}, func(src *os.File, name string, size int64) (*os.File, error) {
-		dst, e := n.f.root.cloneFile(src, name, size)
+		dst, e := root.cloneFile(src, name, size)
 		if e == nil {
 			n.write(t, "donor", "edit", time.Unix(101, 0))
 		}
@@ -161,11 +163,11 @@ func TestReuseChangedDuringCloneFallsBack(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer n.f.root.unlink(tmp, false)
+	defer tmp.close()
 	if calls != 1 {
 		t.Fatalf("network calls=%d", calls)
 	}
-	body, e := os.ReadFile(filepath.Join(n.f.Root, tmp))
+	body, e := os.ReadFile(filepath.Join(n.f.Root, tmp.name))
 	if e != nil || string(body) != "body" {
 		t.Fatalf("body=%q err=%v", body, e)
 	}
@@ -179,7 +181,8 @@ func TestReuseSymlinkDonorFallsBack(t *testing.T) {
 	os.Symlink(outside, filepath.Join(n.f.Root, "donor"))
 	calls := 0
 	r := incoming("body", Vector{"B": 1}, 200e9)
-	tmp, e := n.f.downloadOrReuse(context.Background(), r, func(_ context.Context, _ FileInfo, w io.Writer) error {
+	root := n.f.root
+	tmp, e := n.f.downloadOrReuse(context.Background(), root, r, func(_ context.Context, _ FileInfo, w io.Writer) error {
 		calls++
 		_, e := io.WriteString(w, "body")
 		return e
@@ -187,7 +190,7 @@ func TestReuseSymlinkDonorFallsBack(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer n.f.root.unlink(tmp, false)
+	defer tmp.close()
 	if calls != 1 {
 		t.Fatal("followed donor symlink")
 	}

@@ -310,6 +310,10 @@ func (f *Folder) applyStaged(ctx context.Context, peer string, generation uint64
 
 func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint64, st step, prepared *stagedApply, batch *applyBatch) (step, error) {
 	r := st.r
+	root := prepared.root
+	if root == nil {
+		return st, errLocalChanged
+	}
 	tmp := prepared.tmp
 	if batch == nil {
 		f.scanMu.Lock()
@@ -383,7 +387,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		return st, errLocalChanged
 	}
 	if local == nil {
-		current, openErr := f.root.openRead(disk)
+		current, openErr := root.openRead(disk)
 		if openErr == nil {
 			closeErr := current.Close()
 			if closeErr != nil {
@@ -397,7 +401,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 	}
 	if local != nil {
 		// Only stat under scanMu; the bytes were verified during staging.
-		current, err := f.root.openRead(disk)
+		current, err := root.openRead(disk)
 		if err != nil {
 			return st, err
 		}
@@ -455,7 +459,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 	if st.needsDownload() && tmp == "" {
 		return st, errLocalChanged
 	}
-	parent, leaf, err := f.root.parent(disk, true)
+	parent, leaf, err := root.parent(disk, true)
 	if err != nil {
 		return st, err
 	}
@@ -471,7 +475,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		staged := path.Join(path.Dir(disk), tmpPrefix+captureToken())
 		var source *os.File
 		if tmp != "" {
-			source, err = f.root.openRead(tmp)
+			source, err = root.openRead(tmp)
 		} else {
 			source = local
 			_, err = source.Seek(0, 0)
@@ -479,7 +483,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		if err != nil {
 			return st, err
 		}
-		incoming, err = f.cloneFile(source, staged, r.Size)
+		incoming, err = root.cloneFileWithAccounting(source, staged, r.Size, f.persistHooks.writeAccounting)
 		if tmp != "" {
 			source.Close()
 		}
@@ -489,7 +493,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		cleanup(func() { incoming.Close() })
 		cleanup(func() {
 			if _, e := os.Stat(f.intentPath()); os.IsNotExist(e) {
-				_ = f.root.unlink(staged, false)
+				_ = removeHistoryClone(parent, path.Base(staged), incoming)
 			}
 		})
 		var localMode os.FileMode
@@ -522,7 +526,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 	}
 	tree := &commitTree{incoming: incoming, dirs: []*os.File{parent}, intent: journalIntent{TxID: captureToken(), Target: disk, Tmp: tmp, Binding: f.binding, Before: l, After: &r}}
 	for dir := path.Dir(disk); dir != "."; dir = path.Dir(dir) {
-		ancestor, e := f.root.openDir(path.Dir(dir), false)
+		ancestor, e := root.openDir(path.Dir(dir), false)
 		if e != nil {
 			return st, e
 		}
@@ -533,7 +537,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		tree.intent.Tmp = ""
 	}
 	if local != nil {
-		c, e := f.root.prepareCapture(disk)
+		c, e := root.prepareCapture(disk)
 		if e != nil {
 			return st, e
 		}
@@ -602,12 +606,12 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 			}
 		}
 		// Recheck the root and parent after capture, before installation.
-		root, e := openRootFS(f.Root)
+		actualRoot, e := openRootFS(f.Root)
 		if e != nil {
 			return e
 		}
-		binding, e := bindingOf(root, f.Root)
-		root.Close()
+		binding, e := bindingOf(actualRoot, f.Root)
+		actualRoot.Close()
 		if e != nil {
 			return e
 		}
@@ -615,7 +619,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 			return errLocalChanged
 		}
 		// Verify pinned parent still belongs to the current rooted path.
-		current, _, e := f.root.parent(disk, false)
+		current, _, e := root.parent(disk, false)
 		if e != nil {
 			return e
 		}
@@ -648,10 +652,10 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 	err = save(tree)
 	if batch == nil && err == nil && r.Deleted {
 		for dir := path.Dir(disk); dir != "."; dir = path.Dir(dir) {
-			if e := f.root.unlink(dir, true); e != nil {
+			if e := root.unlink(dir, true); e != nil {
 				break
 			}
-			p, _, e := f.root.parent(dir, false)
+			p, _, e := root.parent(dir, false)
 			if e != nil {
 				return st, e
 			}
@@ -674,19 +678,19 @@ func (f *Folder) commitApply(next map[string]*FileInfo, clock uint64, tree *comm
 	return f.commitLocked(p, tree, func() { f.files = next; f.clock = clock; f.notify() })
 }
 
-func (f *Folder) download(ctx context.Context, r FileInfo, fetch Fetcher) (string, error) {
+func (f *Folder) download(ctx context.Context, root *rootFS, r FileInfo, fetch Fetcher) (*stagedPayload, error) {
 	if r.Size < 0 || !validSHA256(r.Hash) {
-		return "", errors.New("некорректный размер или SHA-256")
+		return nil, errors.New("некорректный размер или SHA-256")
 	}
 	name := tmpPrefix + captureToken()
-	parent, leaf, err := f.root.parent(name, false)
+	parent, leaf, err := root.parent(name, false)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	tmp, err := f.root.create(name)
+	tmp, err := root.create(name)
 	if err != nil {
 		_ = parent.Close()
-		return "", err
+		return nil, err
 	}
 	identity, err := duplicateCloseOnExec(tmp)
 	if err != nil {
@@ -698,7 +702,7 @@ func (f *Folder) download(ctx context.Context, r FileInfo, fetch Fetcher) (strin
 			_ = tmp.Close()
 		}
 		_ = parent.Close()
-		return "", err
+		return nil, err
 	}
 
 	h := sha256.New()
@@ -735,11 +739,9 @@ func (f *Folder) download(ctx context.Context, r FileInfo, fetch Fetcher) (strin
 		}
 		_ = identity.Close()
 		_ = parent.Close()
-		return "", err
+		return nil, err
 	}
-	_ = identity.Close()
-	_ = parent.Close()
-	return name, nil
+	return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}, nil
 }
 
 // closeDownloadedFile is an unexported fault-injection hook for close errors.

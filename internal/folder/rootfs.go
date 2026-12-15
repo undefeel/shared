@@ -31,6 +31,13 @@ func openRootFS(name string) (*rootFS, error) {
 	}
 	return &rootFS{root: os.NewFile(uintptr(fd), name)}, nil
 }
+func (r *rootFS) duplicate() (*rootFS, error) {
+	file, err := duplicateCloseOnExec(r.root)
+	if err != nil {
+		return nil, err
+	}
+	return &rootFS{root: file}, nil
+}
 
 // acquireLease prevents Close from releasing the descriptor while a staged scan uses it.
 func (r *rootFS) acquireLease() bool {

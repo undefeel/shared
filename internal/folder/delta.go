@@ -45,10 +45,10 @@ func WithDeltaFetcher(ctx context.Context, fetch DeltaFetcher) context.Context {
 
 // downloadDelta builds only in private staging and falls back on any untrusted
 // transport or changing-base result.
-func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, ok bool, err error) {
+func (f *Folder) downloadDelta(ctx context.Context, root *rootFS, fi FileInfo) (payload *stagedPayload, ok bool, err error) {
 	fetch, _ := ctx.Value(deltaFetcherKey{}).(DeltaFetcher)
 	if fetch == nil || fi.Size < DeltaMinSize || fi.Size > int64(DeltaMaxBlocks)*DeltaBlockSize || !validSHA256(fi.Hash) {
-		return "", false, nil
+		return nil, false, nil
 	}
 	var base FileInfo
 	f.mu.Lock()
@@ -57,11 +57,11 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 	}
 	f.mu.Unlock()
 	if base.Name == "" || base.Size < 0 || base.Size > int64(DeltaMaxBlocks)*DeltaBlockSize || !validDisk(base.Name, base.diskPath()) {
-		return "", false, nil
+		return nil, false, nil
 	}
-	src, e := f.root.openRead(base.diskPath())
+	src, e := root.openRead(base.diskPath())
 	if e != nil {
-		return "", false, nil
+		return nil, false, nil
 	}
 	defer func() {
 		if src != nil {
@@ -70,7 +70,7 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 	}()
 	hash, st, _, e := stableHash(src)
 	if e != nil || hash != base.Hash || st.Size() != base.Size {
-		return "", false, nil
+		return nil, false, nil
 	}
 	blocks := make([]string, 0, (base.Size+DeltaBlockSize-1)/DeltaBlockSize)
 	buf := make([]byte, DeltaBlockSize)
@@ -80,30 +80,30 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 			n = DeltaBlockSize
 		}
 		if _, e = src.ReadAt(buf[:n], off); e != nil {
-			return "", false, nil
+			return nil, false, nil
 		}
 		h := sha256.Sum256(buf[:n])
 		blocks = append(blocks, hex.EncodeToString(h[:]))
 	}
 	if _, e = src.Seek(0, 0); e != nil {
-		return "", false, nil
+		return nil, false, nil
 	}
 	again, now, _, e := stableHash(src)
 	if e != nil || again != hash || !sameFileInfo(st, now) {
-		return "", false, nil
+		return nil, false, nil
 	}
-	name = tmpPrefix + captureToken()
-	parent, leaf, e := f.root.parent(name, false)
+	name := tmpPrefix + captureToken()
+	parent, leaf, e := root.parent(name, false)
 	if e != nil {
-		return "", false, e
+		return nil, false, e
 	}
-	dst, e := f.cloneFile(src, name, base.Size)
+	dst, e := root.cloneFileWithAccounting(src, name, base.Size, f.persistHooks.writeAccounting)
 	if e != nil {
 		_ = parent.Close()
 		if errors.Is(e, errCloneChanged) {
-			return "", false, nil
+			return nil, false, nil
 		}
-		return "", false, e
+		return nil, false, e
 	}
 	cleanupExpected := dst
 	var identity *os.File
@@ -121,11 +121,13 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 		if identity != nil {
 			_ = identity.Close()
 		}
-		_ = parent.Close()
+		if parent != nil {
+			_ = parent.Close()
+		}
 	}()
 	identity, e = duplicateCloseOnExec(dst)
 	if e != nil {
-		return name, false, e
+		return nil, false, e
 	}
 	cleanupExpected = identity
 	req := DeltaRequest{Protocol: 2, Name: fi.Name, TargetHash: fi.Hash, TargetSize: fi.Size, BaseHash: hash, BaseSize: base.Size, BlockSize: DeltaBlockSize, Blocks: blocks}
@@ -181,14 +183,17 @@ func (f *Folder) downloadDelta(ctx context.Context, fi FileInfo) (name string, o
 	}
 	if e != nil {
 		if ctx.Err() != nil {
-			return name, false, ctx.Err()
+			return nil, false, ctx.Err()
 		}
-		return name, false, nil
+		return nil, false, nil
 	}
 	if ctx.Err() != nil {
-		return name, false, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 	keep = true
 	f.persistHooks.writeAccounting.addDeltaNetworkBytesAvoided(fi.Size, received.Load())
-	return name, true, nil
+	payload = &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}
+	parent = nil
+	identity = nil
+	return payload, true, nil
 }

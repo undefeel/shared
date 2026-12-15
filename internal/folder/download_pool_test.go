@@ -222,9 +222,32 @@ func TestDownloadPoolIndependentFIFOAndOversizedStream(t *testing.T) {
 
 func TestDownloadPoolBoundsProducersWhileCommitBlocked(t *testing.T) {
 	n := newNode(t, "A")
-	defer n.f.Close()
 	setHistoryPolicyVolume(n.f, 1<<40, 2<<40)
+	ctx, cancel := context.WithCancel(context.Background())
+	scanLocked := false
+	var producers sync.WaitGroup
+	defer func() {
+		cancel()
+		if scanLocked {
+			n.f.scanMu.Unlock()
+			scanLocked = false
+		}
+		joined := make(chan struct{})
+		go func() {
+			producers.Wait()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+			if err := n.f.Close(); err != nil {
+				t.Errorf("close folder after producers settled: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("producers did not settle; left folder open rather than closing under active workers")
+		}
+	}()
 	n.f.scanMu.Lock()
+	scanLocked = true
 	records := func(peer string, start, count int) []FileInfo {
 		out := make([]FileInfo, count)
 		hash := sha256.Sum256([]byte("body"))
@@ -234,8 +257,11 @@ func TestDownloadPoolBoundsProducersWhileCommitBlocked(t *testing.T) {
 		return out
 	}
 	var fetched atomic.Int32
+	reachedLimit := make(chan struct{})
 	fetch := func(_ context.Context, fi FileInfo, w io.Writer) error {
-		fetched.Add(1)
+		if fetched.Add(1) == maxStagedOperations {
+			close(reachedLimit)
+		}
 		_, err := io.WriteString(w, "body")
 		return err
 	}
@@ -245,32 +271,30 @@ func TestDownloadPoolBoundsProducersWhileCommitBlocked(t *testing.T) {
 		start, n int
 	}{{"B", 0, 64}, {"C", 64, 64}, {"D", 128, 1}} {
 		b := batch
+		producers.Add(1)
 		go func() {
-			a, f := n.f.ApplyRemote(context.Background(), b.peer, records(b.peer, b.start, b.n), fetch, nil)
+			defer producers.Done()
+			a, f := n.f.ApplyRemote(ctx, b.peer, records(b.peer, b.start, b.n), fetch, nil)
 			results <- [2]int{a, f}
 		}()
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		p := n.f.pool()
-		p.mu.Lock()
-		ops := p.operations
-		p.mu.Unlock()
-		if ops == maxStagedOperations {
-			break
-		}
-		if time.Now().After(deadline) {
-			n.f.scanMu.Unlock()
-			t.Fatalf("staged operations=%d, want %d", ops, maxStagedOperations)
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-reachedLimit:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("fetch barrier reached %d, want %d while commit remained blocked", fetched.Load(), maxStagedOperations)
 	}
-	time.Sleep(25 * time.Millisecond)
 	if got := fetched.Load(); got != maxStagedOperations {
-		n.f.scanMu.Unlock()
-		t.Fatalf("fetches past blocked commit=%d, want %d", got, maxStagedOperations)
+		t.Fatalf("fetches before commit unlock=%d, want exactly %d", got, maxStagedOperations)
+	}
+	p := n.f.pool()
+	p.mu.Lock()
+	ops := p.operations
+	p.mu.Unlock()
+	if ops != maxStagedOperations {
+		t.Fatalf("staged operations at fetch barrier=%d, want %d", ops, maxStagedOperations)
 	}
 	n.f.scanMu.Unlock()
+	scanLocked = false
 	for range 3 {
 		select {
 		case r := <-results:
