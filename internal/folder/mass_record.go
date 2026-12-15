@@ -10,14 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -77,58 +74,27 @@ func newMassToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-// readMassRecord returns nil,nil only when the sidecar is genuinely absent.
-// Callers must validate the record's current root/store/candidate binding before
-// using it. It acquires no Folder locks and changes no in-memory state.
+// readMassRecord is the active-only compatibility surface for the gate. Legacy
+// records are made non-actionable in memory; migration is persisted only by an
+// explicit document write or a later state transition.
 func (f *Folder) readMassRecord() (*massRecord, error) {
-	if f == nil || f.statePath == "" {
-		return nil, errors.New("mass-change state path is empty")
+	doc, legacy, err := f.readMassDocumentForActive()
+	if err != nil || doc == nil || doc.Active == nil {
+		return nil, err
 	}
-	path := f.massRecordPath()
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	if legacy {
+		doc, err = migrateMassDocumentV1(doc, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("stat mass-change record: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, errors.New("mass-change record is not a regular file")
-	}
-
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open mass-change record: %w", err)
-	}
-	file := os.NewFile(uintptr(fd), path)
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened mass-change record: %w", err)
-	}
-	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, errors.New("mass-change record changed or is not a regular file")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, massRecordMaxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read mass-change record: %w", err)
-	}
-	if len(data) > massRecordMaxBytes {
-		return nil, fmt.Errorf("mass-change record exceeds %d bytes", massRecordMaxBytes)
-	}
-	record, err := decodeMassRecord(data)
-	if err != nil {
-		return nil, fmt.Errorf("decode mass-change record: %w", err)
-	}
-	if err := record.validate(); err != nil {
-		return nil, fmt.Errorf("validate mass-change record: %w", err)
-	}
-	return record, nil
+	return cloneMassRecord(doc.Active), nil
 }
 
-// writeMassRecord durably replaces or clears the sidecar. A post-rename sync
-// error is ambiguous: the caller must read and reconcile the record, then
-// validate its current binding, before continuing. This helper takes no locks.
+// writeMassRecord updates only the active record. It retains the document's
+// barrier and fences exactly, and never changes an existing active epoch.
+// Callers serialize mutations with saveMu, and use scanMu → saveMu for gate
+// transitions. This helper takes neither lock.
 func (f *Folder) writeMassRecord(record *massRecord) error {
 	if f == nil || f.statePath == "" {
 		return errors.New("mass-change state path is empty")
@@ -138,86 +104,47 @@ func (f *Folder) writeMassRecord(record *massRecord) error {
 			return fmt.Errorf("invalid mass-change record: %w", err)
 		}
 	}
-	// Never replace or clear evidence that is corrupt, a symlink, or otherwise
-	// unreadable. In particular, ambiguity after a prior rename requires caller
-	// reconciliation instead of blindly overwriting the durable state.
-	if _, err := f.readMassRecord(); err != nil {
-		return fmt.Errorf("existing mass-change record is invalid: %w", err)
+	doc, legacy, err := f.readMassDocument()
+	if err != nil {
+		return fmt.Errorf("existing mass-change document is invalid: %w", err)
 	}
-	path := f.massRecordPath()
+	if doc == nil {
+		doc = emptyMassDocument()
+	}
+	if legacy {
+		doc, err = migrateMassDocumentV1(doc, 0)
+		if err != nil {
+			return fmt.Errorf("migrate existing mass-change document: %w", err)
+		}
+	}
+	before := cloneMassDocument(doc)
+	doc = cloneMassDocument(doc)
 	if record == nil {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove mass-change record: %w", err)
+		doc.Active = nil
+		doc.MembershipEpoch = nil
+	} else {
+		next := cloneMassRecord(record)
+		switch {
+		case doc.Active != nil && doc.MembershipEpoch != nil:
+			epoch := *doc.MembershipEpoch
+			doc.MembershipEpoch = &epoch
+		default:
+			epoch, ok := pendingMassDocumentRollback(f.massRecordPath(), record)
+			if !ok {
+				zero := uint64(0)
+				epoch = &zero
+			}
+			doc.MembershipEpoch = epoch
 		}
-		if err := f.syncMassRecordDir(); err != nil {
-			return fmt.Errorf("mass-change clear durability is uncertain: %w", err)
-		}
-		return nil
+		doc.Active = next
 	}
-
-	marshal := f.persistHooks.marshal
-	if marshal == nil {
-		marshal = json.Marshal
-	}
-	data, err := marshal(record)
+	err = f.writeMassDocument(doc)
 	if err != nil {
-		return fmt.Errorf("marshal mass-change record: %w", err)
-	}
-	if len(data) == 0 || len(data) > massRecordMaxBytes {
-		return fmt.Errorf("mass-change record size %d is outside limit", len(data))
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".sharedir-mass-change-")
-	if err != nil {
-		return fmt.Errorf("create mass-change temporary file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("set mass-change temporary permissions: %w", err)
-	}
-	if err := f.writeMassRecordData(tmpName, tmp, data); err != nil {
-		return fmt.Errorf("write mass-change temporary file: %w", err)
-	}
-	if err := f.persistHooks.durableFileWithOverride(tmp, "mass-change"); err != nil {
-		return fmt.Errorf("flush mass-change temporary file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close mass-change temporary file: %w", err)
-	}
-	rename := f.persistHooks.rename
-	if rename == nil {
-		rename = os.Rename
-	}
-	if err := rename(tmpName, path); err != nil {
-		return fmt.Errorf("replace mass-change record: %w", err)
-	}
-	if err := f.syncMassRecordDir(); err != nil {
-		return fmt.Errorf("mass-change rename completed but directory durability is uncertain: %w", err)
-	}
-	return nil
-}
-
-func (f *Folder) writeMassRecordData(path string, dst io.Writer, data []byte) error {
-	n, err := f.persistHooks.write("mass-change", path, dst, data)
-	if err != nil {
+		rememberMassDocumentRollback(f.massRecordPath(), before)
 		return err
 	}
-	if n != len(data) {
-		return io.ErrShortWrite
-	}
+	clearMassDocumentRollback(f.massRecordPath())
 	return nil
-}
-
-func (f *Folder) syncMassRecordDir() error {
-	dir, err := os.Open(filepath.Dir(f.massRecordPath()))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return f.persistHooks.syncDirWithOverride(dir, "mass-change-dir")
 }
 
 func decodeMassRecord(data []byte) (*massRecord, error) {
@@ -234,9 +161,14 @@ func decodeMassRecord(data []byte) (*massRecord, error) {
 	if fields == nil {
 		return nil, errors.New("record must be a JSON object")
 	}
-	if err := requireJSONFields(fields,
+	recordFields := []string{
 		"schema", "status", "source", "store_id", "binding", "confirmed_generation", "baseline_generation",
-		"baseline_digest", "candidate_digest", "selected_digest", "remote_epoch", "remote_cursor", "request_id", "decision", "result"); err != nil {
+		"baseline_digest", "candidate_digest", "selected_digest", "remote_epoch", "remote_cursor", "request_id", "decision", "result",
+	}
+	if err := requireExactJSONFields(fields, recordFields, nil); err != nil {
+		return nil, err
+	}
+	if err := rejectJSONNullValues(fields); err != nil {
 		return nil, err
 	}
 	if err := validateJSONByteArray(fields["store_id"], 16); err != nil {
@@ -251,14 +183,22 @@ func decodeMassRecord(data []byte) (*massRecord, error) {
 	if err := json.Unmarshal(fields["status"], &statusFields); err != nil {
 		return nil, fmt.Errorf("status: %w", err)
 	}
-	if err := requireJSONFields(statusFields, "direction", "state", "delete_count", "replace_count", "baseline_files", "delete_examples", "replace_examples", "reason_code", "reason"); err != nil {
+	if err := requireExactJSONFields(statusFields,
+		[]string{"direction", "state", "delete_count", "replace_count", "baseline_files", "delete_examples", "replace_examples", "reason_code", "reason"},
+		[]string{"peer_id", "peer_name", "token"}); err != nil {
+		return nil, fmt.Errorf("status: %w", err)
+	}
+	if err := rejectJSONNullValues(statusFields); err != nil {
 		return nil, fmt.Errorf("status: %w", err)
 	}
 	var bindingFields map[string]json.RawMessage
 	if err := json.Unmarshal(fields["binding"], &bindingFields); err != nil {
 		return nil, fmt.Errorf("binding: %w", err)
 	}
-	if err := requireJSONFields(bindingFields, "path", "device", "inode"); err != nil {
+	if err := requireExactJSONFields(bindingFields, []string{"path", "device", "inode"}, nil); err != nil {
+		return nil, fmt.Errorf("binding: %w", err)
+	}
+	if err := rejectJSONNullValues(bindingFields); err != nil {
 		return nil, fmt.Errorf("binding: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -284,6 +224,34 @@ func requireJSONFields(fields map[string]json.RawMessage, required ...string) er
 	for _, key := range required {
 		if _, ok := fields[key]; !ok {
 			return fmt.Errorf("missing required field %q", key)
+		}
+	}
+	return nil
+}
+
+func requireExactJSONFields(fields map[string]json.RawMessage, required, optional []string) error {
+	if err := requireJSONFields(fields, required...); err != nil {
+		return err
+	}
+	allowed := make(map[string]struct{}, len(required)+len(optional))
+	for _, key := range required {
+		allowed[key] = struct{}{}
+	}
+	for _, key := range optional {
+		allowed[key] = struct{}{}
+	}
+	for key := range fields {
+		if _, ok := allowed[key]; !ok {
+			return fmt.Errorf("unknown JSON field %q", key)
+		}
+	}
+	return nil
+}
+
+func rejectJSONNullValues(fields map[string]json.RawMessage) error {
+	for key, raw := range fields {
+		if isJSONNull(raw) {
+			return fmt.Errorf("field %q cannot be null", key)
 		}
 	}
 	return nil
