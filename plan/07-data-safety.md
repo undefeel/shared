@@ -78,8 +78,8 @@
 | 07-08G | Проверка допуска перед записью журнала | 07-06, 07-08QF2 | `internal/folder/` — применение группы, `internal/app/peer_pipeline.go` | L3 / luna | done | task_3e0fe537243a | ctx_2524fa7c1e09 |
 | 07-08V2 | Формат локальных решений и отметок прерванной работы | 07-08P | `internal/folder/mass_{record,document}.go` | L3 / luna | done | task_5b2ad9dd5a64 | ctx_58f0a4ada4d3 |
 | 07-08V2F | Проверка содержимого файла решений и точный откат | 07-08V2 | `internal/folder/mass_{record,document,gate}.go` | L3 / luna | done | task_0297e3c78fd9 | ctx_1645b11b2250 |
-| 07-08M | Отзыв разрешений при отвязке и повторном сопряжении | 07-08V2F, 07-08G | `internal/folder/`, `internal/app/daemon.go` | L3 / luna | review | task_0b59a570d8f0 | ctx_eb8101b82228 |
-| 07-08MF | Порядок допуска устройств и проверка смены корня | 07-08M | `internal/app/daemon.go`, тесты состава и восстановления | L3 / luna | in_progress | task_e41e9f7b2a8d | ctx_b5bb057b0b41 |
+| 07-08M | Отзыв разрешений при отвязке и повторном сопряжении | 07-08V2F, 07-08G | `internal/folder/`, `internal/app/daemon.go` | L3 / luna | done | task_0b59a570d8f0 | ctx_eb8101b82228 |
+| 07-08MF | Порядок допуска устройств и проверка смены корня | 07-08M | `internal/app/daemon.go`, тесты состава и восстановления | L3 / luna | done | task_e41e9f7b2a8d | ctx_b5bb057b0b41 |
 | 07-08I | Выборка операций по полному входящему набору | 07-08CF | `internal/folder/mass_inbound.go` | L3 / luna | done | task_da0787040f02 | ctx_9525fb80d11e |
 | 07-08IF | Проверка векторов удалений до принятия входящего набора | 07-08I | `internal/folder/mass_inbound.go`, тесты | L3 / luna | done | task_74917cd9df5a | ctx_b83a57f60976 |
 | 07-08Q | Допуск до очереди, загрузки и подтверждения приёма | 07-08IF | `internal/app/` — runPeer, очередь и передача, `internal/folder/mass_session.go` | L3 / luna | done | task_839e6f37942f | ctx_a95adbb3523d |
@@ -87,7 +87,7 @@
 | 07-08QF2 | Сохранение параллельности при обычном приёме и проверка исходных версий | 07-08QF | `internal/app/peer_pipeline.go`, `internal/folder/mass_inbound.go` | L3 / luna | done | task_5fd255902b0f | ctx_6b771d36403d |
 | 07-08V | Отличать пустой индекс от неполного ответа | 07-08IF | `internal/transport/transport.go`, тесты | L3 / luna | done | task_9b88cd931768 | ctx_494525e68591 |
 | 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
-| 07-08 | Включение защиты и сквозная проверка двух демонов | 07-07, 07-08M, 07-08WF | `internal/app/daemon.go`, интеграционные тесты, `README.md` | L3 / luna | todo | — | — |
+| 07-08 | Включение защиты и сквозная проверка двух демонов | 07-07, 07-08MF, 07-08WF | `internal/app/daemon.go`, интеграционные тесты, `README.md` | L3 / luna | in_progress | task_f84c9374914c | ctx_a68d67d50bcf |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | done | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-09F | Актуальность статуса перед действием и сверка ответов | 07-09 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L2 / luna | done | task_6de9c7a9879e | ctx_df724ec2ba99 |
 | 07-10 | История и подтверждения в Linux | 07-08 при интеграции | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / luna | done | task_9a5489832a3c | ctx_c33dfad0e64b |
