@@ -31,6 +31,133 @@ func ackDaemon(t *testing.T, base, name string) *Daemon {
 	t.Cleanup(func() { _ = d.folder.Close() })
 	return d
 }
+func TestAckBaselineChallengesConvergeAcrossAuthenticatedPeers(t *testing.T) {
+	base := t.TempDir()
+	source := ackDaemon(t, base, "source")
+	peerA, peerB := ackDaemon(t, base, "peer-a"), ackDaemon(t, base, "peer-b")
+	writeTestFile(t, filepath.Join(source.folder.Root, "keep"), []byte("keep"), 0600)
+	writeTestFile(t, filepath.Join(source.folder.Root, "gone"), []byte("original"), 0600)
+	mustScan(t, source.folder)
+	requireNoError(t, os.Remove(filepath.Join(source.folder.Root, "gone")))
+	mustScan(t, source.folder)
+	requireNoError(t, source.folder.SetPeers([]string{peerA.ID.ID, peerB.ID.ID}))
+
+	allowed := func(id string) bool { return id == peerA.ID.ID || id == peerB.ID.ID }
+	startServer := func() *httptest.Server {
+		handler := (&transport.Server{
+			Folder: source.folder, State: folderPeerState{source.folder},
+			Allowed: allowed, PollTimeout: 200 * time.Millisecond,
+		}).Handler()
+		server := httptest.NewUnstartedServer(handler)
+		server.TLS = transport.ServerTLS(source.ID, allowed, func(string) {})
+		server.StartTLS()
+		return server
+	}
+	server := startServer()
+	t.Cleanup(func() { server.Close() })
+	addr := strings.TrimPrefix(server.URL, "https://")
+
+	clientA := transport.NewClient(peerA.ID, source.ID.ID, peerA.Config().Port, nil)
+	clientA.LocalHello = func() transport.Hello { return folderPeerState{peerA.folder}.Hello() }
+	defer clientA.Close()
+	clientB := transport.NewClient(peerB.ID, source.ID.ID, peerB.Config().Port, nil)
+	clientB.LocalHello = func() transport.Hello { return folderPeerState{peerB.folder}.Hello() }
+	defer clientB.Close()
+
+	fullIndex := func(client *transport.Client) *transport.IndexResponse {
+		t.Helper()
+		index, err := client.IndexSince(context.Background(), addr, "", 0, "")
+		if err != nil {
+			t.Fatalf("read full baseline: %v", err)
+		}
+		if !index.Reset || index.BaselineChallenge == "" {
+			t.Fatalf("full index omitted baseline challenge: %+v", index)
+		}
+		return index
+	}
+
+	firstA, firstB := fullIndex(clientA), fullIndex(clientB)
+	if firstA.BaselineChallenge == firstB.BaselineChallenge || firstB.Cursor != firstA.Cursor+1 {
+		t.Fatalf("initial peer challenges = A(%s,%d) B(%s,%d)", firstA.BaselineChallenge, firstA.Cursor, firstB.BaselineChallenge, firstB.Cursor)
+	}
+	storeEpoch, membershipEpoch := source.folder.PeerACKEpoch()
+	if firstA.StoreEpoch != storeEpoch || firstB.StoreEpoch != storeEpoch ||
+		firstA.MembershipEpoch != membershipEpoch || firstB.MembershipEpoch != membershipEpoch {
+		t.Fatalf("baseline identity changed: A=%+v B=%+v local=(%q,%d)", firstA, firstB, storeEpoch, membershipEpoch)
+	}
+	remoteA, _ := peerA.folder.PeerACKEpoch()
+	remoteB, _ := peerB.folder.PeerACKEpoch()
+	if remoteA == remoteB {
+		t.Fatal("test peers did not have distinct store epochs")
+	}
+
+	stableCursor := firstB.Cursor
+	for range 3 {
+		readA, readB := fullIndex(clientA), fullIndex(clientB)
+		if readA.BaselineChallenge != firstA.BaselineChallenge || readB.BaselineChallenge != firstB.BaselineChallenge ||
+			readA.Cursor != stableCursor || readB.Cursor != stableCursor {
+			t.Fatalf("unchanged full resets did not reuse distinct challenges: A=%+v B=%+v", readA, readB)
+		}
+		_, cursor := source.folder.DurableCursor()
+		if cursor != stableCursor {
+			t.Fatalf("repeated full resets churned generation: %d -> %d", stableCursor, cursor)
+		}
+	}
+
+	server.Close()
+	root, home := source.folder.Root, source.Home
+	requireNoError(t, source.folder.Close())
+	var err error
+	source.folder, err = folder.Open(root, filepath.Join(home, "index.json"), source.ID.ID, source.Log)
+	requireNoError(t, err)
+	server = startServer()
+	addr = strings.TrimPrefix(server.URL, "https://")
+	reopenedA, reopenedB := fullIndex(clientA), fullIndex(clientB)
+	if reopenedA.BaselineChallenge != firstA.BaselineChallenge || reopenedB.BaselineChallenge != firstB.BaselineChallenge ||
+		reopenedA.Cursor != stableCursor || reopenedB.Cursor != stableCursor {
+		t.Fatalf("reopen changed pending challenges: A=%+v B=%+v", reopenedA, reopenedB)
+	}
+	_, reopenedCursor := source.folder.DurableCursor()
+	if reopenedCursor != stableCursor {
+		t.Fatalf("reopen changed generation: %d -> %d", stableCursor, reopenedCursor)
+	}
+
+	writeTestFile(t, filepath.Join(root, "new"), []byte("new data"), 0600)
+	mustScan(t, source.folder)
+	_, changedCursor := source.folder.DurableCursor()
+	if changedCursor <= stableCursor {
+		t.Fatalf("real source change did not advance generation: %d -> %d", stableCursor, changedCursor)
+	}
+	changedA := fullIndex(clientA)
+	if changedA.BaselineChallenge == firstA.BaselineChallenge || changedA.Cursor != changedCursor+1 {
+		t.Fatalf("changed checkpoint reused A's stale challenge: %+v", changedA)
+	}
+	changedB := fullIndex(clientB)
+	if changedB.BaselineChallenge == firstB.BaselineChallenge || changedB.BaselineChallenge == changedA.BaselineChallenge ||
+		changedB.Cursor != changedA.Cursor+1 {
+		t.Fatalf("changed checkpoint reused B's stale challenge: %+v", changedB)
+	}
+	finalA, finalB := fullIndex(clientA), fullIndex(clientB)
+	if finalA.BaselineChallenge != changedA.BaselineChallenge || finalB.BaselineChallenge != changedB.BaselineChallenge ||
+		finalA.Cursor != changedB.Cursor || finalB.Cursor != changedB.Cursor {
+		t.Fatalf("refreshed challenges did not converge: A=%+v B=%+v", finalA, finalB)
+	}
+	_, finalCursor := source.folder.DurableCursor()
+	if finalCursor != changedB.Cursor {
+		t.Fatalf("post-change identical reads churned generation: %d != %d", finalCursor, changedB.Cursor)
+	}
+
+	tombstone, _, ok := source.folder.Lookup("gone")
+	if !ok || !tombstone.Deleted {
+		t.Fatal("test source lost its deletion checkpoint")
+	}
+	if err := source.folder.Acknowledge(peerA.ID.ID, storeEpoch, remoteA, membershipEpoch, []folder.FileInfo{tombstone}, firstA.BaselineChallenge); err == nil {
+		t.Fatal("data change revived peer A's stale challenge")
+	}
+	if err := source.folder.Acknowledge(peerB.ID.ID, storeEpoch, remoteB, membershipEpoch, []folder.FileInfo{tombstone}, firstB.BaselineChallenge); err == nil {
+		t.Fatal("data change revived peer B's stale challenge")
+	}
+}
 
 func waitForAck(t *testing.T, check func() bool) {
 	t.Helper()
@@ -212,7 +339,8 @@ func testAckRetry(t *testing.T, source, receiver *Daemon, droppedStatus int, ign
 			if droppedStatus == http.StatusConflict {
 				_, epoch, cursor := source.folder.DurableState()
 				remoteEpoch, _ := receiver.folder.PeerACKEpoch()
-				if _, err := source.folder.BeginPeerBaseline(receiver.ID.ID, remoteEpoch, epoch, cursor); err != nil {
+				_, membershipEpoch := source.folder.PeerACKEpoch()
+				if _, _, err := source.folder.BeginPeerBaseline(receiver.ID.ID, remoteEpoch, epoch, membershipEpoch, cursor); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}

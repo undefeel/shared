@@ -78,11 +78,12 @@ func (s *Server) prepareAckBaseline(w http.ResponseWriter, r *http.Request, idx 
 	if !hasDeletion || !s.Folder.NeedsPeerBaseline(peer, hello.StoreEpoch) {
 		return true
 	}
-	token, err := s.Folder.BeginPeerBaseline(peer, hello.StoreEpoch, epoch, idx.Cursor)
+	token, cursor, err := s.Folder.EnsurePeerBaseline(peer, hello.StoreEpoch, epoch, membership, idx.Cursor)
 	if err != nil {
 		http.Error(w, "baseline unavailable", http.StatusConflict)
 		return false
 	}
+	idx.Cursor = cursor
 	idx.BaselineChallenge = token
 	return true
 }

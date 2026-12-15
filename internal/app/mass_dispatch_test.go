@@ -577,15 +577,7 @@ func TestDaemonRunStartsWatchAndControlForHeldInitialScan(t *testing.T) {
 		}
 	}
 	d.folderFactory = func(root, state, device string, logger *log.Logger) (*folder.Folder, error) {
-		f, err := folder.Open(root, state, device, logger)
-		if err != nil {
-			return nil, err
-		}
-		if err := f.EnableMassProtection(); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		return f, nil
+		return folder.Open(root, state, device, logger)
 	}
 	watchStarted := make(chan struct{}, 1)
 	d.watchPathsHook = func(ctx context.Context, _ func(folder.WatchBatch)) (func(), <-chan struct{}, error) {

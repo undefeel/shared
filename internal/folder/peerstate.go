@@ -180,42 +180,85 @@ func (f *Folder) PeerACKEpoch() (string, uint64) {
 	return hex.EncodeToString(f.store.state.StoreID[:]), f.store.state.Control.PeerSetEpoch
 }
 
-// BeginPeerBaseline records a fresh challenge against a peer's store epoch.
-// The caller issues it only with a full baseline and must bind it to that
-// baseline's checkpoint; it cannot be inferred from an incoming index.
-func (f *Folder) BeginPeerBaseline(peer, remoteEpoch, targetEpoch string, checkpoint uint64) (string, error) {
+// BeginPeerBaseline explicitly issues a fresh challenge, invalidating any
+// previous pending challenge for this peer.
+func (f *Folder) BeginPeerBaseline(peer, remoteEpoch, targetEpoch string, membershipEpoch, checkpoint uint64) (string, uint64, error) {
+	return f.writePeerBaseline(peer, remoteEpoch, targetEpoch, membershipEpoch, checkpoint, false)
+}
+
+// EnsurePeerBaseline reuses a still-pending challenge only when the exact full
+// reset checkpoint and both peer incarnations remain unchanged.
+func (f *Folder) EnsurePeerBaseline(peer, remoteEpoch, targetEpoch string, membershipEpoch, checkpoint uint64) (string, uint64, error) {
+	return f.writePeerBaseline(peer, remoteEpoch, targetEpoch, membershipEpoch, checkpoint, true)
+}
+
+func (f *Folder) writePeerBaseline(peer, remoteEpoch, targetEpoch string, membershipEpoch, checkpoint uint64, reusePending bool) (string, uint64, error) {
 	if remoteEpoch == "" {
-		return "", ErrPeerState
-	}
-	var token [24]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return "", err
+		return "", 0, ErrPeerState
 	}
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
 	defer f.saveMu.Unlock()
 	if f.store == nil {
-		return "", ErrPeerState
+		return "", 0, ErrPeerState
 	}
-	if targetEpoch != hex.EncodeToString(f.store.state.StoreID[:]) || checkpoint != f.store.state.Generation {
-		return "", ErrPeerState
+	s := f.store
+	if targetEpoch != hex.EncodeToString(s.state.StoreID[:]) ||
+		membershipEpoch != s.state.Control.PeerSetEpoch || checkpoint != s.state.Generation {
+		return "", 0, ErrPeerState
 	}
-	c := cloneControl(f.store.state.Control)
-	i := sort.Search(len(c.Members), func(i int) bool { return c.Members[i].ID >= peer })
-	if i == len(c.Members) || c.Members[i].ID != peer {
-		return "", ErrPeerState
+	i := sort.Search(len(s.state.Control.Members), func(i int) bool { return s.state.Control.Members[i].ID >= peer })
+	if i == len(s.state.Control.Members) || s.state.Control.Members[i].ID != peer {
+		return "", 0, ErrPeerState
 	}
-	c.Members[i].RemoteEpoch, c.Members[i].Challenge, c.Members[i].Baseline, c.Members[i].Checkpoint = remoteEpoch, hex.EncodeToString(token[:]), false, checkpoint
+	if err := f.resolvePendingIntentLocked(); err != nil {
+		return "", 0, err
+	}
+	if targetEpoch != hex.EncodeToString(s.state.StoreID[:]) ||
+		membershipEpoch != s.state.Control.PeerSetEpoch || checkpoint != s.state.Generation {
+		return "", 0, ErrPeerState
+	}
+	i = sort.Search(len(s.state.Control.Members), func(i int) bool { return s.state.Control.Members[i].ID >= peer })
+	if i == len(s.state.Control.Members) || s.state.Control.Members[i].ID != peer {
+		return "", 0, ErrPeerState
+	}
+	member := &s.state.Control.Members[i]
+	if reusePending && member.Challenge != "" && !member.Baseline &&
+		member.RemoteEpoch == remoteEpoch && member.Checkpoint == checkpoint {
+		return member.Challenge, checkpoint, nil
+	}
+
+	preAppendCursor := s.state.Generation
+	postAppendCursor := preAppendCursor + 1
+	c := cloneControl(s.state.Control)
+	// This Control append changes no indexed data or membership. Preserve only
+	// pending challenges proven to target this exact pre-append checkpoint.
+	for j := range c.Members {
+		m := &c.Members[j]
+		if j != i && m.Challenge != "" && !m.Baseline && m.RemoteEpoch != "" &&
+			m.Checkpoint == preAppendCursor {
+			m.Checkpoint = postAppendCursor
+		}
+	}
+	member = &c.Members[i]
+	var token [24]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", 0, err
+	}
+	member.RemoteEpoch = remoteEpoch
+	member.Challenge = hex.EncodeToString(token[:])
+	member.Baseline = false
+	member.Checkpoint = postAppendCursor
 	for j := len(c.ACK) - 1; j >= 0; j-- {
 		if c.ACK[j].Peer == peer {
 			c.ACK = append(c.ACK[:j], c.ACK[j+1:]...)
 		}
 	}
 	if err := f.appendControlLocked(c, "Control"); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return c.Members[i].Challenge, nil
+	return member.Challenge, postAppendCursor, nil
 }
 
 // Acknowledge accepts only exact durable tombstones. Baseline evidence is the

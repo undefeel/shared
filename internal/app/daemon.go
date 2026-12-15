@@ -238,13 +238,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.historyStarting = false
 		d.mu.Unlock()
 	}()
-	if err := d.folder.ReconcilePeerMembership(peerIDs(cfg.Peers)); err != nil {
-		d.lifecycle.Lock()
-		_ = d.folder.Close()
-		d.lifecycle.Unlock()
-		return err
-	}
-	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
 	defer func() {
 		d.stopHistoryMaintenance()
 		d.stopMassDispatcher(d.folder)
@@ -253,6 +246,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		_ = d.folder.Close()
 		d.lifecycle.Unlock()
 	}()
+	if err := d.folder.EnableMassProtection(); err != nil {
+		return err
+	}
+	if err := d.folder.ReconcilePeerMembership(peerIDs(cfg.Peers)); err != nil {
+		return err
+	}
+	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
 	d.startMassDispatcher(ctx, d.folder)
 	d.Log.Printf("устройство %q, ID %s", cfg.Name, identity.Pretty(d.ID.ID))
 	d.Log.Printf("папка %s", cfg.Folder)
