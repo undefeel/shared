@@ -34,7 +34,7 @@ func TestTombstoneRetentionAndReplay(t *testing.T) {
 		t.Fatalf("offline: %d %v", n, err)
 	}
 	epoch, member, _ := f.PeerACKState()
-	token, err := f.BeginPeerBaseline("peer", "remote", epoch, f.store.state.Generation)
+	token, _, err := f.BeginPeerBaseline("peer", "remote", epoch, member, f.store.state.Generation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestCollectorAppendFailureDoesNotPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	epoch, member, _ := f.PeerACKState()
-	token, err := f.BeginPeerBaseline("peer", "remote", epoch, f.store.state.Generation)
+	token, _, err := f.BeginPeerBaseline("peer", "remote", epoch, member, f.store.state.Generation)
 	if err != nil {
 		t.Fatal(err)
 	}

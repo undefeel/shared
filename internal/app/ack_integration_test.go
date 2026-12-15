@@ -212,7 +212,8 @@ func testAckRetry(t *testing.T, source, receiver *Daemon, droppedStatus int, ign
 			if droppedStatus == http.StatusConflict {
 				_, epoch, cursor := source.folder.DurableState()
 				remoteEpoch, _ := receiver.folder.PeerACKEpoch()
-				if _, err := source.folder.BeginPeerBaseline(receiver.ID.ID, remoteEpoch, epoch, cursor); err != nil {
+				_, membershipEpoch := source.folder.PeerACKEpoch()
+				if _, _, err := source.folder.BeginPeerBaseline(receiver.ID.ID, remoteEpoch, epoch, membershipEpoch, cursor); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}

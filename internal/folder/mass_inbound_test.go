@@ -54,7 +54,7 @@ func TestMassInboundSnapshotSelectionMatchesApplyDecisions(t *testing.T) {
 	if baselineEpoch != storeEpoch {
 		t.Fatalf("store epoch changed during fixture setup: %q != %q", baselineEpoch, storeEpoch)
 	}
-	challenge, err := f.BeginPeerBaseline(peerID, massGateTestEpoch, storeEpoch, checkpoint)
+	challenge, _, err := f.BeginPeerBaseline(peerID, massGateTestEpoch, storeEpoch, membershipEpoch, checkpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,7 +669,7 @@ func retireInboundFixture(t *testing.T, f *Folder, peerID string) FileInfo {
 	if baselineEpoch != storeEpoch {
 		t.Fatalf("store epoch changed during retired fixture setup: %q != %q", baselineEpoch, storeEpoch)
 	}
-	challenge, err := f.BeginPeerBaseline(peerID, massGateTestEpoch, storeEpoch, cursor)
+	challenge, _, err := f.BeginPeerBaseline(peerID, massGateTestEpoch, storeEpoch, membershipEpoch, cursor)
 	if err != nil {
 		t.Fatal(err)
 	}

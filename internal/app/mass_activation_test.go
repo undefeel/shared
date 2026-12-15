@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"sharedir/internal/config"
 	"sharedir/internal/folder"
 	"sharedir/internal/identity"
+	"sharedir/internal/transport"
 )
 
 type massRunDaemon struct {
@@ -199,31 +201,6 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 			}
 		}
 	}
-	// A pre-existing one-tombstone snapshot completes the real peer baseline handshake
-	// before the protected, above-threshold candidate is exercised.
-	seed, err := folder.Open(roots[0], filepath.Join(homes[0], "index.json"), ids[0].Short(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedClosed := false
-	t.Cleanup(func() {
-		if !seedClosed {
-			_ = seed.Close()
-		}
-	})
-	if err := seed.Scan(); err != nil {
-		t.Fatalf("seed sender index: %v", err)
-	}
-	if err := os.Remove(filepath.Join(roots[0], "item-7")); err != nil {
-		t.Fatal(err)
-	}
-	if err := seed.Scan(); err != nil {
-		t.Fatalf("seed below-threshold baseline deletion: %v", err)
-	}
-	if err := seed.Close(); err != nil {
-		t.Fatal(err)
-	}
-	seedClosed = true
 	addresses := []string{
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[0])),
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[1])),
@@ -247,7 +224,7 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 	holdMassActivationWatch(daemons[1])
 	sender := startMassRunDaemon(t, daemons[0])
 	receiver := startMassRunDaemon(t, daemons[1])
-	awaitMassRunStatus(t, sender, func(status Status) bool { return status.Files == 7 })
+	awaitMassRunStatus(t, sender, func(status Status) bool { return status.Files == 8 })
 	if !sender.d.folder.MassProtectionEnabled() {
 		t.Fatal("Daemon.Run did not enable mass protection on sender folder")
 	}
@@ -283,8 +260,8 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 			status.MassChange.State == "awaiting_decision"
 	})
 	proposal := outbound.MassChange
-	if proposal.DeleteCount != len(deleted) || proposal.ReplaceCount != 0 || proposal.BaselineFiles != 8 {
-		t.Fatalf("outbound counts = %+v, want 2 deletes of 8 live files", proposal)
+	if proposal.DeleteCount != len(deleted) || proposal.ReplaceCount != 0 || proposal.BaselineFiles != 9 {
+		t.Fatalf("outbound counts = %+v, want 2 deletes of 9 live files", proposal)
 	}
 	for _, name := range deleted {
 		fi, _, ok := sender.d.folder.Lookup(name)
@@ -330,6 +307,30 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 	if err != nil || len(beforeApproval.Entries) != 0 {
 		t.Fatalf("history changed before receiver authorization: entries=%+v error=%v", beforeApproval, err)
 	}
+	if collected, err := sender.d.folder.CollectTombstones(time.Now().Add(31 * 24 * time.Hour)); err != nil || collected != 0 {
+		t.Fatalf("unapproved inbound deletions had durable ACKs or were collected: %d, %v", collected, err)
+	}
+
+	probe := transport.NewClient(receiver.d.ID, sender.d.ID.ID, receiver.d.Config().Port, nil)
+	defer probe.Close()
+	probe.LocalHello = func() transport.Hello { return folderPeerState{receiver.d.folder}.Hello() }
+	beforeCursorEpoch, beforeCursor := sender.d.folder.DurableCursor()
+	firstReset, err := probe.IndexSince(context.Background(), addresses[0], "", 0, "")
+	if err != nil {
+		t.Fatalf("first repeated baseline read: %v", err)
+	}
+	secondReset, err := probe.IndexSince(context.Background(), addresses[0], "", 0, "")
+	if err != nil {
+		t.Fatalf("second repeated baseline read: %v", err)
+	}
+	_, currentEpoch, currentCursor := sender.d.folder.DurableState()
+	if !firstReset.Reset || !secondReset.Reset || firstReset.BaselineChallenge == "" ||
+		firstReset.BaselineChallenge != secondReset.BaselineChallenge ||
+		firstReset.Cursor != secondReset.Cursor || firstReset.Cursor != beforeCursor ||
+		currentCursor != beforeCursor || firstReset.StoreEpoch != beforeCursorEpoch || currentEpoch != beforeCursorEpoch ||
+		!reflect.DeepEqual(firstReset.Files, secondReset.Files) {
+		t.Fatalf("identical full reset was not stable: first=%+v second=%+v durable=(%q,%d)", firstReset, secondReset, currentEpoch, currentCursor)
+	}
 
 	oldInboundToken := inbound.MassChange.Token
 	for _, name := range []string{"item-2", "item-3"} {
@@ -344,8 +345,8 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 			status.MassChange.State == "awaiting_decision"
 	})
 	if outboundDrift.MassChange.DeleteCount != 0 || outboundDrift.MassChange.ReplaceCount != 2 ||
-		outboundDrift.MassChange.BaselineFiles != 6 {
-		t.Fatalf("drifted sender candidate counts = %+v, want 2 replacements of 6 live files", outboundDrift.MassChange)
+		outboundDrift.MassChange.BaselineFiles != 7 {
+		t.Fatalf("drifted sender candidate counts = %+v, want 2 replacements of 7 live files", outboundDrift.MassChange)
 	}
 	for _, name := range []string{"item-2", "item-3"} {
 		fi, _, ok := sender.d.folder.Lookup(name)
@@ -360,7 +361,7 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 		return status.MassChange != nil && status.MassChange.Direction == string(folder.MassChangeInbound) &&
 			status.MassChange.State == "awaiting_decision" && status.MassChange.Token != "" &&
 			status.MassChange.Token != oldInboundToken && status.MassChange.DeleteCount == len(deleted) &&
-			status.MassChange.ReplaceCount == 2 && status.MassChange.BaselineFiles == 8
+			status.MassChange.ReplaceCount == 2 && status.MassChange.BaselineFiles == 9
 	})
 	for _, name := range deleted {
 		body, err := os.ReadFile(filepath.Join(roots[1], name))
@@ -419,6 +420,13 @@ func TestDaemonMassProtectionRequiresIndependentDecisions(t *testing.T) {
 			t.Fatalf("retained %s original was not recorded: %+v", event, entry)
 		}
 	}
+	waitForAck(t, func() bool {
+		collected, err := sender.d.folder.CollectTombstones(time.Now().Add(31 * 24 * time.Hour))
+		if err != nil {
+			t.Fatalf("collect authorized tombstones: %v", err)
+		}
+		return collected == len(deleted)
+	})
 	for _, name := range []string{deleted[0], "item-2"} {
 		restored, err := receiver.ctl.HistoryRestore(HistoryRestoreRequest{
 			Generation: receiver.d.folder.HistoryStatus().Generation,
