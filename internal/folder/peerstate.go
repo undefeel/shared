@@ -219,17 +219,29 @@ func (f *Folder) writePeerBaseline(peer, remoteEpoch, targetEpoch string, member
 		membershipEpoch != s.state.Control.PeerSetEpoch || checkpoint != s.state.Generation {
 		return "", 0, ErrPeerState
 	}
-	c := cloneControl(s.state.Control)
-	i = sort.Search(len(c.Members), func(i int) bool { return c.Members[i].ID >= peer })
-	if i == len(c.Members) || c.Members[i].ID != peer {
+	i = sort.Search(len(s.state.Control.Members), func(i int) bool { return s.state.Control.Members[i].ID >= peer })
+	if i == len(s.state.Control.Members) || s.state.Control.Members[i].ID != peer {
 		return "", 0, ErrPeerState
 	}
-	member := &c.Members[i]
+	member := &s.state.Control.Members[i]
 	if reusePending && member.Challenge != "" && !member.Baseline &&
 		member.RemoteEpoch == remoteEpoch && member.Checkpoint == checkpoint {
 		return member.Challenge, checkpoint, nil
 	}
 
+	preAppendCursor := s.state.Generation
+	postAppendCursor := preAppendCursor + 1
+	c := cloneControl(s.state.Control)
+	// This Control append changes no indexed data or membership. Preserve only
+	// pending challenges proven to target this exact pre-append checkpoint.
+	for j := range c.Members {
+		m := &c.Members[j]
+		if j != i && m.Challenge != "" && !m.Baseline && m.RemoteEpoch != "" &&
+			m.Checkpoint == preAppendCursor {
+			m.Checkpoint = postAppendCursor
+		}
+	}
+	member = &c.Members[i]
 	var token [24]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", 0, err
@@ -237,9 +249,7 @@ func (f *Folder) writePeerBaseline(peer, remoteEpoch, targetEpoch string, member
 	member.RemoteEpoch = remoteEpoch
 	member.Challenge = hex.EncodeToString(token[:])
 	member.Baseline = false
-	// The challenge control frame advances the durable cursor once. Bind the
-	// returned snapshot to that exact post-append cursor while still serialized.
-	member.Checkpoint = s.state.Generation + 1
+	member.Checkpoint = postAppendCursor
 	for j := len(c.ACK) - 1; j >= 0; j-- {
 		if c.ACK[j].Peer == peer {
 			c.ACK = append(c.ACK[:j], c.ACK[j+1:]...)
@@ -248,7 +258,7 @@ func (f *Folder) writePeerBaseline(peer, remoteEpoch, targetEpoch string, member
 	if err := f.appendControlLocked(c, "Control"); err != nil {
 		return "", 0, err
 	}
-	return member.Challenge, s.state.Generation, nil
+	return member.Challenge, postAppendCursor, nil
 }
 
 // Acknowledge accepts only exact durable tombstones. Baseline evidence is the
