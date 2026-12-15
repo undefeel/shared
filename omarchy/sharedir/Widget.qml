@@ -771,6 +771,17 @@ Panel {
               spacing: Style.space(6)
 
               Text {
+                visible: Logic.historyReadingsUnavailable(sync.historySummary)
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tr("History readings are unavailable")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                visible: !Logic.historyReadingsUnavailable(sync.historySummary)
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.tr("History usage: %1 / %2", [
@@ -783,6 +794,7 @@ Panel {
                 wrapMode: Text.WordWrap
               }
               Text {
+                visible: !Logic.historyReadingsUnavailable(sync.historySummary)
                 width: parent.width
                 textFormat: Text.PlainText
                 text: sync.historySummary

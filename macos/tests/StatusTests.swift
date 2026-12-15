@@ -6,6 +6,7 @@ enum StatusTests {
     static func main() async throws {
         try testLegacyStatusDecodesWithoutOptionalErrors()
         try testOptionalHistoryMassStatusAndTypedRequests()
+        try testUnavailableHistoryReadingsAreNotPresentedAsZero()
         try testPreflightAndPollSequenceGuards()
         try testHistoryQueryRoundTripsPlus()
         try testMassDecisionResultMatchesRequest()
@@ -23,7 +24,7 @@ enum StatusTests {
         try testScanErrorTextIsAWarningNotABlock()
         try testRecentEventIDsDisambiguateSameSecond()
         try testSpawnPolicyBacksOffAndGivesUp()
-        print("19 macOS status tests passed")
+        print("20 macOS status tests passed")
     }
 
 
@@ -177,6 +178,36 @@ enum StatusTests {
         ))
         let outbound = try JSONSerialization.jsonObject(with: outboundData) as! [String: Any]
         try expect(outbound["peer_id"] == nil && outbound["decision"] as? String == "decline", "outbound decision omits peer identity")
+    }
+
+    static func testUnavailableHistoryReadingsAreNotPresentedAsZero() throws {
+        func status(_ reasonCode: String, blocked: Bool, versions: Int, logicalBytes: Int) throws -> DaemonStatus {
+            let history: [String: Any] = [
+                "generation": 0, "versions": versions, "logical_bytes": logicalBytes,
+                "limit_bytes": 8192, "free_bytes": 16384, "reserve_bytes": 2048,
+                "blocked": blocked, "reason_code": reasonCode, "reason": "history explanation"
+            ]
+            return try StatusLogic.decode(JSONSerialization.data(withJSONObject: ["running": true, "history": history]))
+        }
+
+        for (code, versions, logicalBytes) in [("history_unavailable", 0, 0), ("history_collision", 7, 6144)] {
+            let blocked = try status(code, blocked: true, versions: versions, logicalBytes: logicalBytes)
+            try expect(blocked.history?.generation == 0, "unavailable history keeps valid generation zero")
+            try expect(StatusLogic.historyReadingsUnavailable(blocked.history), "\(code) readings are unavailable")
+            try expect(blocked.history?.blocked == true && blocked.history?.reason == "history explanation",
+                       "\(code) blocked explanation remains available")
+        }
+
+        let healthyZero = try status("", blocked: false, versions: 0, logicalBytes: 0)
+        try expect(!StatusLogic.historyReadingsUnavailable(healthyZero.history), "healthy zero usage remains valid")
+        try expect(healthyZero.history?.versions == 0 && healthyZero.history?.logicalBytes == 0,
+                   "healthy zero counters remain intact")
+
+        for code in ["history_capacity", "history_path_limit", "history_free_floor"] {
+            let verifiedBlock = try status(code, blocked: true, versions: 3, logicalBytes: 4096)
+            try expect(!StatusLogic.historyReadingsUnavailable(verifiedBlock.history),
+                       "\(code) retains verified measurements")
+        }
     }
 
     static func testPreflightAndPollSequenceGuards() throws {

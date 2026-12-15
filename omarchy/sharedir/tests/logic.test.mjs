@@ -4,7 +4,7 @@ import { test } from 'node:test'
 
 const source = readFileSync(new URL('../Logic.js', import.meta.url), 'utf8')
   .replace(/^\.pragma library\s*/, '')
-const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult, pauseDecision, watchRestartDelay, statusErrorAfterParse, historySummary, parseHistoryPage, historyListIdentity, historyListArgv, historyEntryIdentity, historyRestoreArgv, historyDeleteArgv, historyRestoreName, historyDeleteSucceeded, massChange, massChangeIdentity, massChangeCandidateIdentity, massChangeResponseMatches, massChangeArgv, massChangeReady, redactToken }`)()
+const logic = new Function(`${source}\nreturn { phase, incompatiblePeer, parseStatus, folderError, folderErrorText, scanErrorText, confirmArgv, cliResult, pauseDecision, watchRestartDelay, statusErrorAfterParse, historySummary, historyReadingsUnavailable, parseHistoryPage, historyListIdentity, historyListArgv, historyEntryIdentity, historyRestoreArgv, historyDeleteArgv, historyRestoreName, historyDeleteSucceeded, massChange, massChangeIdentity, massChangeCandidateIdentity, massChangeResponseMatches, massChangeArgv, massChangeReady, redactToken }`)()
 
 const oldFixture = '{"running":true,"paused":false,"peers":[]}'
 const blockedFixture = JSON.stringify({
@@ -73,6 +73,30 @@ test('history uses generation zero, exact argv, bounded JSON and per-entry ident
   assert.equal(logic.parseHistoryPage(JSON.stringify({
     generation: 0, entries: [Object.assign({}, historyFixture, { id: 'bad' })], next_cursor: ''
   }), 0), null)
+})
+
+test('unavailable history readings do not become zero; healthy zero and verified blocks retain values', () => {
+  const summary = (reason_code, blocked, versions, logical_bytes) => logic.historySummary({ history: {
+    generation: 0, versions, logical_bytes, limit_bytes: 8192,
+    free_bytes: 16384, reserve_bytes: 2048, blocked, reason_code
+  } })
+  const unknown = summary('history_unavailable', true, 0, 0)
+  assert.equal(unknown.generation, 0)
+  assert.equal(logic.historyReadingsUnavailable(unknown), true)
+  const collision = summary('history_collision', true, 7, 6144)
+  assert.equal(logic.historyReadingsUnavailable(collision), true)
+
+  const healthyZero = summary('', false, 0, 0)
+  assert.equal(logic.historyReadingsUnavailable(healthyZero), false)
+  assert.equal(healthyZero.versions, 0)
+  assert.equal(healthyZero.logical_bytes, 0)
+
+  for (const reason of ['history_capacity', 'history_path_limit', 'history_free_floor']) {
+    const verifiedBlock = summary(reason, true, 3, 4096)
+    assert.equal(logic.historyReadingsUnavailable(verifiedBlock), false, reason)
+    assert.equal(verifiedBlock.versions, 3)
+    assert.equal(verifiedBlock.logical_bytes, 4096)
+  }
 })
 
 test('mass decision argv binds the currently displayed status and omits unavailable actions', () => {
@@ -201,7 +225,7 @@ test('new history and mass-change UI strings have Russian translations', () => {
     'Mass-change review', 'Approve only this exact set on this device',
     'Decision completed: approved this set on this device',
     'Decline and keep it blocked until the files change and are rescanned',
-    'History', 'History usage: %1 / %2', 'Restore pre-change snapshot',
+    'History', 'History readings are unavailable', 'History usage: %1 / %2', 'Restore pre-change snapshot',
     'Delete %1 permanently? Both retained variants will be removed. A write through an already-open descriptor can still create or alter a late file.',
     'Loading history…', 'History action pending…'
   ]

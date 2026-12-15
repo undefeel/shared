@@ -426,6 +426,11 @@ enum StatusLogic {
         guard let displayed, let current else { return false }
         return displayed >= 0 && current == displayed
     }
+    static func historyReadingsUnavailable(_ history: HistorySummary?) -> Bool {
+        guard let history, history.blocked == true else { return false }
+        return history.reasonCode == "history_unavailable" || history.reasonCode == "history_collision"
+    }
+
 
     static func massChangeStateKey(_ state: String?) -> String {
         switch state {
