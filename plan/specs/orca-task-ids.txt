@@ -151,3 +151,12 @@
 07-08WF task_b7c622456a6c
 07-08P task_0a0ccda96676
 07-08QF task_714c95695937
+07-14A task_72efdedfc822
+07-14B task_cd3d3615ac88
+07-14C task_f5b3569d7856
+07-14D task_5816bce77e57
+07-14E task_2851ad850a97
+07-14F task_2439c62ef27f
+07-14G task_4fac5ccb3d78
+07-14AR task_3d72c90aa823
+07-14DR task_c5b627349b8a
