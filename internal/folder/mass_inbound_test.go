@@ -289,6 +289,7 @@ func TestMassInboundGroupRevalidatesEveryPreimageBeforeIntent(t *testing.T) {
 			}
 			receipts = append(receipts, receipt)
 		}
+		st.history = receipt
 		stage, err := f.stageApply(ctx, st, fetch)
 		if err != nil {
 			f.releaseHistoryReservation(receipt)
