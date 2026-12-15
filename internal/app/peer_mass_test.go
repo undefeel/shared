@@ -474,6 +474,7 @@ func TestPeerQueuePinnedSnapshotWindows(t *testing.T) {
 		t.Fatal("folder did not report enabled mass protection")
 	}
 	peer := testIdentity(t, filepath.Join(base, "peer-id"))
+	requireNoError(t, local.SetPeers([]string{peer.ID}))
 	remoteEpoch := strings.Repeat("b", 32)
 	const count = peerPendingLimit + 1
 	files := make([]folder.FileInfo, count)

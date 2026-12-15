@@ -1,9 +1,16 @@
 package folder
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"os"
+	"path"
 	"sort"
+	"time"
 
+	"golang.org/x/sys/unix"
 	"sharedir/internal/identity"
 )
 
@@ -18,6 +25,7 @@ type InboundSnapshotEvidence struct {
 	remoteEpoch         string
 	remoteCursor        uint64
 	candidateDigest     [32]byte
+	peerSetEpoch        uint64
 	storeID             [16]byte
 	binding             rootBinding
 	confirmedGeneration uint64
@@ -177,11 +185,26 @@ func (f *Folder) validateInboundSnapshotEvidence(evidence *InboundSnapshotEviden
 	if err := f.guardRootWithSaveLock(true); err != nil {
 		return err
 	}
+	return f.validateInboundSnapshotEvidenceLocked(evidence, peerID, decisionPeer, remoteEpoch, remoteCursor, records)
+}
+
+// validateInboundSnapshotEvidenceLocked requires scanMu and saveMu. It never
+// calls a public lock-taking getter, so group serialization can reuse it.
+func (f *Folder) validateInboundSnapshotEvidenceLocked(evidence *InboundSnapshotEvidence, peerID, decisionPeer, remoteEpoch string, remoteCursor uint64, records []FileInfo) error {
+	if f == nil || evidence == nil || evidence.peerID != peerID || evidence.decisionPeer != decisionPeer ||
+		evidence.remoteEpoch != remoteEpoch || evidence.remoteCursor != remoteCursor ||
+		identity.ShortID(peerID) != decisionPeer {
+		return massChangeError(MassChangeCodeStale)
+	}
+	peerSetEpoch, member := f.peerMembershipLocked(peerID)
+	if !member || peerSetEpoch != evidence.peerSetEpoch {
+		return massChangeError(MassChangeCodeStale)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
-		f.store.state.StoreID != evidence.storeID || f.binding != evidence.binding ||
-		f.confirmedGeneration != evidence.confirmedGeneration {
+		f.store.state.StoreID != evidence.storeID || f.store.state.Generation != f.durableGeneration ||
+		f.binding != evidence.binding || f.confirmedGeneration != evidence.confirmedGeneration {
 		return massChangeError(MassChangeCodeStale)
 	}
 	permit := evidence.Permit()
@@ -191,17 +214,29 @@ func (f *Folder) validateInboundSnapshotEvidence(evidence *InboundSnapshotEviden
 		}
 	} else {
 		record := f.massRecord
+		permitEvidence := permit.evidence
 		if f.massPermit == nil || f.massPermit.nonce != permit.nonce || f.massPermit.requestID != permit.requestID ||
-			permit.evidence.peerID != evidence.peerID || permit.evidence.remoteEpoch != evidence.remoteEpoch ||
-			permit.evidence.remoteCursor != evidence.remoteCursor || permit.evidence.candidateDigest != evidence.candidateDigest ||
+			permitEvidence.peerID != evidence.peerID || permitEvidence.remoteEpoch != evidence.remoteEpoch ||
+			permitEvidence.remoteCursor != evidence.remoteCursor || permitEvidence.candidateDigest != evidence.candidateDigest ||
+			permitEvidence.baselineGeneration != evidence.baselineGeneration || permitEvidence.baselineDigest != evidence.baselineDigest ||
+			permitEvidence.storeID != evidence.storeID || permitEvidence.binding != evidence.binding ||
+			permitEvidence.confirmedGeneration != evidence.confirmedGeneration ||
 			record == nil || record.Status.State != "applying" || record.Status.Direction != string(MassChangeInbound) ||
+			(record.Source != "peer" && record.Source != "interrupted_apply") || record.Decision != "approve" ||
 			record.Status.PeerID != evidence.peerID || record.RequestID != permit.requestID ||
 			record.RemoteEpoch != evidence.remoteEpoch || record.RemoteCursor != evidence.remoteCursor ||
-			record.CandidateDigest != evidence.candidateDigest || f.durableGeneration < evidence.baselineGeneration {
+			record.CandidateDigest != evidence.candidateDigest || record.SelectedDigest != permitEvidence.selectedDigest ||
+			record.StoreID != evidence.storeID || record.Binding != evidence.binding ||
+			record.ConfirmedGeneration != evidence.confirmedGeneration ||
+			record.BaselineGeneration != evidence.baselineGeneration || record.BaselineDigest != evidence.baselineDigest ||
+			f.durableGeneration < evidence.baselineGeneration {
 			return massChangeError(MassChangeCodeStale)
 		}
 	}
 	for _, fi := range records {
+		if !evidence.Allows(peerID, decisionPeer, remoteEpoch, remoteCursor, fi) {
+			return massChangeError(MassChangeCodeStale)
+		}
 		preimage, ok := evidence.preimages[fi.Name]
 		if !ok || ignoredWith(f.ignore, fi.Name) || f.retiredCoversLocked(fi) {
 			return massChangeError(MassChangeCodeStale)
@@ -225,6 +260,36 @@ func (f *Folder) validateInboundSnapshotEvidence(evidence *InboundSnapshotEviden
 	return nil
 }
 
+// ValidateInboundSnapshotMembership rechecks the full-ID membership fence at
+// the last peer boundary, after durable apply and immediately before ACK.
+func (f *Folder) ValidateInboundSnapshotMembership(evidence *InboundSnapshotEvidence) error {
+	if f == nil || evidence == nil ||
+		(evidence.admissionState != MassChangeAllowed && evidence.admissionState != MassChangePermitGranted) ||
+		!validMassPeerID(evidence.peerID) || evidence.decisionPeer != identity.ShortID(evidence.peerID) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
+	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
+	if err := f.guardRootWithSaveLock(true); err != nil {
+		return err
+	}
+	peerSetEpoch, member := f.peerMembershipLocked(evidence.peerID)
+	if !member || peerSetEpoch != evidence.peerSetEpoch {
+		return massChangeError(MassChangeCodeStale)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.massEnabled || f.massFault || f.blocked != nil || f.store == nil ||
+		f.store.state.StoreID != evidence.storeID || f.store.state.Generation != f.durableGeneration ||
+		f.binding != evidence.binding || f.confirmedGeneration != evidence.confirmedGeneration ||
+		f.massPermit != nil || f.massRecord != nil {
+		return massChangeError(MassChangeCodeStale)
+	}
+	return nil
+}
+
 // ErrInboundSnapshotInvalidated stops a batch before any returned body can be
 // staged or committed after exact evidence is known to be stale.
 var ErrInboundSnapshotInvalidated = errors.New("inbound snapshot evidence invalidated")
@@ -244,6 +309,7 @@ type inboundSnapshotState struct {
 	storeID            [16]byte
 	binding            rootBinding
 	confirmed          uint64
+	peerSetEpoch       uint64
 	baselineGeneration uint64
 	baselineDigest     [32]byte
 	activePermitNonce  [16]byte
@@ -283,7 +349,18 @@ func (f *Folder) AssessInboundSnapshot(
 	if err != nil {
 		return MassChangeAdmission{}, nil, err
 	}
-	admission, err := f.assessMassChangeLocked(state.prepared)
+	f.mu.Lock()
+	current := f.massRecord
+	historyWaitChanged := current != nil && current.Status.State == "waiting_for_history" &&
+		current.Status.Direction == string(MassChangeInbound) && current.Status.PeerID == peerID &&
+		state.prepared.selectedCount > 0 && !sameMassEvidence(current, state.prepared.evidence)
+	f.mu.Unlock()
+	var admission MassChangeAdmission
+	if historyWaitChanged {
+		admission, err = f.createMassProposalLocked(state.prepared.evidence, "interrupted_apply", current)
+	} else {
+		admission, err = f.assessMassChangeLocked(state.prepared)
+	}
 	if err != nil {
 		return admission, nil, err
 	}
@@ -319,15 +396,18 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	candidateDigest := massCandidateDigestFromDigest(MassChangeInbound, evidence.peerID, evidence.remoteEpoch, evidence.remoteCursor, remoteRecordDigest)
 
 	f.scanMu.Lock()
+	defer f.scanMu.Unlock()
 	f.saveMu.Lock()
+	defer f.saveMu.Unlock()
 	state, snapshotErr := f.inboundSnapshotLocked(
 		evidence.peerID, evidence.peerName, evidence.decisionPeer,
 		evidence.remoteEpoch, evidence.remoteCursor, records, candidateDigest,
 	)
-	f.saveMu.Unlock()
-	f.scanMu.Unlock()
 	if snapshotErr != nil {
 		return false, snapshotErr
+	}
+	if state.peerSetEpoch != evidence.peerSetEpoch {
+		return false, massChangeError(MassChangeCodeStale)
 	}
 	if evidence.permit != nil &&
 		(state.activePermitNonce != evidence.permit.nonce || state.activeRequestID != evidence.permit.requestID) {
@@ -337,22 +417,32 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 	// The candidate is pinned to every full-snapshot record. Passing a changed
 	// candidate to CompleteMassChange lets the gate invalidate the active permit
 	// durably; an ordinary admission simply has to be assessed again.
-	if candidateDigest != evidence.candidateDigest {
+	if err := f.guardRootWithSaveLock(true); err != nil {
+		return false, err
+	}
+	invalidatePermit := func() error {
+		prepared, err := prepareMassAssessment(state.assessment)
+		if err != nil {
+			return err
+		}
+		return f.completeMassChangeLocked(evidence.permit, prepared, state.assessment)
+	}
+	if state.candidateDigest != evidence.candidateDigest {
 		if evidence.permit != nil {
-			return false, f.CompleteMassChange(evidence.permit, state.assessment)
+			return false, invalidatePermit()
 		}
 		return false, massChangeError(MassChangeCodeStale)
 	}
 	if state.storeID != evidence.storeID || state.binding != evidence.binding || state.confirmed != evidence.confirmedGeneration {
 		if evidence.permit != nil {
-			return false, f.CompleteMassChange(evidence.permit, state.assessment)
+			return false, invalidatePermit()
 		}
 		return false, massChangeError(MassChangeCodeStale)
 	}
 	for _, selected := range state.selected {
 		if !evidence.Allows(evidence.peerID, evidence.decisionPeer, evidence.remoteEpoch, evidence.remoteCursor, selected) {
 			if evidence.permit != nil {
-				return false, f.CompleteMassChange(evidence.permit, state.assessment)
+				return false, invalidatePermit()
 			}
 			return false, massChangeError(MassChangeCodeStale)
 		}
@@ -361,9 +451,19 @@ func (f *Folder) CompleteInboundSnapshot(evidence *InboundSnapshotEvidence, rese
 		return false, nil
 	}
 	if evidence.permit == nil {
+		f.mu.Lock()
+		blocked := f.massPermit != nil || f.massRecord != nil
+		f.mu.Unlock()
+		if blocked {
+			return false, massChangeError(MassChangeCodeStale)
+		}
 		return true, nil
 	}
-	if err := f.CompleteMassChange(evidence.permit, state.assessment); err != nil {
+	prepared, err := prepareMassAssessment(state.assessment)
+	if err != nil {
+		return false, err
+	}
+	if err := f.completeMassChangeLocked(evidence.permit, prepared, state.assessment); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -422,6 +522,10 @@ func (f *Folder) inboundSnapshotLocked(
 	remoteCursor uint64, remote []FileInfo, candidateDigest [32]byte,
 ) (inboundSnapshotState, error) {
 	state := inboundSnapshotState{}
+	peerSetEpoch, member := f.peerMembershipLocked(peerID)
+	if !member {
+		return state, massChangeError(MassChangeCodeStale)
+	}
 	f.mu.Lock()
 	if f.store == nil || f.store.state.Generation != f.durableGeneration {
 		f.mu.Unlock()
@@ -431,6 +535,7 @@ func (f *Folder) inboundSnapshotLocked(
 	state.binding = f.binding
 	state.confirmed = f.confirmedGeneration
 	state.baselineGeneration = f.durableGeneration
+	state.peerSetEpoch = peerSetEpoch
 	if f.massPermit != nil {
 		state.activePermitNonce = f.massPermit.nonce
 		state.activeRequestID = f.massPermit.requestID
@@ -498,21 +603,23 @@ func (f *Folder) inboundSnapshotLocked(
 	}
 	counts.DeleteExamples = nonNilStrings(counts.DeleteExamples)
 	counts.ReplaceExamples = nonNilStrings(counts.ReplaceExamples)
-	state.candidateDigest = candidateDigest
+	membershipContext := inboundMembershipContextDigest(state.peerSetEpoch)
+	state.candidateDigest = combineScanCandidateDigest(candidateDigest, membershipContext)
 	state.selected = selected
 	state.preimages = preimages
 	state.baselineDigest = baselineDigest
 	state.assessment = MassChangeAssessment{
-		Direction:          MassChangeInbound,
-		Source:             MassChangeSourcePeer,
-		BaselineGeneration: state.baselineGeneration,
-		Baseline:           baseline,
-		Candidate:          remote,
-		Selected:           selected,
-		PeerID:             peerID,
-		PeerName:           peerName,
-		RemoteEpoch:        remoteEpoch,
-		RemoteCursor:       remoteCursor,
+		Direction:              MassChangeInbound,
+		Source:                 MassChangeSourcePeer,
+		BaselineGeneration:     state.baselineGeneration,
+		Baseline:               baseline,
+		Candidate:              remote,
+		Selected:               selected,
+		PeerID:                 peerID,
+		PeerName:               peerName,
+		RemoteEpoch:            remoteEpoch,
+		RemoteCursor:           remoteCursor,
+		CandidateContextDigest: membershipContext,
 	}
 	state.prepared = preparedMassAssessment{
 		evidence: massEvidence{
@@ -527,13 +634,209 @@ func (f *Folder) inboundSnapshotLocked(
 			confirmedGeneration: state.confirmed,
 			baselineGeneration:  state.baselineGeneration,
 			baselineDigest:      baselineDigest,
-			candidateDigest:     candidateDigest,
+			candidateDigest:     state.candidateDigest,
 			selectedDigest:      selectedDigest,
 			counts:              counts,
 		},
 		selectedCount: len(selected),
 	}
 	return state, nil
+}
+
+func inboundMembershipContextDigest(epoch uint64) [32]byte {
+	const domain = "sharedir/inbound-membership/v1\x00"
+	var encoded [len(domain) + 8]byte
+	copy(encoded[:], domain)
+	binary.BigEndian.PutUint64(encoded[len(domain):], epoch)
+	return sha256.Sum256(encoded[:])
+}
+
+func inboundPreIntentError(f *Folder, err error) error {
+	if err == nil || f == nil {
+		return err
+	}
+	var rootErr *RootError
+	if !errors.As(err, &rootErr) {
+		return err
+	}
+	f.mu.Lock()
+	enabled := f.massEnabled
+	f.mu.Unlock()
+	if !enabled {
+		return err
+	}
+	return errors.Join(massChangeError(MassChangeCodeStale), err)
+}
+
+// validateInboundApply rejects protected mutations before staging or fetch.
+// Each operation is checked against its own immutable evidence context.
+func (f *Folder) validateInboundApply(ctx context.Context, peer string, steps []step) error {
+	if len(steps) == 0 || !f.MassProtectionEnabled() {
+		return nil
+	}
+	evidence := inboundSnapshotFromContext(ctx)
+	if evidence == nil {
+		return massChangeError(MassChangeCodeStale)
+	}
+	records := make([]FileInfo, len(steps))
+	seen := make(map[string]struct{}, len(steps))
+	for i, st := range steps {
+		if _, exists := seen[st.r.Name]; exists {
+			return massChangeError(MassChangeCodeStale)
+		}
+		seen[st.r.Name] = struct{}{}
+		records[i] = st.r
+	}
+	return f.ValidateInboundSnapshotEvidenceBatch(
+		evidence, evidence.peerID, peer, evidence.remoteEpoch, evidence.remoteCursor, records,
+	)
+}
+
+// validateInboundGroupLocked requires scanMu and saveMu. It binds the original
+// admitted record to this request's context, exact Before image, and planned
+// effect immediately before G2.
+func (f *Folder) validateInboundGroupLocked(g groupIntent, requests []*groupRequest) error {
+	f.mu.Lock()
+	enabled := f.massEnabled
+	f.mu.Unlock()
+	if !enabled {
+		return nil
+	}
+	entries := make(map[string]*groupIntentEntry, len(g.Entries))
+	for i := range g.Entries {
+		entry := &g.Entries[i]
+		name := ""
+		if entry.After != nil {
+			name = entry.After.Name
+		} else if entry.Before != nil {
+			name = entry.Before.Name
+		}
+		if name == "" || entries[name] != nil {
+			return massChangeError(MassChangeCodeStale)
+		}
+		entries[name] = entry
+	}
+	if len(entries) != len(requests) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	for _, req := range requests {
+		if req == nil || req.apply == nil {
+			return massChangeError(MassChangeCodeStale)
+		}
+		op := req.apply
+		evidence := inboundSnapshotFromContext(req.Context)
+		if evidence == nil || op.original.Name == "" || op.original.Name != op.step.r.Name {
+			return massChangeError(MassChangeCodeStale)
+		}
+		original := op.original
+		record := [1]FileInfo{original}
+		if err := f.validateInboundSnapshotEvidenceLocked(
+			evidence, evidence.peerID, op.peer, evidence.remoteEpoch, evidence.remoteCursor, record[:],
+		); err != nil {
+			return err
+		}
+		preimage, ok := evidence.preimages[original.Name]
+		if !ok || op.step.act != preimage.decision ||
+			(preimage.present != (op.step.l != nil)) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if preimage.present && !sameInboundPreimageRecord(preimage.record, *op.step.l) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		entry := entries[original.Name]
+		if entry == nil {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if preimage.present {
+			if entry.Before == nil || !sameInboundPreimageRecord(preimage.record, *entry.Before) {
+				return massChangeError(MassChangeCodeStale)
+			}
+		} else if entry.Before != nil {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if err := f.validateInboundDiskPreimage(preimage, original, op.staged); err != nil {
+			return err
+		}
+		var expected FileInfo
+		switch op.step.act {
+		case take, takeWithConflict:
+			expected = original
+			if op.step.act == takeWithConflict ||
+				(preimage.present && preimage.record.Deleted && !original.Deleted) {
+				expected.Version = original.Version.Merge(preimage.record.Version)
+			}
+			if !original.Deleted {
+				timestamp := unix.NsecToTimeval(original.ModTime)
+				expected.ModTime = time.Unix(timestamp.Sec, int64(timestamp.Usec)*int64(time.Microsecond)).UnixNano()
+			}
+			if !sameMassRecord(op.step.r, expected) {
+				return massChangeError(MassChangeCodeStale)
+			}
+			expected = op.step.r
+		case mergeOnly, skip:
+			if !sameMassRecord(op.step.r, original) || !preimage.present {
+				return massChangeError(MassChangeCodeStale)
+			}
+			expected = preimage.record
+			expected.Version = preimage.record.Version.Merge(original.Version)
+		default:
+			return massChangeError(MassChangeCodeStale)
+		}
+		if entry.After == nil || !sameMassRecord(*entry.After, expected) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		if op.step.act == takeWithConflict {
+			if entry.Conflict == "" || !validName(entry.Conflict) || path.Dir(entry.Conflict) != path.Dir(original.Name) {
+				return massChangeError(MassChangeCodeStale)
+			}
+		} else if entry.Conflict != "" {
+			return massChangeError(MassChangeCodeStale)
+		}
+	}
+	return nil
+}
+
+func sameInboundPreimageRecord(expected, actual FileInfo) bool {
+	return sameMassRecord(expected, actual) && expected.Disk == actual.Disk &&
+		expected.StoreDeletedAt == actual.StoreDeletedAt
+}
+
+func (f *Folder) validateInboundDiskPreimage(preimage inboundLocalPreimage, original FileInfo, staged *stagedApply) error {
+	disk := original.Name
+	if preimage.present {
+		disk = preimage.record.diskPath()
+	}
+	if !validDisk(original.Name, disk) {
+		return massChangeError(MassChangeCodeStale)
+	}
+	if !preimage.present || preimage.record.Deleted {
+		file, err := f.root.openRead(disk)
+		if err == nil {
+			_ = file.Close()
+			return massChangeError(MassChangeCodeStale)
+		}
+		if !os.IsNotExist(err) {
+			return massChangeError(MassChangeCodeStale)
+		}
+		return nil
+	}
+	if staged == nil || staged.local == nil || staged.info == nil ||
+		staged.disk != disk || staged.hash != preimage.record.Hash {
+		return massChangeError(MassChangeCodeStale)
+	}
+	file, err := f.root.openRead(disk)
+	if err != nil {
+		return massChangeError(MassChangeCodeStale)
+	}
+	hash, info, _, hashErr := stableHash(file)
+	closeErr := file.Close()
+	if hashErr != nil || closeErr != nil || !os.SameFile(staged.info, info) ||
+		hash != preimage.record.Hash || info.Size() != preimage.record.Size ||
+		info.ModTime().UnixNano() != preimage.record.ModTime ||
+		(info.Mode().Perm()&0100 != 0) != preimage.record.Exec {
+		return massChangeError(MassChangeCodeStale)
+	}
+	return nil
 }
 
 func inboundEvidenceFor(state inboundSnapshotState, admission MassChangeAdmission) *InboundSnapshotEvidence {
@@ -544,6 +847,7 @@ func inboundEvidenceFor(state inboundSnapshotState, admission MassChangeAdmissio
 		remoteEpoch:         state.prepared.evidence.remoteEpoch,
 		remoteCursor:        state.prepared.evidence.remoteCursor,
 		candidateDigest:     state.candidateDigest,
+		peerSetEpoch:        state.peerSetEpoch,
 		storeID:             state.storeID,
 		binding:             state.binding,
 		confirmedGeneration: state.confirmed,

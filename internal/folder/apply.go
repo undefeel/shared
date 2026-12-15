@@ -157,6 +157,15 @@ func (f *Folder) applyRemoteResults(ctx context.Context, peer string, remote []F
 	if progress != nil && plan.files > 0 {
 		progress.Plan(plan.files, plan.bytes)
 	}
+	if err := f.validateInboundApply(ctx, peer, steps); err != nil {
+		failed += len(steps)
+		if outcome != nil {
+			for _, st := range steps {
+				outcome(st.r, err)
+			}
+		}
+		return 0, failed
+	}
 
 	// A fixed worker set bounds both goroutines and commit waiters. Pool permits
 	// are acquired before staging and held until durable submit/cleanup returns.

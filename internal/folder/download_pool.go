@@ -38,6 +38,10 @@ type batchPayloadAccountingKey struct{}
 // call and remains held through each durable group result.
 func (f *Folder) ApplyRemoteBatch(ctx context.Context, peer string, records []FileInfo, fetchBatch func(context.Context) (map[string][]byte, error), progress Progress, outcome func(FileInfo, error)) (int, int, error) {
 	plan := f.planRemoteRecords(peer, records)
+	if err := f.validateInboundApply(ctx, peer, plan.steps); err != nil {
+		a, b := f.reportBatchPreFetchFailure(plan, progress, outcome, err)
+		return a, b, err
+	}
 	parts := make([]historyReservationPart, 0, len(plan.steps))
 	demands := make([]historyDemand, 0, len(plan.steps))
 	var total, stagingBytes int64

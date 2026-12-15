@@ -144,6 +144,7 @@ func stopProtectedRunner(t *testing.T, cancel context.CancelFunc, done <-chan st
 func TestRunPeerReassessesBusyPeerAfterOtherGateClearsAndWakesApproval(t *testing.T) {
 	fx := newProtectedPeerFixture(t)
 	otherID := testIdentity(t, filepath.Join(fx.base, "other-id"))
+	requireNoError(t, fx.destination.SetPeers([]string{fx.peerID.ID, otherID.ID}))
 	remoteFiles, remoteEpoch, remoteCursor := fx.source.DurableState()
 	other, _, err := fx.destination.AssessInboundSnapshot(otherID.ID, "other", identity.ShortID(otherID.ID), remoteEpoch, remoteCursor, true, true, false, remoteFiles)
 	if err != nil || other.State != folder.MassChangeDecisionRequired {
@@ -427,7 +428,7 @@ func TestRunPeerOrdinarySnapshotGroupsConcurrentSinglesAndRejectsPreimageDrift(t
 	defer client.Close()
 	client.LocalHello = func() transport.Hello { return folderPeerState{destination}.Hello() }
 	beforeBatches, beforeSingles, beforeIndexes := batchRequests.Load(), singleRequests.Load(), fullIndexes.Load()
-	applied, failed, invalidated := d.applyPeerDueWithEvidence(
+	applied, failed, invalidated, _ := d.applyPeerDueWithEvidence(
 		context.Background(), client, addr, serverID.ID, clientID.Short(), remoteEpoch, remoteCursor,
 		[]folder.FileInfo{drift}, newPeerQueue(), nil, evidence,
 	)
@@ -438,6 +439,75 @@ func TestRunPeerOrdinarySnapshotGroupsConcurrentSinglesAndRejectsPreimageDrift(t
 		t.Fatalf("drifted preimage caused network work: batches=%d singles=%d resets=%d", batchRequests.Load()-beforeBatches, singleRequests.Load()-beforeSingles, fullIndexes.Load()-beforeIndexes)
 	}
 	requireFileContents(t, filepath.Join(destination.Root, "drift"), []byte("external local edit"), "external preimage was overwritten")
+}
+
+func TestRunPeerPreIntentDriftAbandonsSnapshotWithoutACK(t *testing.T) {
+	fx := newProtectedPeerFixture(t)
+	var bodyRequests, ackRequests atomic.Int32
+	api := (&transport.Server{
+		Folder:  fx.source,
+		State:   folderPeerState{fx.source},
+		Allowed: func(id string) bool { return id == fx.clientID.ID },
+	}).Handler()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index":
+			serveFixtureIndex(w, r, fx.source)
+			return
+		case "/files", "/file", "/delta":
+			bodyRequests.Add(1)
+		case "/ack":
+			ackRequests.Add(1)
+		}
+		api.ServeHTTP(w, r)
+	})
+	server := testTLSServer(t, handler, fx.peerID)
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "https://")
+	d := fx.daemon(addr)
+	cancel, done := startProtectedRunner(d, fx.peerID.ID)
+	defer func() {
+		stopProtectedRunner(t, cancel, done)
+		fx.destination.SetPersistenceProbe(folder.PersistenceProbe{})
+	}()
+
+	waitPeerCondition(t, func() bool {
+		status := fx.destination.MassChangeStatus()
+		return status != nil && status.State == "awaiting_decision" &&
+			status.Direction == string(folder.MassChangeInbound) && status.PeerID == fx.peerID.ID
+	})
+	pending := fx.destination.MassChangeStatus()
+	var mutated atomic.Bool
+	fx.destination.SetPersistenceProbe(folder.PersistenceProbe{Phase: func(_, phase string) {
+		if phase == "G1" && mutated.CompareAndSwap(false, true) {
+			if err := os.WriteFile(filepath.Join(fx.destination.Root, "new-a"), []byte("external local edit"), 0o600); err != nil {
+				panic(err)
+			}
+		}
+	}})
+	if _, err := fx.destination.RequestMassChangeDecision(folder.MassChangeInbound, fx.peerID.ID, pending.Token, folder.MassChangeApprove); err != nil {
+		t.Fatal(err)
+	}
+	if !d.wakeInboundMassChange(fx.peerID.ID) {
+		t.Fatal("approval wake did not route to the peer runner")
+	}
+	status := waitMassStatusToken(t, fx.destination, pending.Token)
+	if !mutated.Load() {
+		t.Fatal("pre-intent mutation barrier was not reached")
+	}
+	if ackRequests.Load() != 0 {
+		t.Fatalf("stale snapshot sent %d ACK requests", ackRequests.Load())
+	}
+	if bodyRequests.Load() == 0 {
+		t.Fatal("stale snapshot was rejected before exercising staged apply")
+	}
+	body, err := os.ReadFile(filepath.Join(fx.destination.Root, "new-a"))
+	if err != nil || string(body) != "external local edit" {
+		t.Fatalf("local edit after stale apply = %q, %v", body, err)
+	}
+	if status.Token == pending.Token || status.State != "awaiting_decision" {
+		t.Fatalf("interrupted candidate did not require a fresh decision: %+v", status)
+	}
 }
 
 func TestRunPeerStaleBatchDiscardsBodiesAndSkipsSinglesAndACK(t *testing.T) {

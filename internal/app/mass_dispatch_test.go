@@ -182,6 +182,10 @@ func TestMassDispatcherRevalidatesDueOutboundCandidateWithoutWatchEvents(t *test
 
 func TestMassDispatcherRoutesExactInboundPeerAndReassessesAfterClear(t *testing.T) {
 	d, f, root := newEnabledMassDispatcherFixture(t)
+	peerID := massControlPeerID()
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
 	writeMassDispatcherFiles(t, root, 5)
 	if err := f.Scan(); err != nil {
 		t.Fatal(err)
@@ -193,7 +197,6 @@ func TestMassDispatcherRoutesExactInboundPeerAndReassessesAfterClear(t *testing.
 		t.Fatalf("outbound scan = %v, want held candidate", err)
 	}
 
-	peerID := massControlPeerID()
 	decisionPeer := identity.ShortID(peerID)
 	const remoteEpoch = "0123456789abcdef0123456789abcdef"
 	const remoteCursor = 41

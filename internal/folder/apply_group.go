@@ -12,9 +12,10 @@ import (
 )
 
 type applyOperation struct {
-	peer   string
-	step   step
-	staged *stagedApply
+	peer     string
+	step     step
+	staged   *stagedApply
+	original FileInfo
 }
 type applyBatch struct {
 	next      map[string]*FileInfo
@@ -35,7 +36,9 @@ func copyApplyFiles(files map[string]*FileInfo) map[string]*FileInfo {
 }
 
 func (f *Folder) submitApply(ctx context.Context, peer string, generation uint64, st step, staged *stagedApply) (step, error) {
-	op := &applyOperation{peer, st, staged}
+	original := st.r
+	original.Version = st.r.Version.Copy()
+	op := &applyOperation{peer: peer, step: st, staged: staged, original: original}
 	f.applyMu.Lock()
 	if f.applyCoordinator == nil {
 		f.applyCoordinator = newGroupCoordinator(f.applyGroup)
@@ -167,6 +170,12 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		trees = append(trees, tree)
 	}
 	if len(g.Entries) == 0 {
+		if err := f.guardRootWithSaveLock(true); err != nil {
+			return err
+		}
+		if err := f.validateInboundGroupLocked(g, requests); err != nil {
+			return err
+		}
 		f.compactIdleLocked(0, 0)
 		return nil
 	}
@@ -181,6 +190,9 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 			}
 		}
 		if err := f.guardRootWithSaveLock(true); err != nil {
+			return err
+		}
+		if err := f.validateInboundGroupLocked(g, requests); err != nil {
 			return err
 		}
 		return f.revalidateHistoryGroupLocked(context.Background(), g, requests)

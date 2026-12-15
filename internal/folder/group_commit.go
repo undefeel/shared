@@ -35,6 +35,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 		return blocked
 	}
 	if err = f.guardRootWithSaveLock(true); err != nil {
+		if len(beforeIntent) != 0 {
+			return inboundPreIntentError(f, err)
+		}
 		return err
 	}
 	// Never overwrite a previous group's cleanup marker. Only a commit verified
@@ -105,7 +108,14 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	// window): no latch, a retryable error goes back to the coordinator.
 	rolledBack := false
 	defer func() {
-		retryable := err == errLocalChanged || errors.Is(err, context.Canceled) ||
+		var massErr *MassChangeError
+		massStale := false
+		if err != nil && errors.As(err, &massErr) && massErr.Code == MassChangeCodeStale {
+			f.mu.Lock()
+			massStale = f.massEnabled
+			f.mu.Unlock()
+		}
+		retryable := massStale || err == errLocalChanged || errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) || historyAdmissionRetryable(err)
 		if err != nil && !rolledBack && (intentStarted || !retryable) {
 			f.mu.Lock()
@@ -151,11 +161,14 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	}
 	for _, check := range beforeIntent {
 		if err = check(); err != nil {
-			return err
+			return inboundPreIntentError(f, err)
 		}
 	}
 	if err = f.validateGroupHistoryStages(g); err != nil {
 		return err
+	}
+	if err = f.guardRootWithSaveLock(true); err != nil {
+		return inboundPreIntentError(f, err)
 	}
 	intentStarted = true
 	f.persistHooks.phase(tx, "G2")

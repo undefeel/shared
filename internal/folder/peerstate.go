@@ -94,6 +94,17 @@ func (f *Folder) SetPeers(ids []string) error {
 	return f.appendControlLocked(c, "Control")
 }
 
+// peerMembershipLocked requires saveMu and checks the authenticated full ID.
+// The epoch and membership answer are one coherent durable control snapshot.
+func (f *Folder) peerMembershipLocked(peerID string) (uint64, bool) {
+	if f.store == nil {
+		return 0, false
+	}
+	control := f.store.state.Control
+	i := sort.Search(len(control.Members), func(i int) bool { return control.Members[i].ID >= peerID })
+	return control.PeerSetEpoch, i < len(control.Members) && control.Members[i].ID == peerID
+}
+
 func (f *Folder) PeerACKState() (string, uint64, []string) {
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
