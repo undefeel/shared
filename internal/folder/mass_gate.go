@@ -1422,10 +1422,28 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.massFault = true
 	f.outboundDeadline = time.Time{}
 	f.mu.Unlock()
-	if err := f.writeMassRecord(next); err != nil {
-		// Try to restore the prior evidence. Even if restoration fails, retain
-		// the prior in-memory gate and deny until a serialized reconciliation.
-		_ = f.writeMassRecord(old)
+
+	prior, legacy, err := f.readMassDocument()
+	if err == nil {
+		if prior == nil {
+			prior = emptyMassDocument()
+		} else if legacy {
+			prior, err = migrateMassDocumentV1(prior, 0)
+		}
+	}
+	if err == nil && !massRecordsEqual(prior.Active, old) {
+		err = fmt.Errorf("active mass-change record differs from in-memory gate")
+	}
+	if err == nil {
+		err = f.writeMassDocumentChecked(massDocumentWithActiveRecord(prior, next))
+	}
+	if err != nil {
+		// The transaction-local prior document includes its epoch, removal
+		// barrier, and all fences. Keep the fault latch set even if rollback
+		// succeeds; a fresh serialized assessment must reconcile it.
+		if isMassDocumentUncertainWrite(err) {
+			_ = f.writeMassDocumentChecked(prior)
+		}
 		f.mu.Lock()
 		f.massRecord = old
 		f.massFault = true
@@ -1433,6 +1451,7 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 		f.notifyMassScheduler()
 		return massChangeError(MassChangeCodePersistence)
 	}
+
 	wakeDeadline := time.Time{}
 	if wakeOutbound {
 		wakeDeadline = time.Now()
