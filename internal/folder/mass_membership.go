@@ -442,27 +442,20 @@ func (f *Folder) ReconcilePeerMembership(ids []string) error {
 		staged.RemovalIntent = removalID
 		if staged.Active != nil && staged.Active.Status.Direction == string(MassChangeInbound) &&
 			staged.Active.Status.PeerID == removalID {
-			interrupted := staged.Active.Source == "interrupted_apply" ||
-				staged.Active.Status.State == "applying" || staged.Active.Status.State == "interrupted_apply" ||
-				staged.Active.Status.State == "waiting_for_history"
-			if interrupted {
-				fences, addErr := addMassFence(staged.Fences, removalID)
-				if addErr != nil {
-					barrier := cloneMassDocument(doc)
-					barrier.RemovalIntent = removalID
-					if !reflect.DeepEqual(doc, barrier) {
-						if barrierErr := f.persistMassDocumentLocked(doc, barrier, false); barrierErr != nil {
-							addErr = errors.Join(addErr, barrierErr)
-						}
+			retired, retireErr := retireMassOwnerDocument(staged)
+			if retireErr != nil {
+				barrier := cloneMassDocument(doc)
+				barrier.RemovalIntent = removalID
+				if !reflect.DeepEqual(doc, barrier) {
+					if barrierErr := f.persistMassDocumentLocked(doc, barrier, false); barrierErr != nil {
+						retireErr = errors.Join(retireErr, barrierErr)
 					}
-					f.setMassFault()
-					appendErr := f.setPeersLocked(ids)
-					return errors.Join(massMembershipRecoveryError(addErr), appendErr)
 				}
-				staged.Fences = fences
+				f.setMassFault()
+				appendErr := f.setPeersLocked(ids)
+				return errors.Join(massMembershipRecoveryError(retireErr), appendErr)
 			}
-			staged.Active = nil
-			staged.MembershipEpoch = nil
+			staged = retired
 		} else if staged.Active != nil && changesMembership {
 			if f.store.state.Control.PeerSetEpoch == ^uint64(0) {
 				f.setMassFault()

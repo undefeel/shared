@@ -1528,6 +1528,79 @@ func (f *Folder) ensureMassReadyLocked() (*massRecord, error) {
 	return current, nil
 }
 
+// interruptedInboundMassRecord reports whether an inbound owner may already have
+// applied part of its candidate. That evidence must survive as a dormant fence
+// whenever its active owner is retired by a revocation or a root switch.
+func interruptedInboundMassRecord(record *massRecord) bool {
+	if record == nil || record.Status.Direction != string(MassChangeInbound) {
+		return false
+	}
+	switch record.Status.State {
+	case "applying", "interrupted_apply", "waiting_for_history":
+		return true
+	}
+	return record.Source == "interrupted_apply"
+}
+
+// retireMassOwnerDocument returns a cloned document with its active owner
+// retired. Interrupted inbound work becomes a dormant fence for its full peer
+// ID, so a remaining candidate still needs a fresh review even when it falls
+// below the threshold on a new baseline. Unrelated fences, the removal barrier
+// and every other field are preserved; membership is never changed here.
+func retireMassOwnerDocument(doc *massDocument) (*massDocument, error) {
+	if doc == nil || doc.Active == nil {
+		return doc, nil
+	}
+	next := cloneMassDocument(doc)
+	if interruptedInboundMassRecord(next.Active) {
+		fences, err := addMassFence(next.Fences, next.Active.Status.PeerID)
+		if err != nil {
+			return nil, err
+		}
+		next.Fences = fences
+	}
+	next.Active = nil
+	next.MembershipEpoch = nil
+	return next, nil
+}
+
+// retireMassEvidenceForRootSwitchLocked publishes one durable transition before
+// a root switch, with scanMu then saveMu held. Every active proposal carries
+// evidence bound to the root and baseline being left, so none may survive it.
+// Interrupted inbound work is preserved as a dormant fence before the switch
+// commits, and unrelated fences, the removal barrier and membership are left
+// untouched. A failure keeps the active owner, so the previous protection
+// survives a refused, aborted or crashed switch. inboundsOnly leaves an
+// outbound root-rebind proposal for the confirmation that alone consumes it.
+func (f *Folder) retireMassEvidenceForRootSwitchLocked(inboundsOnly bool) error {
+	f.mu.Lock()
+	enabled := f.massEnabled
+	f.mu.Unlock()
+	if !enabled {
+		return nil
+	}
+	if _, err := f.ensureMassReadyLocked(); err != nil {
+		return err
+	}
+	// ensureMassReadyLocked proved the sidecar matches this snapshot, including
+	// any normalization it just published.
+	f.mu.Lock()
+	doc := cloneMassDocument(f.massDoc)
+	f.mu.Unlock()
+	if doc == nil || doc.Active == nil ||
+		inboundsOnly && doc.Active.Status.Direction != string(MassChangeInbound) {
+		return nil
+	}
+	next, err := retireMassOwnerDocument(doc)
+	if err != nil {
+		// A full fence table cannot carry the remaining obligation: keep the
+		// active owner and refuse the switch instead of dropping protection.
+		f.setMassFault()
+		return errors.Join(massChangeError(MassChangeCodePersistence), err)
+	}
+	return f.persistMassDocumentLocked(doc, next, true)
+}
+
 func recoverUntrustedMassRecord(record *massRecord) (*massRecord, error) {
 	next := cloneMassRecord(record)
 	switch next.Status.State {
