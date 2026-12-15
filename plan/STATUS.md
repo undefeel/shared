@@ -4,7 +4,7 @@ Run: run_438020aaedf8 (этап 07). Архив: run_8e7366dcb679 (05), run_af61
 Этап 06 зафиксирован локально с разрешения владельца: `8a0730a`. Подплан: plan/06-fixes.md, находки: plan/reviews/06-review.md.
 
 ## Очередь
-Активный этап: 07. Первая волна зарегистрирована. Только OMP `openai-codex/gpt-6-luna` xhigh. Спецификации и task_id в plan/specs/.
+Активный этап: 07. По решению владельца все следующие запуски Orca — `--agent omp --model ikhdev/claude-haiku-5-5 --effort xhigh`. Уже запущенный 07-06R завершает работу на Luna. Спецификации и task_id в plan/specs/.
 Политика тестов: plan/TESTING.md (2026-11-05) — минимум тестов и прогонов; подключена к self-review.sh и merge.sh.
 Ждут владельца также: Linux runtime-тесты на Omarchy, ручной smoke меню/виджета, проверка по docs/power-loss-check.md.
 
