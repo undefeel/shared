@@ -21,4 +21,4 @@
 | 04 | Скорость синхронизации и износ SSD | `04-perf.md` | done |
 | 05 | Чистка тестов | `05-tests.md` | done |
 | 06 | Исправления по итогам ревью | `06-fixes.md` | done |
-| 07 | Сохранность данных и запись на SSD | [07-data-safety.md](07-data-safety.md) | in_progress |
+| 07 | Сохранность данных и запись на SSD | [07-data-safety.md](07-data-safety.md) | done |
