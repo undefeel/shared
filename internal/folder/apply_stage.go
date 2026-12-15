@@ -2,17 +2,43 @@ package folder
 
 import (
 	"context"
+	"errors"
 	"os"
-
-	"golang.org/x/sys/unix"
 )
 
 // stagedApply owns only private downloads and pinned local descriptors. It has
 // no authority to mutate user names or publish an index. Close/rebind callers
 // must drain ApplyRemote, as they already do for downloads.
+type stagedPayload struct {
+	name     string
+	parent   *os.File
+	leaf     string
+	identity *os.File
+}
+
+func (s *stagedPayload) close() error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	if s.parent != nil {
+		err = removeHistoryClone(s.parent, s.leaf, s.identity)
+	}
+	if s.identity != nil {
+		err = errors.Join(err, s.identity.Close())
+		s.identity = nil
+	}
+	if s.parent != nil {
+		err = errors.Join(err, s.parent.Close())
+		s.parent = nil
+	}
+	return err
+}
+
 type stagedApply struct {
 	tmp, disk, hash string
 	root            *rootFS
+	tmpOwner        *stagedPayload
 	local           *os.File
 	info            os.FileInfo
 	history         *historyTicket
@@ -27,13 +53,23 @@ func (s *stagedApply) close(f *Folder) {
 		s.history.close(f)
 	}
 	f.releaseHistoryReservation(s.reservation)
-	if s.tmp != "" && s.root != nil {
-		_ = s.root.unlink(s.tmp, false)
+	if s.tmpOwner != nil {
+		_ = s.tmpOwner.close()
+		s.tmpOwner = nil
 	}
 	if s.root != nil {
 		_ = s.root.Close()
 		s.root = nil
 	}
+}
+
+func (f *Folder) pinRoot() (*rootFS, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.root == nil || f.root.root == nil {
+		return nil, errLocalChanged
+	}
+	return f.root.duplicate()
 }
 
 // stageApply performs network and pre-intent hashing without scanMu/saveMu/mu.
@@ -45,26 +81,16 @@ func (f *Folder) stageApply(ctx context.Context, st step, fetch Fetcher) (_ *sta
 			s.close(f)
 		}
 	}()
-	f.mu.Lock()
-	if f.root != nil && f.root.root != nil {
-		var fd int
-		fd, err = unix.Dup(int(f.root.root.Fd()))
-		if err == nil {
-			s.root = &rootFS{root: os.NewFile(uintptr(fd), "pinned-apply-root")}
-		}
-	}
-	f.mu.Unlock()
-	if err != nil || s.root == nil {
-		if err == nil {
-			err = errLocalChanged
-		}
+	s.root, err = f.pinRoot()
+	if err != nil {
 		return nil, err
 	}
 	if st.act != mergeOnly && st.needsDownload() {
-		s.tmp, err = f.downloadOrReuse(ctx, st.r, fetch)
+		s.tmpOwner, err = f.downloadOrReuse(ctx, s.root, st.r, fetch)
 		if err != nil {
 			return nil, err
 		}
+		s.tmp = s.tmpOwner.name
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -87,9 +113,11 @@ func (f *Folder) stageApply(ctx context.Context, st step, fetch Fetcher) (_ *sta
 		if err != nil {
 			return nil, err
 		}
-		s.history, err = f.stageHistorySnapshot(st, s.disk, s.hash, s.local, s.info)
-		if err != nil {
-			return nil, err
+		if st.history != nil {
+			s.history, err = f.stageHistorySnapshot(st, s.disk, s.hash, s.local, s.info)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return s, nil

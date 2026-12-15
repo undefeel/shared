@@ -33,11 +33,16 @@ func (f *Folder) reuseCandidates(fi FileInfo) []FileInfo {
 }
 
 func (f *Folder) hasReusableContent(fi FileInfo) bool {
+	root, err := f.pinRoot()
+	if err != nil {
+		return false
+	}
+	defer root.Close()
 	for _, candidate := range f.reuseCandidates(fi) {
 		if !validDisk(candidate.Name, candidate.diskPath()) {
 			continue
 		}
-		file, err := f.root.openRead(candidate.diskPath())
+		file, err := root.openRead(candidate.diskPath())
 		if err != nil {
 			continue
 		}
@@ -50,23 +55,22 @@ func (f *Folder) hasReusableContent(fi FileInfo) bool {
 	return false
 }
 
-func (f *Folder) downloadOrReuse(ctx context.Context, fi FileInfo, fetch Fetcher) (string, error) {
-	return f.downloadOrReuseWith(ctx, fi, fetch, f.cloneFile)
+func (f *Folder) downloadOrReuse(ctx context.Context, root *rootFS, fi FileInfo, fetch Fetcher) (*stagedPayload, error) {
+	clone := func(src *os.File, name string, size int64) (*os.File, error) {
+		return root.cloneFileWithAccounting(src, name, size, f.persistHooks.writeAccounting)
+	}
+	return f.downloadOrReuseWith(ctx, root, fi, fetch, clone)
 }
 
-func (f *Folder) cloneFile(src *os.File, name string, size int64) (*os.File, error) {
-	return f.root.cloneFileWithAccounting(src, name, size, f.persistHooks.writeAccounting)
-}
-
-func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fetcher, clone func(*os.File, string, int64) (*os.File, error)) (string, error) {
+func (f *Folder) downloadOrReuseWith(ctx context.Context, root *rootFS, fi FileInfo, fetch Fetcher, clone func(*os.File, string, int64) (*os.File, error)) (*stagedPayload, error) {
 	for _, candidate := range f.reuseCandidates(fi) {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return nil, err
 		}
 		if !validDisk(candidate.Name, candidate.diskPath()) {
 			continue
 		}
-		src, err := f.root.openRead(candidate.diskPath())
+		src, err := root.openRead(candidate.diskPath())
 		if err != nil {
 			continue
 		}
@@ -76,10 +80,10 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			continue
 		}
 		name := tmpPrefix + captureToken()
-		parent, leaf, err := f.root.parent(name, false)
+		parent, leaf, err := root.parent(name, false)
 		if err != nil {
 			_ = src.Close()
-			return "", err
+			return nil, err
 		}
 		dst, err := clone(src, name, fi.Size)
 		if err != nil {
@@ -89,7 +93,7 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			if errors.Is(err, errCloneChanged) || (e == nil && scanStatFromInfo(st) != scanStatFromInfo(now)) {
 				continue
 			}
-			return "", err
+			return nil, err
 		}
 		identity, identityErr := duplicateCloseOnExec(dst)
 		if identityErr != nil {
@@ -100,7 +104,7 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			if cleanupErr != nil {
 				identityErr = errors.Join(identityErr, cleanupErr)
 			}
-			return "", identityErr
+			return nil, identityErr
 		}
 		_, err = src.Seek(0, 0)
 		if err == nil {
@@ -130,9 +134,7 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 			err = verifyCloneLeaf(parent, leaf, identity)
 		}
 		if err == nil {
-			_ = identity.Close()
-			_ = parent.Close()
-			return name, nil
+			return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}, nil
 		}
 		retryChanged := errors.Is(err, errCloneChanged)
 		cleanupErr := removeHistoryClone(parent, leaf, identity)
@@ -145,15 +147,15 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, fi FileInfo, fetch Fet
 		_ = identity.Close()
 		_ = parent.Close()
 		if !retryChanged {
-			return "", err
+			return nil, err
 		}
 	}
-	if name, ok, err := f.downloadDelta(ctx, fi); err != nil {
-		return "", err
+	if payload, ok, err := f.downloadDelta(ctx, root, fi); err != nil {
+		return nil, err
 	} else if ok {
-		return name, nil
+		return payload, nil
 	}
-	return f.download(ctx, fi, fetch)
+	return f.download(ctx, root, fi, fetch)
 }
 
 func sameFileInfo(a, b os.FileInfo) bool {

@@ -56,7 +56,7 @@ func TestDeltaSuccessRejectsSubstitutedTemp(t *testing.T) {
 		}
 		return nil
 	})
-	_, err := n.f.downloadOrReuse(ctx, fi, func(context.Context, FileInfo, io.Writer) error {
+	_, err := n.f.downloadOrReuse(ctx, n.f.root, fi, func(context.Context, FileInfo, io.Writer) error {
 		t.Fatal("full fallback ran after cleanup identity mismatch")
 		return nil
 	})
@@ -149,11 +149,11 @@ func TestDeltaStaging(t *testing.T) {
 					return nil
 				})
 			}
-			tmp, e := n.f.downloadOrReuse(ctx, fi, fetch)
+			tmp, e := n.f.downloadOrReuse(ctx, n.f.root, fi, fetch)
 			if e != nil {
 				t.Fatal(e)
 			}
-			defer n.f.root.unlink(tmp, false)
+			defer tmp.close()
 			stats := n.f.WriteStats()
 			if mode == "valid" {
 				if stats.DeltaPatchBytes != DeltaBlockSize || stats.DeltaPayloadBytes != DeltaBlockSize || stats.DeltaNetworkBytesAvoided != 7<<20 {
@@ -174,11 +174,11 @@ func TestDeltaStaging(t *testing.T) {
 					t.Fatalf("overfetch delta stats=%+v", stats)
 				}
 			}
-			b, e := os.ReadFile(filepath.Join(n.f.Root, tmp))
+			b, e := os.ReadFile(filepath.Join(n.f.Root, tmp.name))
 			if e != nil || !bytes.Equal(b, target) {
 				t.Fatal("wrong staging bytes", e)
 			}
-			st, e := os.Stat(filepath.Join(n.f.Root, tmp))
+			st, e := os.Stat(filepath.Join(n.f.Root, tmp.name))
 			if e != nil || os.SameFile(st, old) {
 				t.Fatal("staging shares live inode")
 			}

@@ -195,9 +195,9 @@ func TestDownloadRejectsSubstitutedTemp(t *testing.T) {
 				return nil
 			}
 
-			name, err := n.f.download(context.Background(), r, fetch)
-			if name != "" || err == nil {
-				t.Fatalf("download returned name=%q, err=%v; want rejected substituted leaf", name, err)
+			stage, err := n.f.download(context.Background(), n.f.root, r, fetch)
+			if stage != nil || err == nil {
+				t.Fatalf("download returned stage=%v, err=%v; want rejected substituted leaf", stage, err)
 			}
 			if !errors.Is(err, errCloneChanged) {
 				t.Fatalf("download error=%v, want identity mismatch", err)
