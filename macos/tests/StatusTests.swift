@@ -21,10 +21,11 @@ enum StatusTests {
         try testOtherFailureIsNotTreatedAsStaleToken()
         try testBlockedFolderNeverAppearsSynced()
         try testIncompatible()
+        try testInvalidPeerIndexReasonAndRecovery()
         try testScanErrorTextIsAWarningNotABlock()
         try testRecentEventIDsDisambiguateSameSecond()
         try testSpawnPolicyBacksOffAndGivesUp()
-        print("20 macOS status tests passed")
+        print("21 macOS status tests passed")
     }
 
 
@@ -42,6 +43,32 @@ enum StatusTests {
             let text = try String(contentsOfFile: "macos/Resources/\(language).lproj/Localizable.strings", encoding: .utf8)
             try expect(text.contains("\"Update the other machine to the same sharedir version\" = "), "update translation")
         }
+    }
+
+    static func testInvalidPeerIndexReasonAndRecovery() throws {
+        let invalid = try decode(#"{"running":true,"peers":[{"id":"p1","name":"Laptop","connected":true,"syncing":false,"state":"retry","error_code":"invalid_peer_index","error_message":"peer index record 4 is invalid","failed":0}]}"#)
+        let reason = StatusLogic.peerStatusText(invalid.peers[0], progress: nil, speed: nil)
+        try expect(reason == "Invalid file index. Retrying automatically.", "invalid peer index shows its own reason")
+        try expect(!reason.contains("0 files failed"), "invalid index is not a zero-failure retry")
+        try expect(!reason.contains("record 4"), "raw peer error text is not used as the reason")
+
+        let legacy = try decode(#"{"running":true,"peers":[{"id":"p1","name":"Laptop","connected":true,"syncing":false,"state":"retry","failed":3}]}"#)
+        try expect(StatusLogic.peerStatusText(legacy.peers[0], progress: nil, speed: nil) == "3 files failed, retrying", "old daemon retry keeps its failed count")
+
+        let recovered = try decode(#"{"running":true,"peers":[{"id":"p1","name":"Laptop","connected":true,"syncing":false,"state":"synced"}]}"#)
+        try expect(StatusLogic.peerStatusText(recovered.peers[0], progress: nil, speed: nil) == "Up to date", "valid status clears the warning")
+
+        let incompatible = try decode(#"{"running":true,"peers":[{"id":"p1","name":"Linux","connected":true,"syncing":false,"state":"retry","error_code":"protocol_incompatible","expected_protocol":2,"failed":0}]}"#)
+        try expect(StatusLogic.peerStatusText(incompatible.peers[0], progress: nil, speed: nil) == "Update the other machine to the same sharedir version", "protocol incompatibility keeps precedence")
+
+        let paused = try decode(#"{"running":true,"peers":[{"id":"p1","name":"Laptop","connected":true,"syncing":false,"state":"paused","error_code":"invalid_peer_index"}]}"#)
+        try expect(StatusLogic.peerStatusText(paused.peers[0], progress: nil, speed: nil) == "Paused", "pause keeps precedence")
+
+        let blocked = try decode(#"{"running":true,"folder_error":{"code":"root_changed","message":"changed","token":"t-1"},"peers":[{"id":"p1","name":"Laptop","connected":true,"syncing":false,"state":"retry","error_code":"invalid_peer_index","failed":0}]}"#)
+        try expect(StatusLogic.phase(for: blocked, hasConfig: true, daemonStarting: false) == .notRunning, "blocked root still wins over peer retry")
+
+        let ru = try String(contentsOfFile: "macos/Resources/ru.lproj/Localizable.strings", encoding: .utf8)
+        try expect(ru.contains("\"Invalid file index. Retrying automatically.\" = "), "invalid peer index reason is translated")
     }
 
     static func testLegacyStatusDecodesWithoutOptionalErrors() throws {
