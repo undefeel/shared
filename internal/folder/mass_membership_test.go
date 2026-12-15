@@ -243,11 +243,19 @@ func TestMassMembershipFenceCapacityFailsClosedAcrossRestart(t *testing.T) {
 	if reopened.MassProtectionHealthy() {
 		t.Fatal("restart retry enabled synchronization at the fence bound")
 	}
+	defer reopened.Close()
 	recovered, legacy, err := reopened.readMassDocument()
 	if err != nil || legacy || recovered == nil || len(recovered.Fences) != massDocumentMaxFences ||
 		recovered.Active == nil || recovered.Active.Status.State != "interrupted_apply" ||
 		recovered.RemovalIntent != peerID {
 		t.Fatalf("restart did not retain fail-closed evidence: doc=%+v legacy=%v err=%v", recovered, legacy, err)
+	}
+	if err := reopened.ReconcilePeerMembership([]string{peerID}); err != nil {
+		t.Fatalf("same-ID re-pair at fence capacity: %v", err)
+	}
+	status = reopened.MassChangeStatus()
+	if status == nil || status.State != "interrupted_apply" || status.Token != "" {
+		t.Fatalf("same-ID re-pair cleared capacity-blocked interruption: %+v", status)
 	}
 }
 
