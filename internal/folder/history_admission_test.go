@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestIncomingHistoryCapacityDenialPrecedesFetch(t *testing.T) {
@@ -649,4 +652,121 @@ func TestHistoryStageRejectsReservationAfterPreG1GenerationChange(t *testing.T) 
 	if !ok || !reflect.DeepEqual(current.Version, fixture.before.Version) || current.Hash != fixture.before.Hash {
 		t.Fatalf("index after stale staging = %#v, want original %#v", current, fixture.before)
 	}
+}
+func TestApplyMaterializationAdmissionAndAtomicFallbackGrowth(t *testing.T) {
+	const payloadSize int64 = 100
+	st := step{r: FileInfo{Size: payloadSize}, act: take}
+	footprint, err := applyMaterializationEstimate(context.Background(), st)
+	if err != nil || footprint != payloadSize {
+		t.Fatalf("one-stage estimate=%d err=%v, want %d", footprint, err, payloadSize)
+	}
+	exact := &historyBudget{}
+	exactReceipt, err := exact.reserve(historyUsage{}, nil, footprint, 200, 1000)
+	if err != nil {
+		t.Fatalf("exact one-stage capacity rejected: %v", err)
+	}
+	exactReceipt.release()
+
+	deltaSize := int64(DeltaMinSize)
+	deltaBase := deltaSize + 1
+	deltaStep := step{
+		l:   &FileInfo{Name: "base", Hash: "base-hash", Size: deltaBase},
+		r:   FileInfo{Name: "base", Hash: "target-hash", Size: deltaSize},
+		act: take,
+	}
+	deltaContext := WithDeltaFetcher(context.Background(), func(context.Context, DeltaRequest, func(DeltaBlock) error) error { return nil })
+	footprint, err = applyMaterializationEstimate(deltaContext, deltaStep)
+	if err != nil || footprint != deltaBase {
+		t.Fatalf("delta base peak estimate=%d err=%v, want %d", footprint, err, deltaBase)
+	}
+
+	// One-stage input plus a concurrent 50-byte reservation fits in 249 bytes.
+	// The fallback needs 100 more bytes, so whichever reservation wins, the
+	// other is denied by exactly one byte without a release/re-reserve hole.
+	budget := &historyBudget{}
+	input, err := budget.reserve(historyUsage{}, nil, payloadSize, 349, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var growErr, concurrentErr error
+	var concurrent *historyReservation
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		growErr = budget.growDownload(input, payloadSize*2, 349, 1000)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		concurrent, concurrentErr = budget.reserve(historyUsage{}, nil, 50, 349, 1000)
+	}()
+	close(start)
+	wg.Wait()
+	if growErr == nil {
+		if !errors.Is(concurrentErr, errHistoryFreeFloor) || input.downloadBytes != uint64(payloadSize*2) {
+			t.Fatalf("growth=%v concurrent=%v download=%d", growErr, concurrentErr, input.downloadBytes)
+		}
+	} else if errors.Is(growErr, errHistoryFreeFloor) {
+		if concurrentErr != nil || concurrent == nil || input.downloadBytes != uint64(payloadSize) {
+			t.Fatalf("one-byte-short growth=%v concurrent=%v download=%d", growErr, concurrentErr, input.downloadBytes)
+		}
+	} else {
+		t.Fatalf("fallback growth error=%v", growErr)
+	}
+	input.release()
+	if concurrent != nil {
+		concurrent.release()
+	}
+}
+func TestApplyFallbackGrowthOneByteShortWithConcurrentReservation(t *testing.T) {
+	fixture := newHistoryApplyFixture(t, false)
+	var fetched atomic.Bool
+	fixture.f.historyPolicy.volume = func(*os.File) (historyPolicyVolume, error) {
+		available := uint64(107) // floor 100 + capacity 7 for initial reservations
+		if fetched.Load() {
+			available = 104 // stage is materialized; fallback is short by one byte
+		}
+		return historyPolicyVolume{available: available, total: 1000, floor: 100}, nil
+	}
+	concurrent, err := fixture.f.reserveHistory(context.Background(), nil, 2)
+	if err != nil {
+		t.Fatalf("concurrent reservation: %v", err)
+	}
+	defer fixture.f.releaseHistoryReservation(concurrent)
+	fixture.f.root.transferOpsOverride = func(*os.File, string, *os.File, string) error { return unix.EXDEV }
+
+	before := fixture.f.WriteStats()
+	var outcome error
+	applied, failed := fixture.f.ApplyRemoteResults(context.Background(), "peer", []FileInfo{fixture.remote},
+		func(_ context.Context, _ FileInfo, w io.Writer) error {
+			_, err := io.WriteString(w, "new")
+			if err == nil {
+				fetched.Store(true)
+			}
+			return err
+		}, nil, func(_ FileInfo, err error) { outcome = err })
+	if applied != 0 || failed != 1 {
+		t.Fatalf("fallback apply=%d failed=%d", applied, failed)
+	}
+	var historyErr *HistoryOperationError
+	if !errors.As(outcome, &historyErr) || historyErr.Code != HistoryCapacity {
+		t.Fatalf("fallback outcome=%v, want typed capacity denial", outcome)
+	}
+	after := fixture.f.WriteStats()
+	if got := after.CloneFallbackBytes - before.CloneFallbackBytes; got != 0 {
+		t.Fatalf("fallback copy allocated before admission: bytes=%d", got)
+	}
+	if got := after.FullBodyStagingBytes - before.FullBodyStagingBytes; got != 3 {
+		t.Fatalf("incoming stage bytes=%d, want the one reserved payload", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(fixture.root, "x")); err != nil || string(got) != "old" {
+		t.Fatalf("old user body=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(fixture.f.intentPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fallback denial wrote intent: %v", err)
+	}
+	assertNoTransferTemps(t, fixture.root)
 }

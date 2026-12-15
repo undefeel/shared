@@ -303,7 +303,7 @@ func (f *Folder) applyOne(ctx context.Context, peer string, generation uint64, s
 	prepared.reservation = receipt
 	defer prepared.close(f)
 	if receipt != nil && prepared.tmp != "" {
-		if err = f.shrinkHistoryReservationDownload(receipt, uint64(st.r.Size)*2); err != nil {
+		if err = f.shrinkHistoryReservationDownload(receipt, uint64(st.r.Size)); err != nil {
 			return st, err
 		}
 		if err = f.markHistoryReservationMaterialized(receipt, uint64(st.r.Size)); err != nil {
@@ -319,6 +319,7 @@ func (f *Folder) applyStaged(ctx context.Context, peer string, generation uint64
 
 func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint64, st step, prepared *stagedApply, batch *applyBatch) (step, error) {
 	r := st.r
+	acceptedHash, acceptedSize := r.Hash, r.Size
 	root := prepared.root
 	if root == nil {
 		return st, errLocalChanged
@@ -479,32 +480,106 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		r.Disk = disk
 	}
 	var incoming *os.File
+	var movedFrom *os.File
 	if !r.Deleted {
-		// Stage in the target parent so intent/recovery names remain siblings.
+		// Keep intent/recovery staging as a valid sibling of the final target.
 		staged := path.Join(path.Dir(disk), tmpPrefix+captureToken())
 		var source *os.File
-		if tmp != "" {
-			source, err = root.openRead(tmp)
-		} else {
+		ownedSource := prepared.tmpOwner != nil
+		if ownedSource {
+			if tmp == "" || tmp != prepared.tmpOwner.name {
+				return st, errCloneChanged
+			}
+			source, err = prepared.tmpOwner.openVerifiedSource(acceptedHash, acceptedSize)
+		} else if tmp != "" {
+			return st, errCloneChanged
+		} else if local != nil {
 			source = local
 			_, err = source.Seek(0, 0)
+		} else {
+			err = errLocalChanged
 		}
 		if err != nil {
 			return st, err
 		}
-		incoming, err = root.cloneFileWithAccounting(source, staged, r.Size, f.persistHooks.writeAccounting)
-		if tmp != "" {
-			source.Close()
-		}
-		if err != nil {
-			return st, err
-		}
-		cleanup(func() { incoming.Close() })
-		cleanup(func() {
-			if _, e := os.Stat(f.intentPath()); os.IsNotExist(e) {
-				_ = removeHistoryClone(parent, path.Base(staged), incoming)
+
+		transferred := false
+		if ownedSource {
+			sourceParent, duplicateErr := duplicateCloseOnExec(prepared.tmpOwner.parent)
+			if duplicateErr != nil {
+				_ = source.Close()
+				return st, duplicateErr
 			}
-		})
+			transferred, err = prepared.tmpOwner.transferTo(parent, path.Base(staged), staged, root.transferOpsOverride)
+			if err != nil {
+				_ = source.Close()
+				_ = sourceParent.Close()
+				return st, err
+			}
+			if transferred {
+				movedFrom = sourceParent
+				tmp = staged
+				prepared.tmp = staged
+				incoming = source
+				source = nil
+				cleanup(func() { _ = movedFrom.Close() })
+			} else {
+				_ = sourceParent.Close()
+			}
+		}
+		if !transferred {
+			if ownedSource {
+				if err = verifyCloneLeaf(prepared.tmpOwner.parent, prepared.tmpOwner.leaf, prepared.tmpOwner.identity); err != nil {
+					_ = source.Close()
+					return st, err
+				}
+				expected, identityErr := prepared.tmpOwner.identity.Stat()
+				actual, sourceErr := source.Stat()
+				if identityErr != nil || sourceErr != nil {
+					_ = source.Close()
+					return st, errors.Join(identityErr, sourceErr)
+				}
+				if !os.SameFile(expected, actual) {
+					_ = source.Close()
+					return st, errCloneChanged
+				}
+			}
+			if ownedSource && prepared.reservation != nil {
+				if acceptedSize > int64(^uint64(0)>>1)/2 {
+					_ = source.Close()
+					return st, historyErrorf(HistoryCapacity, "fallback staging footprint overflows")
+				}
+				if err = f.growHistoryReservationDownloadLocked(ctx, prepared.reservation, acceptedSize*2); err != nil {
+					_ = source.Close()
+					return st, err
+				}
+			}
+			incoming, err = root.cloneFileWithAccounting(source, staged, acceptedSize, f.persistHooks.writeAccounting)
+			if err == nil {
+				cleanup(func() { incoming.Close() })
+				cleanup(func() {
+					if _, e := os.Stat(f.intentPath()); os.IsNotExist(e) {
+						_ = removeHistoryClone(parent, path.Base(staged), incoming)
+					}
+				})
+			}
+			if ownedSource {
+				if closeErr := source.Close(); err == nil {
+					err = closeErr
+				}
+			}
+			if err != nil {
+				return st, err
+			}
+			tmp = staged
+		} else {
+			cleanup(func() { incoming.Close() })
+		}
+		if nlink, e := fileLinkCount(incoming); e != nil {
+			return st, e
+		} else if nlink != 1 {
+			return st, errCloneChanged
+		}
 		var localMode os.FileMode
 		if info != nil {
 			localMode = info.Mode().Perm()
@@ -521,9 +596,17 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		if e != nil {
 			return st, e
 		}
+		if actual.Size() != acceptedSize || (actual.Mode().Perm()&0100 != 0) != r.Exec {
+			return st, errCloneChanged
+		}
+		if batch == nil {
+			actual, e = verifyIncomingFile(incoming, acceptedHash, acceptedSize, r.Exec)
+			if e != nil {
+				return st, e
+			}
+		}
 		r.ModTime = actual.ModTime().UnixNano()
 		r.Size = actual.Size()
-		tmp = staged
 		if receipt := prepared.reservation; receipt != nil {
 			if receipt.reservation == nil {
 				return st, historyErrorf(HistoryInvalid, "history reservation owner is invalid")
@@ -533,7 +616,11 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 			}
 		}
 	}
-	tree := &commitTree{incoming: incoming, dirs: []*os.File{parent}, intent: journalIntent{TxID: captureToken(), Target: disk, Tmp: tmp, Binding: f.binding, Before: l, After: &r}}
+	treeDirs := []*os.File{parent}
+	if movedFrom != nil {
+		treeDirs = append(treeDirs, movedFrom)
+	}
+	tree := &commitTree{incoming: incoming, tmpParent: parent, dirs: treeDirs, intent: journalIntent{TxID: captureToken(), Target: disk, Tmp: tmp, Binding: f.binding, Before: l, After: &r}}
 	for dir := path.Dir(disk); dir != "."; dir = path.Dir(dir) {
 		ancestor, e := root.openDir(path.Dir(dir), false)
 		if e != nil {
@@ -647,7 +734,22 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		if r.Deleted {
 			return nil
 		}
-		return renameNoReplace(parent, path.Base(tmp), parent, leaf)
+		if err := verifyCloneLeaf(parent, path.Base(tmp), incoming); err != nil {
+			if errors.Is(err, errCloneChanged) {
+				return errLocalChanged
+			}
+			return err
+		}
+		if err := renameNoReplace(parent, path.Base(tmp), parent, leaf); err != nil {
+			return err
+		}
+		if err := verifyCloneLeaf(parent, leaf, incoming); err != nil {
+			if errors.Is(err, errCloneChanged) {
+				return errLocalChanged
+			}
+			return err
+		}
+		return nil
 	}
 	if act == takeWithConflict || (l != nil && l.Deleted && !r.Deleted) {
 		r.Version = r.Version.Merge(l.Version)
@@ -750,7 +852,7 @@ func (f *Folder) download(ctx context.Context, root *rootFS, r FileInfo, fetch F
 		_ = parent.Close()
 		return nil, err
 	}
-	return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}, nil
+	return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity, transferable: true}, nil
 }
 
 // closeDownloadedFile is an unexported fault-injection hook for close errors.

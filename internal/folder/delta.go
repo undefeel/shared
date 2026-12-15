@@ -192,7 +192,7 @@ func (f *Folder) downloadDelta(ctx context.Context, root *rootFS, fi FileInfo) (
 	}
 	keep = true
 	f.persistHooks.writeAccounting.addDeltaNetworkBytesAvoided(fi.Size, received.Load())
-	payload = &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}
+	payload = &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity, transferable: true}
 	parent = nil
 	identity = nil
 	return payload, true, nil

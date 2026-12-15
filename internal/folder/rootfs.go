@@ -15,12 +15,13 @@ import (
 // Returned files (including parent handles) belong to the caller. Disk paths may
 // be NFD; canonical peer-name validation belongs at the protocol boundary.
 type rootFS struct {
-	root             *os.File
-	cloneOpsOverride *cloneFileOps // immutable per-root test seam; nil uses platform clone operations
-	leaseMu          sync.Mutex
-	leaseCond        *sync.Cond
-	leases           int
-	closing          bool
+	root                *os.File
+	cloneOpsOverride    *cloneFileOps                                  // immutable per-root test seam; nil uses platform clone operations
+	transferOpsOverride func(*os.File, string, *os.File, string) error // immutable per-root rename test seam
+	leaseMu             sync.Mutex
+	leaseCond           *sync.Cond
+	leases              int
+	closing             bool
 }
 
 const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -37,7 +38,7 @@ func (r *rootFS) duplicate() (*rootFS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rootFS{root: file, cloneOpsOverride: r.cloneOpsOverride}, nil
+	return &rootFS{root: file, cloneOpsOverride: r.cloneOpsOverride, transferOpsOverride: r.transferOpsOverride}, nil
 }
 
 // acquireLease prevents Close from releasing the descriptor while a staged scan uses it.

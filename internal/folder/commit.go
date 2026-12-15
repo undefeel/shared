@@ -10,11 +10,12 @@ import (
 // dirs includes every changed directory, including parents created during staging.
 // The caller holds scanMu and saveMu (in that order), never mu during I/O.
 type commitTree struct {
-	intent   journalIntent
-	incoming *os.File
-	capture  *capture
-	dirs     []*os.File
-	mutate   func() error
+	intent    journalIntent
+	incoming  *os.File
+	tmpParent *os.File
+	capture   *capture
+	dirs      []*os.File
+	mutate    func() error
 	// Optional per-transaction hooks for cleanup fault injection and tracing.
 	discard      func() error
 	removeIntent func(string) error

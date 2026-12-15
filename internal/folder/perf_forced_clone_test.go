@@ -42,7 +42,7 @@ func TestPerfForcedUnsupportedCloneWorkloads(t *testing.T) {
 		}
 		verifyForcedClonePerfFile(t, f, record, body)
 		if stats.SingleFetchPayloadBytes != uint64(len(body)) || stats.FullBodyStagingBytes != uint64(len(body)) ||
-			stats.CloneFallbackBytes != uint64(len(body)) || stats.DeltaPayloadBytes != 0 || stats.DeltaPatchBytes != 0 || stats.DurableGroups != 1 {
+			stats.CloneFallbackBytes != 0 || stats.DeltaPayloadBytes != 0 || stats.DeltaPatchBytes != 0 || stats.DurableGroups != 1 {
 			t.Fatalf("nested new-body accounting=%+v, body=%d", stats, len(body))
 		}
 		printForcedClonePerfResult("nested_new_body", elapsed, stats)
@@ -102,7 +102,7 @@ func TestPerfForcedUnsupportedCloneWorkloads(t *testing.T) {
 			t.Fatalf("delta apply=%d failed=%d full-body-retries=%d", applied, failed, fullCalls)
 		}
 		verifyForcedClonePerfFile(t, f, record, target)
-		if stats.CloneFallbackBytes != 2*uint64(len(base)) || stats.DeltaPayloadBytes != uint64(DeltaBlockSize) ||
+		if stats.CloneFallbackBytes != uint64(len(base)) || stats.DeltaPayloadBytes != uint64(DeltaBlockSize) ||
 			stats.DeltaPatchBytes != uint64(DeltaBlockSize) || stats.DeltaNetworkBytesAvoided != uint64(len(target)-DeltaBlockSize) ||
 			stats.FullBodyStagingBytes != 0 || stats.SingleFetchPayloadBytes != 0 || stats.DurableGroups != 1 {
 			t.Fatalf("delta accounting=%+v, base=%d block=%d", stats, len(base), DeltaBlockSize)
