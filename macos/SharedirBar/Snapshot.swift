@@ -36,13 +36,16 @@ enum Snapshot {
         // красит иерархические цвета по appearance приложения.
         for (name, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light), ("dark", .darkAqua, .dark)] {
             NSApp.appearance = NSAppearance(named: appearance)
+            // Размер панели не задаём: MenuContent сам держит размер живого окна,
+            // а здесь остаются только внешние поля снимка.
             let view = panel(store)
-                .frame(width: 360, height: 620)
                 .environment(\.colorScheme, scheme)
                 .padding(24)
                 .background(Color(red: 0.51, green: 0.59, blue: 0.67))
             let hostingView = NSHostingView(rootView: view)
-            hostingView.frame = NSRect(x: 0, y: 0, width: 408, height: 668)
+            let size = hostingView.fittingSize
+            guard size.width >= 1, size.height >= 1 else { continue }
+            hostingView.frame = NSRect(origin: .zero, size: size)
             hostingView.layoutSubtreeIfNeeded()
             guard let bitmap = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) else { continue }
             hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)

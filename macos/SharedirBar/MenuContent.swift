@@ -7,6 +7,29 @@ import SwiftUI
 private let labelColor = Color(nsColor: .labelColor)
 private let secondaryColor = Color(nsColor: .secondaryLabelColor)
 
+/// Размер окна меню. У ScrollView нет собственной высоты, поэтому в окне
+/// MenuBarExtra он схлопывался в полоску в несколько точек. Высоту задаём
+/// явно: постоянная 620 pt, ограниченная видимой областью экрана, чтобы окно
+/// влезало на маленьких дисплеях. Размер не зависит от содержимого и вкладки,
+/// поэтому окно не пересчитывает себя вслед за контентом.
+enum MenuSizing {
+    static let width: CGFloat = 360
+    static let preferredHeight: CGFloat = 620
+    /// Запас, чтобы окно не упиралось в строку меню и док.
+    private static let screenMargin: CGFloat = 80
+    private static let minimumHeight: CGFloat = 240
+
+    static var height: CGFloat {
+        height(visibleScreenHeight: (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height)
+    }
+
+    /// Высота окна для видимой области экрана; nil — экран недоступен.
+    static func height(visibleScreenHeight: CGFloat?) -> CGFloat {
+        guard let visible = visibleScreenHeight else { return preferredHeight }
+        return max(minimumHeight, min(preferredHeight, visible - screenMargin))
+    }
+}
+
 /// Содержимое окна MenuBarExtra в стиле системных меню (Wi-Fi, Bluetooth).
 struct MenuContent: View {
     @EnvironmentObject var store: Store
@@ -94,8 +117,7 @@ struct MenuContent: View {
             .foregroundStyle(labelColor)
             .padding(6)
         }
-        .frame(width: 360)
-        .frame(maxHeight: 620)
+        .frame(width: MenuSizing.width, height: MenuSizing.height)
     }
 
     // MARK: Заголовок
