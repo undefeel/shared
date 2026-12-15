@@ -127,6 +127,10 @@
 07-02F2 task_0443ce72e89a
 07-06 task_695db7f140ec
 07-06F task_2e7a0079b3db
+07-06F2 task_c2b2afe91dd4
+07-07 task_c060c9d09d92
+07-08G task_3e0fe537243a
+07-08V2 task_5b2ad9dd5a64
 07-08SF task_29c4ddfa25be
 07-08SF2 task_bc897a291d15
 07-08QF2 task_5fd255902b0f
