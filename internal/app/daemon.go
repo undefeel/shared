@@ -892,6 +892,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 	var observedCursor uint64
 	var heldReassess bool
 	var heldReassessDelay time.Duration
+	var invalidIndexDelay time.Duration
 	lastMassRequestID := ""
 	defer func() {
 		if pinned != nil {
@@ -911,7 +912,11 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 			cands := d.addrs(id)
 			if len(cands) == 0 {
 				reconnect.failure(time.Now(), "offline")
-				pr.set(func(s *PeerStatus) { s.Connected, s.Addr, s.State = false, "", StateNotFound })
+				invalidIndexDelay = 0
+				pr.set(func(s *PeerStatus) {
+					s.Connected, s.Addr, s.State = false, "", StateNotFound
+					clearInvalidPeerIndex(s)
+				})
 				d.changed()
 				sleepCtx(ctx, 3*time.Second)
 				continue
@@ -1093,7 +1098,10 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		}
 		if errors.Is(err, transport.ErrPeerPaused) {
 			reconnect.recovered(time.Now())
-			pr.set(func(s *PeerStatus) { s.Connected, s.Addr, s.State = true, addr, StatePeerPaused })
+			pr.set(func(s *PeerStatus) {
+				s.Connected, s.Addr, s.State = true, addr, StatePeerPaused
+				clearInvalidPeerIndex(s)
+			})
 			d.changed()
 			if protection {
 				lastMassRequestID = ""
@@ -1122,9 +1130,35 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				sleepCtx(ctx, 60*time.Second)
 				continue
 			}
+			// A malformed or oversized index is the peer's content, not a
+			// timeout or a lost connection: report it and back off within bounds.
+			if invalidPeerIndex(err) {
+				invalidIndexDelay = nextInvalidPeerIndexWait(invalidIndexDelay)
+				pr.mu.Lock()
+				pr.st.Connected, pr.st.Syncing, pr.st.Progress = false, false, nil
+				pr.st.State = StateRetry
+				pr.st.ErrorCode, pr.st.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
+				pr.st.ExpectedProtocol, pr.st.ReceivedProtocol = 0, ""
+				pr.mu.Unlock()
+				d.changed()
+				if !protection {
+					sleepCtx(ctx, invalidIndexDelay)
+					continue
+				}
+				lastMassRequestID = ""
+				switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, invalidIndexDelay) {
+				case peerPollLAN:
+					addr, attempt = "", 0
+				case peerPollMassDecision:
+					refreshBaseline = true
+				}
+				continue
+			}
 			pr.mu.Lock()
 			pr.st.Connected, pr.st.Syncing, pr.st.Progress, pr.st.State = false, false, nil, StateOffline
+			clearInvalidPeerIndex(&pr.st)
 			pr.mu.Unlock()
+			invalidIndexDelay = 0
 			reconnect.failure(time.Now(), "network")
 			d.changed()
 			if protection {
@@ -1137,8 +1171,12 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 
 		pr.mu.Lock()
 		pr.st.Connected, pr.st.Addr = true, addr
-		pr.st.ErrorCode, pr.st.ErrorMessage, pr.st.ReceivedProtocol = "", "", ""
-		pr.st.ExpectedProtocol = 0
+		// A successful fetch is not yet a valid snapshot: keep a rejected-index
+		// reason until the decoded response passes validation.
+		if pr.st.ErrorCode != invalidPeerIndexCode {
+			pr.st.ErrorCode, pr.st.ErrorMessage, pr.st.ReceivedProtocol = "", "", ""
+			pr.st.ExpectedProtocol = 0
+		}
 		pr.mu.Unlock()
 		if polling {
 			reconnect.recovered(time.Now())
@@ -1147,6 +1185,8 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		if polling && idx != nil {
 			if !protection {
 				refreshBaseline = false
+				invalidIndexDelay = 0
+				pr.set(clearInvalidPeerIndex)
 				if !haveCursor || idx.StoreEpoch != epoch || idx.Cursor != since || idx.Reset || len(idx.Files) != 0 {
 					ackIndex = idx
 					queue.accept(id, idx.StoreEpoch, idx.Cursor, idx.Reset, idx.Files)
@@ -1181,6 +1221,27 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				admission, evidence, assessErr := d.folder.AssessInboundSnapshot(
 					id, pr.name(), short, idx.StoreEpoch, idx.Cursor, idx.Reset, true, false, idx.Files,
 				)
+				// Records the peer sent but the protocol forbids are never
+				// queued, applied, or acknowledged; only held approval is.
+				if invalidPeerIndex(assessErr) {
+					invalidIndexDelay = nextInvalidPeerIndexWait(invalidIndexDelay)
+					pr.set(func(s *PeerStatus) {
+						s.State, s.Syncing, s.Progress = StateRetry, false, nil
+						s.ErrorCode, s.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
+					})
+					d.changed()
+					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, invalidIndexDelay) {
+					case peerPollLAN:
+						addr, attempt = "", 0
+					case peerPollMassDecision:
+						refreshBaseline = true
+					}
+					continue
+				}
+				// The snapshot itself was structurally valid; a gate hold below
+				// replaces any earlier rejected-index reason.
+				invalidIndexDelay = 0
+				pr.set(clearInvalidPeerIndex)
 				if assessErr != nil || (admission.State != folder.MassChangeAllowed && admission.State != folder.MassChangePermitGranted) {
 					held = true
 					exactDecisionWait := admission.State == folder.MassChangeDecisionRequired ||

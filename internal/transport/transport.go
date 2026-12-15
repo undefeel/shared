@@ -536,12 +536,61 @@ func (c *Client) IndexSince(ctx context.Context, addr, epoch string, since uint6
 	body := c.progressBody(resp.Body, cancel)
 	var out IndexResponse
 	if err := decodeIndex(&out, &indexLimitReader{r: body, limit: limit}); err != nil {
-		return nil, err
+		return nil, classifyIndexError(err)
 	}
 	return &out, nil
 }
 
 var errIndexTooLarge = errors.New("index exceeds size limit")
+
+// ErrInvalidIndex marks an index response whose content the protocol forbids.
+// It separates a malformed peer response from transport failures, timeouts,
+// pauses, and version mismatches; callers must test it with errors.Is and
+// never by message text.
+var ErrInvalidIndex = errors.New("invalid peer index")
+
+// InvalidIndexError reports malformed index content. Reason is a fixed
+// description and never carries peer-supplied names, hashes, or local paths.
+type InvalidIndexError struct{ Reason string }
+
+func (e *InvalidIndexError) Error() string {
+	if e == nil || e.Reason == "" {
+		return "invalid index"
+	}
+	return "invalid index: " + e.Reason
+}
+
+// Is reports every InvalidIndexError as ErrInvalidIndex.
+func (*InvalidIndexError) Is(target error) bool { return target == ErrInvalidIndex }
+
+func invalidIndex(reason string) error { return &InvalidIndexError{Reason: reason} }
+
+// classifyIndexError marks decoder failures caused by peer content while
+// leaving timeouts, cancellation, and connection failures untouched.
+func classifyIndexError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var invalid *InvalidIndexError
+	if errors.As(err, &invalid) {
+		return err
+	}
+	if errors.Is(err, errIndexTooLarge) {
+		return invalidIndex("index exceeds size limit")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var syntax *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &typeErr) {
+		return invalidIndex("malformed JSON")
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return invalidIndex("truncated index")
+	}
+	return err
+}
 
 // indexLimitReader probes one byte past the limit so an exactly-sized body is
 // accepted while an oversized one fails instead of appearing truncated.
@@ -575,7 +624,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		return err
 	}
 	if tok != json.Delim('{') {
-		return errors.New("invalid index: expected object")
+		return invalidIndex("expected object")
 	}
 
 	var (
@@ -590,12 +639,12 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		}
 		name, ok := key.(string)
 		if !ok {
-			return errors.New("invalid index field")
+			return invalidIndex("invalid field")
 		}
 		switch strings.ToLower(name) {
 		case "protocol":
 			if seenProtocol {
-				return errors.New("invalid index: duplicate protocol")
+				return invalidIndex("duplicate protocol")
 			}
 			seenProtocol = true
 			var value *int
@@ -608,7 +657,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 			}
 		case "storeepoch":
 			if seenStoreEpoch {
-				return errors.New("invalid index: duplicate store epoch")
+				return invalidIndex("duplicate store epoch")
 			}
 			seenStoreEpoch = true
 			var value *string
@@ -621,7 +670,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 			}
 		case "reset":
 			if seenReset {
-				return errors.New("invalid index: duplicate reset")
+				return invalidIndex("duplicate reset")
 			}
 			seenReset = true
 			var value *bool
@@ -634,19 +683,19 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 			}
 		case "membershipepoch":
 			if seenMembership {
-				return errors.New("invalid index: duplicate membership epoch")
+				return invalidIndex("duplicate membership epoch")
 			}
 			seenMembership = true
 			err = d.Decode(&out.MembershipEpoch)
 		case "baselinechallenge":
 			if seenChallenge {
-				return errors.New("invalid index: duplicate baseline challenge")
+				return invalidIndex("duplicate baseline challenge")
 			}
 			seenChallenge = true
 			err = d.Decode(&out.BaselineChallenge)
 		case "cursor":
 			if seenCursor {
-				return errors.New("invalid index: duplicate cursor")
+				return invalidIndex("duplicate cursor")
 			}
 			seenCursor = true
 			var value *uint64
@@ -660,13 +709,13 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 			}
 		case "seq":
 			if seenSeq {
-				return errors.New("invalid index: duplicate seq")
+				return invalidIndex("duplicate seq")
 			}
 			seenSeq = true
 			err = d.Decode(&out.Seq)
 		case "files":
 			if seenFiles {
-				return errors.New("invalid index: duplicate files")
+				return invalidIndex("duplicate files")
 			}
 			seenFiles = true
 			out.Files, err = decodeFiles(d)
@@ -684,13 +733,13 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		return err
 	}
 	if tok != json.Delim('}') {
-		return errors.New("invalid index: expected object end")
+		return invalidIndex("expected object end")
 	}
 
 	// A null reset scalar is invalid even when it would otherwise look like an
 	// idle response; it cannot safely express either v2 state.
 	if nullReset {
-		return errors.New("invalid index: null reset field")
+		return invalidIndex("null reset field")
 	}
 
 	// A reset is destructive: accept it only when each v2 envelope field is
@@ -700,11 +749,11 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 		!nullProtocol && !nullStoreEpoch && !nullCursor &&
 		out.Protocol == ProtocolVersion && out.StoreEpoch != ""
 	if out.Reset && !completeV2Envelope {
-		return errors.New("invalid index: incomplete reset envelope")
+		return invalidIndex("incomplete reset envelope")
 	}
 	if nullFiles {
 		if !completeV2Envelope {
-			return errors.New("invalid index: ambiguous null files")
+			return invalidIndex("ambiguous null files")
 		}
 		out.Files = []folder.FileInfo{}
 	}
@@ -714,7 +763,7 @@ func decodeIndex(out *IndexResponse, r io.Reader) error {
 	var extra json.RawMessage
 	if err := d.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return errors.New("invalid index: trailing data")
+			return invalidIndex("trailing data")
 		}
 		return err
 	}
@@ -730,7 +779,7 @@ func decodeFiles(d *json.Decoder) ([]folder.FileInfo, error) {
 		return nil, nil
 	}
 	if tok != json.Delim('[') {
-		return nil, errors.New("invalid index: files must be an array")
+		return nil, invalidIndex("files must be an array")
 	}
 	files := make([]folder.FileInfo, 0)
 	for d.More() {
@@ -739,7 +788,7 @@ func decodeFiles(d *json.Decoder) ([]folder.FileInfo, error) {
 			return nil, err
 		}
 		if len(fi.Name) > 4096 || len(fi.Version) > 64 {
-			return nil, invalidIndexRecord(fi.Name)
+			return nil, invalidIndexRecord()
 		}
 		files = append(files, fi)
 	}
@@ -747,8 +796,8 @@ func decodeFiles(d *json.Decoder) ([]folder.FileInfo, error) {
 	return files, err
 }
 
-func invalidIndexRecord(name string) error {
-	return fmt.Errorf("invalid index record %q: name or version exceeds limit", name[:min(len(name), 80)])
+func invalidIndexRecord() error {
+	return invalidIndex("invalid index record: name or version exceeds limit")
 }
 
 // Fetcher возвращает загрузчик файлов с пира по адресу addr.
