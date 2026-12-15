@@ -102,7 +102,7 @@
 | 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | done | task_6f830516c540 | ctx_ed1dde77b073 |
 | 07-11 | Счётчики записи и исходные замеры | 07-11A/B/C/D, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
 | 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
-| 07-13 | Настройка служебных записей по замерам | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
+| 07-13 | Настройка служебных записей по замерам: потеря статистики при аварии ≤60 с, рост p95 ≤25 мс | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
 
 Первая волна: 07-01, 07-03, 07-04, 07-05 и подготовка 07-06D (проект хранения для 07-02 и 07-06). Для 07-04 зависимость от 07-03 только при интеграции: разные функции daemon.go, раздельные тесты. Далее по зависимостям. 07-09, 07-10 и 07-11 можно вести параллельно после фиксации контракта control. L4 — сначала согласовать дизайн, не менять архитектуру без разрешения.
 
