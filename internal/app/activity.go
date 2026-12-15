@@ -10,8 +10,10 @@ import (
 )
 
 const (
-	keepDays   = 30
-	keepEvents = 50
+	keepDays              = 30
+	keepEvents            = 50
+	activityFlushInterval = time.Minute
+	activityRetryInterval = 2 * time.Second
 )
 
 // Event — запись в ленте недавних изменений.
@@ -105,12 +107,12 @@ func (a *activity) snapshot(n, limit int) ([]Day, []Event) {
 	return days, events
 }
 
-// flush сохраняет журнал, если он менялся, и чистит дни старше keepDays.
-func (a *activity) flush() {
+// flush сохраняет изменённый журнал, чистит дни старше keepDays и сообщает об ошибке записи.
+func (a *activity) flush() bool {
 	a.mu.Lock()
 	if !a.dirty {
 		a.mu.Unlock()
-		return
+		return true
 	}
 	cutoff := time.Now().AddDate(0, 0, -keepDays).Format(time.DateOnly)
 	f := activityFile{
@@ -135,7 +137,7 @@ func (a *activity) flush() {
 		a.mu.Lock()
 		a.dirty = true
 		a.mu.Unlock()
-		return
+		return false
 	}
 
 	tmp := a.path + ".tmp"
@@ -143,15 +145,16 @@ func (a *activity) flush() {
 		a.mu.Lock()
 		a.dirty = true
 		a.mu.Unlock()
-		return
+		return false
 	}
 
 	if err := os.Rename(tmp, a.path); err != nil {
 		a.mu.Lock()
 		a.dirty = true
 		a.mu.Unlock()
-		return
+		return false
 	}
+	return true
 }
 
 type ActivityWriteStats struct {

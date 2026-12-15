@@ -12,6 +12,8 @@ func TestActivityRace(t *testing.T) {
 	dir := t.TempDir()
 	actPath := filepath.Join(dir, "activity.json")
 	act := loadActivity(actPath)
+	now := time.Now()
+	eventTime := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.Local)
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -25,7 +27,7 @@ func TestActivityRace(t *testing.T) {
 				if cnt%2 == 1 {
 					kind = "out"
 				}
-				act.add(Event{Time: time.Now(), Kind: kind, Name: fmt.Sprintf("file_%d_%d.txt", id, cnt), Peer: fmt.Sprintf("peer_%d", id), Size: int64(cnt * 100)})
+				act.add(Event{Time: eventTime, Kind: kind, Name: fmt.Sprintf("file_%d_%d.txt", id, cnt), Peer: fmt.Sprintf("peer_%d", id), Size: int64(cnt * 100)})
 			}
 		}(i)
 	}
@@ -39,4 +41,14 @@ func TestActivityRace(t *testing.T) {
 	}()
 	close(start)
 	wg.Wait()
+	act.flush()
+
+	persisted := loadActivity(actPath)
+	days, events := persisted.snapshot(1, keepEvents)
+	if len(days) != 1 || days[0].In != 2_450_000 || days[0].Out != 2_500_000 {
+		t.Fatalf("concurrent activity totals=%+v, want in=2450000 out=2500000", days)
+	}
+	if len(events) != keepEvents {
+		t.Fatalf("persisted recent events=%d, want capped history of %d", len(events), keepEvents)
+	}
 }

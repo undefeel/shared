@@ -227,6 +227,8 @@ func (d *Daemon) changed() {
 // Run запускает демон и блокируется до отмены ctx.
 func (d *Daemon) Run(ctx context.Context) error {
 	d.ctx = ctx
+	stopActivityWriter := d.startActivityWriter(ctx)
+	defer stopActivityWriter()
 	cfg := d.Config()
 
 	ctl, err := listenControl(d.Home)
@@ -339,6 +341,74 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
+func (d *Daemon) startActivityWriter(ctx context.Context) func() {
+	writerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.activityFlushLoop(writerCtx)
+	}()
+	return func() {
+		cancel()
+		<-done
+		d.act.flush()
+	}
+}
+
+func (d *Daemon) activityFlushLoop(ctx context.Context) {
+	periodic := time.NewTicker(activityFlushInterval)
+	defer periodic.Stop()
+
+	var retry *time.Timer
+	var retryC <-chan time.Time
+	stopRetry := func() {
+		if retry == nil {
+			return
+		}
+		if !retry.Stop() {
+			select {
+			case <-retry.C:
+			default:
+			}
+		}
+		retry = nil
+		retryC = nil
+	}
+	resetRetry := func() {
+		if retry == nil {
+			retry = time.NewTimer(activityRetryInterval)
+		} else {
+			if !retry.Stop() {
+				select {
+				case <-retry.C:
+				default:
+				}
+			}
+			retry.Reset(activityRetryInterval)
+		}
+		retryC = retry.C
+	}
+	flush := func() {
+		if d.act.flush() {
+			stopRetry()
+		} else {
+			resetRetry()
+		}
+	}
+	defer stopRetry()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-periodic.C:
+			flush()
+		case <-retryC:
+			flush()
+		}
+	}
+}
+
 // watcherHandle — текущий наблюдатель папки: stop останавливает его,
 // done закрывается, когда его горутина вышла.
 type watcherHandle struct {
@@ -447,9 +517,6 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 	var watcherDone <-chan struct{}
 	var deadline scanDeadline
 	deadline.set(time.Now(), healthy)
-	flush := time.NewTicker(2 * time.Second)
-	defer flush.Stop()
-	defer d.act.flush()
 	defer func() {
 		cancelRetry()
 		<-retryDone
@@ -468,10 +535,7 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-flush.C:
-			timer.Stop()
-			d.act.flush()
-			continue
+
 		case <-wake:
 			timer.Stop()
 		case <-watcherDone:

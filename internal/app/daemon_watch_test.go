@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -77,6 +78,29 @@ func awaitWatchScan(t *testing.T, scans <-chan folder.WatchBatch) folder.WatchBa
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for watch scan")
 		return folder.WatchBatch{}
+	}
+}
+
+func TestActivityWriterShutdownFlushesDirtyActivity(t *testing.T) {
+	d := watchDaemon(t)
+	stopActivityWriter := d.startActivityWriter(context.Background())
+	ev := Event{Time: time.Now(), Kind: "in", Name: "shutdown.txt", Peer: "peer", Size: 17}
+	d.act.add(ev)
+	stopActivityWriter()
+
+	reopened := loadActivity(d.act.path)
+	days, events := reopened.snapshot(1, keepEvents)
+	if len(days) != 1 || days[0].In != ev.Size || len(events) != 1 ||
+		!events[0].Time.Equal(ev.Time) || events[0].Kind != ev.Kind || events[0].Name != ev.Name ||
+		events[0].Peer != ev.Peer || events[0].Size != ev.Size {
+		t.Fatalf("orderly watcher shutdown did not persist dirty activity: days=%+v events=%+v", days, events)
+	}
+	data, err := os.ReadFile(d.act.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		t.Fatal("orderly watcher shutdown wrote an empty activity file")
 	}
 }
 
