@@ -63,7 +63,7 @@
 | 07-07B | Клиент control и CLI истории и решений | Контракт 07-control | `internal/app/control.go`, `cmd/sharedir/`, `internal/i18n/` | L3 / luna | done | task_fdcf888a8881 | ctx_f303336717b2 |
 | 07-07 | Сервер управления версиями и интеграция CLI | 07-06, 07-07A/B | `internal/folder/`, `internal/app/control.go`, `cmd/sharedir/` | L3 / luna | done | task_c060c9d09d92 | ctx_2f61951f44cc |
 | 07-07U | Отображение недоступных счётчиков истории | 07-07, 07-09/10 | `macos/`, `omarchy/` | L2 / luna | done | task_b2db2db86d0a | ctx_b9f425469bdc |
-| 07-07D | Инструкция по восстановлению и лимитам истории | 07-07U | `README.md` | L2 / luna | in_progress | task_173afd785a3b | ctx_e1dcf33e2235 |
+| 07-07D | Инструкция по восстановлению и лимитам истории | 07-07U | `README.md` | L2 / luna | done | task_173afd785a3b | ctx_e1dcf33e2235 |
 | 07-08D | Проект двусторонней защиты | 06 | `plan/specs/07-08.plan.md` | L4 / luna | done | task_2a4a620f0e41 | ctx_7daf371e9008 |
 | 07-08A | Подсчёт и отпечаток набора | 07-08D | `internal/folder/mass_classify.go` | L3 / luna | done | task_a1d8531b39f5 | ctx_9fc3dd20faae |
 | 07-08B | Отдельная запись решения | 07-08D | `internal/folder/mass_record.go` | L3 / luna | done | task_0929526f355e | ctx_49f727b1dd6d |
