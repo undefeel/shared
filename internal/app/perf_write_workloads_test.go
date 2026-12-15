@@ -70,6 +70,9 @@ func newWriteWorkloadFixture(t *testing.T, extra map[string][]byte) *writeWorklo
 	var measurement folder.PersistenceMeasurement
 	source := perfDaemon(t, base, "source", nil)
 	receiver := perfDaemon(t, base, "receiver", &measurement)
+	if source.folder.MassProtectionEnabled() || receiver.folder.MassProtectionEnabled() {
+		t.Fatal("direct loopback fixture unexpectedly enabled mass admission")
+	}
 	requireNoError(t, source.folder.SetPeers([]string{receiver.ID.ID}))
 	requireNoError(t, receiver.folder.SetPeers([]string{source.ID.ID}))
 	for i := range writeWorkloadUnchangedPaths {
@@ -199,6 +202,14 @@ func measureWriteWorkload(t *testing.T, name string, f *writeWorkloadFixture, lo
 	return result
 }
 
+func durationP95(values []time.Duration) time.Duration {
+	if len(values) == 0 {
+		return 0
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	return values[(95*len(values)+99)/100-1]
+}
+
 func writeStatsDelta(before, after folder.WriteStats) folder.WriteStats {
 	return folder.WriteStats{
 		IndexBytes:               after.IndexBytes - before.IndexBytes,
@@ -267,6 +278,7 @@ func TestPerfWriteWorkloads(t *testing.T) {
 		t.Skip("set SHAREDIR_PERF=1")
 	}
 	fmt.Println("write-workload note: the 5s outbound quiet window is outside this direct loopback measurement.")
+	fmt.Println("write-workload note: direct cases run with mass admission disabled; a separate case measures protected publication with complete-snapshot evidence.")
 
 	const samples = 5
 	t.Run("idle_repeated_scan_and_status", func(t *testing.T) {
@@ -445,5 +457,110 @@ func TestPerfWriteWorkloads(t *testing.T) {
 			perfTransfer(t, f.ctx, f.source, f.receiver, reverseClient, reverseAddr, false)
 			f.verifyTree(t)
 		})
+	})
+
+	t.Run("protected_receiver_publication", func(t *testing.T) {
+		f := newWriteWorkloadFixture(t, nil)
+		if err := f.receiver.folder.EnableMassProtection(); err != nil {
+			t.Fatal(err)
+		}
+		if !f.receiver.folder.MassProtectionEnabled() {
+			t.Fatal("protected measurement did not enable receiver admission")
+		}
+
+		timingOrigin := time.Now()
+		var sampleStartedAt, g1At, g2At, g5At atomic.Int64
+		probe := f.measurement.Probe()
+		previousPhase := probe.Phase
+		probe.Phase = func(txID, phase string) {
+			previousPhase(txID, phase)
+			at := time.Since(timingOrigin).Nanoseconds()
+			switch phase {
+			case "G1":
+				g1At.Store(at)
+			case "G2":
+				g2At.Store(at)
+			case "G5":
+				g5At.Store(at)
+			}
+		}
+		f.receiver.folder.SetPersistenceProbe(probe)
+
+		const bodySize = 73 << 10
+		bodies := make([][]byte, samples)
+		for sample := range samples {
+			bodies[sample] = deterministicWorkloadBody(bodySize, byte(11+sample))
+		}
+		startToG2, g1ToG2, g2ToG5 := make([]time.Duration, 0, samples), make([]time.Duration, 0, samples), make([]time.Duration, 0, samples)
+		measureWriteWorkload(t, "protected_receiver_publication", f, samples*int64(bodySize), func(publications *[]time.Duration) {
+			for sample := range samples {
+				name := filepath.Join("new", "nested", fmt.Sprintf("protected-%02d.bin", sample))
+				writeWorkloadFile(t, f.source.folder.Root, name, bodies[sample])
+				mustScan(t, f.source.folder)
+
+				g1At.Store(0)
+				g2At.Store(0)
+				g5At.Store(0)
+				started := time.Now()
+				sampleStartedAt.Store(started.Sub(timingOrigin).Nanoseconds())
+				idx, err := f.client.IndexSince(f.ctx, f.addr, "", 0, "")
+				requireNoError(t, err)
+				if !completeInboundIndex(idx) {
+					t.Fatalf("protected publication did not receive a complete reset index: %+v", idx)
+				}
+				admission, evidence, err := f.receiver.folder.AssessInboundSnapshot(
+					f.source.ID.ID, "source", f.source.ID.Short(), idx.StoreEpoch, idx.Cursor,
+					idx.Reset, completeInboundIndex(idx), false, idx.Files,
+				)
+				requireNoError(t, err)
+				if admission.State != folder.MassChangeAllowed || admission.Counts.DeleteCount != 0 ||
+					admission.Counts.ReplaceCount != 0 || evidence == nil || evidence.Permit() != nil {
+					t.Fatalf("protected test expected no-dwell allowed evidence: admission=%+v evidence=%v", admission, evidence != nil)
+				}
+				var incoming folder.FileInfo
+				for _, record := range idx.Files {
+					if record.Name == filepath.ToSlash(name) {
+						incoming = record
+						break
+					}
+				}
+				if incoming.Name == "" {
+					t.Fatalf("complete index omitted protected body %q", name)
+				}
+				queue := newPeerQueue()
+				peerID := f.source.ID.ID
+				if !queue.accept(peerID, idx.StoreEpoch, idx.Cursor, idx.Reset, []folder.FileInfo{incoming}) {
+					t.Fatal("protected work was not accepted into the peer queue")
+				}
+				due := queue.due(peerID, time.Now(), 64)
+				if len(due) != 1 {
+					t.Fatalf("protected due records=%d, want one", len(due))
+				}
+				applied, failed, invalidated, historyBlocked := f.receiver.applyPeerDueWithEvidence(
+					f.ctx, f.client, f.addr, peerID, f.source.ID.Short(), idx.StoreEpoch, idx.Cursor,
+					due, queue, nil, evidence,
+				)
+				if applied != 1 || failed != 0 || invalidated || historyBlocked {
+					t.Fatalf("protected apply=%d failed=%d invalidated=%v history_blocked=%v", applied, failed, invalidated, historyBlocked)
+				}
+				complete, err := f.receiver.folder.CompleteInboundSnapshot(
+					evidence, idx.Reset, completeInboundIndex(idx), false, idx.Files,
+				)
+				requireNoError(t, err)
+				if !complete {
+					t.Fatal("protected full snapshot did not complete after publication")
+				}
+				g1, g2, g5 := g1At.Load(), g2At.Load(), g5At.Load()
+				if g1 == 0 || g2 == 0 || g5 == 0 || g1 > g2 || g2 > g5 {
+					t.Fatalf("missing or reordered G1/G2/G5 markers: %d/%d/%d", g1, g2, g5)
+				}
+				startToG2 = append(startToG2, time.Duration(g2-sampleStartedAt.Load()))
+				g1ToG2 = append(g1ToG2, time.Duration(g2-g1))
+				g2ToG5 = append(g2ToG5, time.Duration(g5-g2))
+				*publications = append(*publications, time.Since(started))
+			}
+		}, func() { f.verifyTree(t) })
+		fmt.Printf("protected-pre-g2 evidence=actual-complete-reset admission=allowed samples=%d start-to-G2-p95=%s G1-to-G2-p95=%s G2-to-G5-p95=%s\n",
+			samples, durationP95(startToG2), durationP95(g1ToG2), durationP95(g2ToG5))
 	})
 }
