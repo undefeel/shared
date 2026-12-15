@@ -242,10 +242,7 @@ func cmdStatus(home string, args []string) error {
 		if p.Connected {
 			mark = "●"
 		}
-		state := i18n.T(p.State)
-		if p.State == app.StateRetry {
-			state = i18n.T(p.State, p.Failed)
-		}
+		state := i18n.PeerStateText(p.State, p.ErrorCode, p.Failed)
 		line := fmt.Sprintf("  %s %-16s %-22s %s", mark, p.Name, p.Addr, state)
 		if !p.LastSync.IsZero() {
 			line += ", " + p.LastSync.Format("15:04:05")

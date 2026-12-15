@@ -49,6 +49,7 @@ var ru = map[string]string{
 	"paused":       "пауза",
 	"peer_paused":  "пир на паузе",
 	"incompatible": "несовместим",
+	"invalid peer index; retrying automatically": "некорректный индекс пира; повтор автоматически",
 
 	// Типы файлов.
 	"video":   "Видео",
@@ -286,6 +287,16 @@ var ru = map[string]string{
 	"Version %s: %s": "Версия %s: %s",
 	"Exact set: %s · %s · %d deletions, %d replacements of %d files; local to this device.": "Точный набор: %s · %s · удалений — %d, замен — %d из %d файлов; только на этом устройстве.",
 	"mass_wait_cancelled": "Ожидание остановлено; решение всё ещё может завершиться.",
+}
+
+// PeerStateText — подпись состояния пира для CLI и трея. Код ошибки индекса
+// показывается только у повтора без счётчика непринятых файлов: сам текст
+// словарный, сообщение демона и прочие данные пира не подставляются.
+func PeerStateText(state, errorCode string, failed int) string {
+	if state == "retry" && errorCode == "invalid_peer_index" && failed <= 0 {
+		return T("invalid peer index; retrying automatically")
+	}
+	return T(state, failed)
 }
 
 // T переводит ключ (английскую строку или код) и подставляет аргументы.
