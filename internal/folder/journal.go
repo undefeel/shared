@@ -98,8 +98,8 @@ func (f *Folder) syncIntentDir() error {
 	return flush(d)
 }
 
-// recoverIntent runs exclusively at startup, before Scan/network service.
-// Startup does not hold scanMu while hashing recovery targets.
+// recoverIntent requires scanMu (root stability). It runs exclusively at
+// startup or under root confirmation, before Scan/network service.
 func (f *Folder) recoverIntent() error {
 	data, err := os.ReadFile(f.intentPath())
 	if errors.Is(err, os.ErrNotExist) {

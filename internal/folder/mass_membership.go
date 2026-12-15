@@ -351,13 +351,25 @@ func (f *Folder) ReconcilePeerMembership(ids []string) error {
 	if f.store == nil {
 		return ErrPeerState
 	}
-	reconciled := false
+	reconciled, deferred := false, false
 	defer func() {
+		if deferred {
+			// The root latch already fences scans and applies. Latching a
+			// membership fault here would outlive recovery and reject the very
+			// confirmation that must run before membership can be applied.
+			return
+		}
 		f.mu.Lock()
 		f.massMembershipFault = !reconciled
 		f.mu.Unlock()
 	}()
 	if err := f.resolvePendingIntentLocked(); err != nil {
+		if rootErr, ok := err.(*RootError); ok {
+			if blocked := f.Blocked(); blocked != nil && blocked.Token == rootErr.Token {
+				deferred = true
+				return rootErr
+			}
+		}
 		f.setMassFault()
 		return errors.Join(massChangeError(MassChangeCodePersistence), err)
 	}

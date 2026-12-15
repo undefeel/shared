@@ -66,6 +66,66 @@ func applyStoreFrame(s storeSnapshot, f storeFrame) (storeSnapshot, error) {
 
 // Replay verifies even superseded frames left by snapshot compaction. Only a
 // physically incomplete final frame is discardable; a complete bad CRC blocks.
+func cloneStoreSnapshot(s storeSnapshot) storeSnapshot {
+	s.Files = append([]storeFile(nil), s.Files...)
+	for i := range s.Files {
+		s.Files[i].Version = append([]storePair(nil), s.Files[i].Version...)
+	}
+	s.Control = cloneControl(s.Control)
+	return s
+}
+
+// replayStoreBeforeFrame returns the validated state immediately before the
+// single durable frame following generation. Compacted history or any later
+// frame makes the predecessor unprovable and therefore unusable for recovery.
+func replayStoreBeforeFrame(r io.ReadSeeker, snapshot storeSnapshot, generation uint64) (storeSnapshot, storeFrame, error) {
+	if generation == ^uint64(0) || snapshot.Generation > generation {
+		return storeSnapshot{}, storeFrame{}, fmt.Errorf("store predecessor is unavailable")
+	}
+	final, _, torn, err := replayStore(r, snapshot)
+	if err != nil {
+		return storeSnapshot{}, storeFrame{}, err
+	}
+	if torn || final.Generation != generation+1 {
+		return storeSnapshot{}, storeFrame{}, fmt.Errorf("store predecessor is not the final single frame")
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return storeSnapshot{}, storeFrame{}, err
+	}
+	header, err := decodeLogHeader(r)
+	if err != nil {
+		return storeSnapshot{}, storeFrame{}, err
+	}
+	if header.StoreID != snapshot.StoreID || header.BaseGeneration > generation {
+		return storeSnapshot{}, storeFrame{}, fmt.Errorf("store predecessor is outside the validated log")
+	}
+	state, previous := cloneStoreSnapshot(snapshot), header.BaseGeneration
+	for {
+		frame, err := decodeFrame(r)
+		if err != nil {
+			return storeSnapshot{}, storeFrame{}, err
+		}
+		if frame.PreviousGeneration != previous {
+			return storeSnapshot{}, storeFrame{}, codecError()
+		}
+		previous = frame.Generation
+		if frame.Generation <= snapshot.Generation {
+			continue
+		}
+		if frame.Generation <= generation {
+			state, err = applyStoreFrame(state, frame)
+			if err != nil {
+				return storeSnapshot{}, storeFrame{}, err
+			}
+			continue
+		}
+		if frame.Generation != generation+1 || state.Generation != generation {
+			return storeSnapshot{}, storeFrame{}, fmt.Errorf("store predecessor generation is not contiguous")
+		}
+		return state, frame, nil
+	}
+}
+
 func replayStore(r io.Reader, snapshot storeSnapshot) (storeSnapshot, int64, bool, error) {
 	if err := snapshot.validate(); err != nil {
 		return snapshot, 0, false, err

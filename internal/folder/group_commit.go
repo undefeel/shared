@@ -47,6 +47,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 		if e = json.Unmarshal(b, &old); e != nil || old.validate(f.binding, f.confirmedGeneration) != nil || old.StoreID != g.StoreID || old.Generation != f.store.state.Generation {
 			return fmt.Errorf("pending intent requires recovery")
 		}
+		if e = f.guardRootWithSaveLock(true); e != nil {
+			return e
+		}
 		if e = f.cleanupGroup(&old); e != nil {
 			return e
 		}
@@ -195,7 +198,10 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 			// для незакоммиченной группы, и возвращаем повторяемую ошибку.
 			// Локальный файл опубликует следующий скан, конфликт разрешат векторы.
 			if intentStarted && (err == errLocalChanged || errors.Is(err, os.ErrExist)) {
-				if rbErr := f.recoverGroupUnlocked(g, f.store.state, nil); rbErr != nil {
+				if rbErr := f.guardRootWithSaveLock(true); rbErr != nil {
+					return fmt.Errorf("group rollback after %v: %w", err, rbErr)
+				}
+				if rbErr := f.recoverGroupUnlocked(g, f.store.state, nil, true); rbErr != nil {
 					// Откат не удался: состояние неопределённо, оставляем интент
 					// для restart-recovery и блокируем папку как прежде.
 					err = fmt.Errorf("group rollback after %v: %w", err, rbErr)
@@ -222,6 +228,9 @@ func (f *Folder) commitGroupLocked(g groupIntent, trees []*commitTree, preparedD
 	f.mu.Unlock()
 	f.registerOwnEvents(g)
 	f.persistHooks.phase(tx, "G5")
+	if err = f.guardRootWithSaveLock(true); err != nil {
+		return err
+	}
 	cleanupErr := f.cleanupGroup(&g)
 	*cleanupComplete = cleanupErr == nil
 	if cleanupErr != nil && f.log != nil {

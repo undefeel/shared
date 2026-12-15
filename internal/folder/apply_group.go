@@ -292,7 +292,8 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 	return nil
 }
 
-// Open has already verified/truncated the log before dispatching recovery.
+// recoverApplyIntent requires scanMu (root stability); Open has already
+// verified/truncated the log before dispatching recovery.
 func (f *Folder) recoverApplyIntent() error {
 	data, err := os.ReadFile(f.intentPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -334,7 +335,10 @@ func (f *Folder) recoverApplyIntent() error {
 			committed = &c
 		}
 	}
-	if err = f.recoverGroup(g, f.store.state, committed); err != nil {
+	if err = f.guardRoot(); err != nil {
+		return err
+	}
+	if err = f.recoverGroupUnlocked(g, f.store.state, committed, false); err != nil {
 		return err
 	}
 	return f.recoverOrphanHistoryStages()
