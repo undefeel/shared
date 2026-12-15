@@ -1724,34 +1724,23 @@ func (d *Daemon) Reload() error {
 	if d.reloadLoadedHook != nil {
 		d.reloadLoadedHook()
 	}
-	var rootErr error
-	if cfg.Folder != d.Config().Folder {
-		d.stopFolder()
-		rootErr = d.folder.SetConfiguredRoot(cfg.Folder)
-		if !errors.Is(rootErr, folder.ErrPendingRootRecovery) && (rootErr == nil || d.folder.Blocked() != nil) {
-			d.mu.Lock()
-			d.cfg.Folder = cfg.Folder
-			d.mu.Unlock()
-		}
-		// Наблюдение и пиры перезапускаются при любом исходе: демон не должен
-		// оставаться «зомби» без watchLoop. Текстуально другой, но Abs-равный
-		// путь тоже проходит через эту ветку и получает свежий watcher.
-		d.startWatch()
-	}
+	switched, rootErr := d.reloadConfiguredRoot(cfg)
 	targetPeers := cloneConfig(cfg).Peers
 	targetIDs := peerIDs(targetPeers)
+	if !switched {
+		// Отклонённая смена корня не должна приносить в прежний контекст
+		// новые адреса, новых пиров и relay: конфиг на диске остаётся для
+		// повтора, живой набор сохраняет только то, что было авторизовано.
+		return d.revokeExcludedPeers(targetIDs, rootErr)
+	}
 	supersetErr := d.peerMembershipSupersetLocked(targetPeers)
 	prepareErr := d.folder.PreparePeerMembershipReconciliation(targetIDs)
 	_, _, durable := d.folder.PeerACKState()
 	authorized := peerConfigSubset(targetPeers, targetIDs, durable)
-	applyRelay := rootErr == nil || d.folder.Blocked() != nil
 	d.mu.Lock()
 	d.cfg.Peers = authorized
-	relayChanged := false
-	if applyRelay {
-		relayChanged = d.cfg.Relay != cfg.Relay
-		d.cfg.Relay = cfg.Relay
-	}
+	relayChanged := d.cfg.Relay != cfg.Relay
+	d.cfg.Relay = cfg.Relay
 	d.mu.Unlock()
 
 	// Revoke removed peers and drain their runners before exact durable removal.
@@ -1770,15 +1759,69 @@ func (d *Daemon) Reload() error {
 		}
 	}
 	d.changed()
-	reportedRootErr := rootErr
-	if reportedRootErr != nil && d.folder.Blocked() != nil {
-		reportedRootErr = nil
-	}
 	if membershipErr != nil {
 		membershipErr = errors.Join(supersetErr, prepareErr, membershipErr)
-		return errors.Join(reportedRootErr, fmt.Errorf("reloaded config was applied but membership reconciliation failed: %w", membershipErr))
+		return errors.Join(rootErr, fmt.Errorf("reloaded config was applied but membership reconciliation failed: %w", membershipErr))
 	}
-	return reportedRootErr
+	return rootErr
+}
+
+// reloadConfiguredRoot applies the configured folder and reports whether the
+// folder accepted it. A rejected switch keeps the previous root untouched; an
+// accepted one latches the new root until an explicit confirmation. Only an
+// accepted switch assigns the path, so only then may peers and relay follow.
+func (d *Daemon) reloadConfiguredRoot(cfg *config.Config) (bool, error) {
+	if cfg.Folder == d.Config().Folder {
+		return true, nil
+	}
+	before := d.folder.Blocked()
+	d.stopFolder()
+	err := d.folder.SetConfiguredRoot(cfg.Folder)
+	// SetConfiguredRoot adopts the new path before it raises its own latch, and
+	// every refusal returns while the previous root and its latch stay as they
+	// were. A fresh latch therefore belongs to the accepted change; a
+	// preexisting latch plus some other error is a failure, not a switch.
+	after := d.folder.Blocked()
+	switched := err == nil || after != nil && (before == nil || before.Token != after.Token)
+	if switched {
+		d.mu.Lock()
+		d.cfg.Folder = cfg.Folder
+		d.mu.Unlock()
+		var latch *folder.RootError
+		if errors.As(err, &latch) {
+			// The accepted switch latched the new root on purpose; the typed
+			// block is reported through Status.FolderError and must not hide
+			// any other failure.
+			err = nil
+		}
+	}
+	// Наблюдение и пиры перезапускаются при любом исходе: демон не должен
+	// оставаться «зомби» без watchLoop. Текстуально другой, но Abs-равный
+	// путь тоже проходит через эту ветку и получает свежий watcher.
+	d.startWatch()
+	return switched, err
+}
+
+// revokeExcludedPeers keeps a rejected reload inside the previous sharing
+// context: the peers it excludes are revoked and drained, while additions, new
+// addresses and the relay wait for a retry that the folder accepts.
+func (d *Daemon) revokeExcludedPeers(targetIDs []string, rootErr error) error {
+	_, _, durable := d.folder.PeerACKState()
+	keep := peerConfigSubset(d.Config().Peers, targetIDs, durable)
+	keepIDs := peerIDs(keep)
+	d.mu.Lock()
+	d.cfg.Peers = keep
+	d.mu.Unlock()
+
+	// Revoke removed peers and drain their runners before exact durable removal.
+	d.syncPeersLocked()
+	membershipErr := d.reconcilePeerMembershipIDsLocked(keepIDs)
+	d.syncPeersLocked()
+	d.changed()
+	if membershipErr != nil {
+		return errors.Join(rootErr, fmt.Errorf("rejected root change kept the previous folder but revoking excluded peers failed: %w", membershipErr))
+	}
+	return rootErr
 }
 
 // pairInConfig добавляет или обновляет пира в cfg.
