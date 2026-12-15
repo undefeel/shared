@@ -165,9 +165,9 @@ func historyReceiptMatchesDemand(receipt *historyReservationReceipt, demand hist
 		reflect.DeepEqual(receipt.activeDemand[0].Before, demand.Before)
 }
 
-// applyMaterializationEstimate reserves the maximum simultaneous disk footprint
-// of the private input and target-side stage. Delta reconstruction may first
-// materialize the current base before truncating to the target size.
+// applyMaterializationEstimate reserves the private input stage. A verified
+// private input can be moved into the final sibling stage; delta reconstruction
+// temporarily materializes the larger of its base and target in that same file.
 func applyMaterializationEstimate(ctx context.Context, st step) (int64, error) {
 	if st.act == skip || st.act == mergeOnly || st.r.Deleted {
 		return 0, nil
@@ -178,10 +178,10 @@ func applyMaterializationEstimate(ctx context.Context, st step) (int64, error) {
 		}
 		return 0, nil
 	}
-	if st.r.Size < 0 || st.r.Size > math.MaxInt64/2 {
+	if st.r.Size < 0 {
 		return 0, historyErrorf(HistoryCapacity, "incoming staging footprint overflows")
 	}
-	footprint := 2 * st.r.Size
+	footprint := st.r.Size
 	var deltaFetcher DeltaFetcher
 	if ctx != nil {
 		deltaFetcher, _ = ctx.Value(deltaFetcherKey{}).(DeltaFetcher)
@@ -470,6 +470,58 @@ func (f *Folder) shrinkHistoryReservationDownload(receipt *historyReservationRec
 	}
 	budget.reservedUnmaterializedDownloadBytes -= old - next
 	reservation.downloadBytes = downloadBytes
+	receipt.downloadBytes = int64(downloadBytes)
+	return nil
+}
+
+// growHistoryReservationDownloadLocked secures a second-stage fallback without
+// releasing the original receipt. Callers hold scanMu and saveMu.
+func (f *Folder) growHistoryReservationDownloadLocked(ctx context.Context, receipt *historyReservationReceipt, downloadBytes int64) error {
+	if receipt == nil {
+		return nil
+	}
+	if ctx == nil || downloadBytes < 0 || receipt.reservation == nil || receipt.reservation.budget == nil {
+		return historyErrorf(HistoryInvalid, "history fallback reservation is invalid")
+	}
+	if receipt.state.Load() != 0 {
+		return historyErrorf(HistoryStale, "history reservation is no longer active")
+	}
+	if uint64(downloadBytes) <= receipt.reservation.downloadBytes {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return historyError(HistoryUnavailable, "history fallback reservation was canceled", err)
+	}
+	policy := f.historyPolicyState()
+	if policy == nil {
+		return historyErrorf(HistoryUnavailable, "history policy is unavailable")
+	}
+	key, err := f.historyPolicyKeyLocked()
+	if err != nil || key != receipt.key {
+		if err == nil {
+			err = ErrVersionUnavailable
+		}
+		return historyReadError(err)
+	}
+	if err = f.CheckRead(receipt.key.generation); err != nil {
+		return historyReadError(err)
+	}
+	if err = f.guardRootWithSaveLock(true); err != nil {
+		return f.historyPolicyFailure(policy, err)
+	}
+	volume, err := policy.volumeForRoot(f.root.root)
+	if err != nil {
+		return f.historyPolicyFailure(policy, err)
+	}
+	budget, _ := policy.forKey(key)
+	if budget != receipt.reservation.budget {
+		return historyErrorf(HistoryStale, "history reservation belongs to an earlier budget lifetime")
+	}
+	if err = budget.growDownload(receipt.reservation, downloadBytes, volume.available, volume.total); err != nil {
+		policy.fail(key, err)
+		return historyAdmissionError(err)
+	}
+	receipt.downloadBytes = downloadBytes
 	return nil
 }
 

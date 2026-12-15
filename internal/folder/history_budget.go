@@ -250,6 +250,40 @@ func (b *historyBudget) revalidateMany(reservations []*historyReservation, mater
 	return nil
 }
 
+// growDownload atomically adds a fallback materialization to an existing
+// reservation. It keeps concurrent receipts in the same budget critical section
+// and never exposes a release/re-reserve window.
+func (b *historyBudget) growDownload(r *historyReservation, downloadBytes int64, availableBytes, totalBytes uint64) error {
+	if b == nil || r == nil || r.budget != b || downloadBytes < 0 || totalBytes == 0 || availableBytes > totalBytes {
+		return errInvalidHistoryBudget
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r.released || uint64(downloadBytes) < r.downloadBytes || uint64(downloadBytes) < r.materializedDownloadBytes {
+		return errInvalidHistoryBudget
+	}
+	old := historyUnmaterializedBytes(r.downloadBytes, r.materializedDownloadBytes)
+	next := historyUnmaterializedBytes(uint64(downloadBytes), r.materializedDownloadBytes)
+	if old > b.reservedUnmaterializedDownloadBytes {
+		return errInvalidHistoryBudget
+	}
+	obligations := b.reservedUnmaterializedDownloadBytes - old
+	if next > ^uint64(0)-obligations {
+		return errInvalidHistoryBudget
+	}
+	obligations += next
+	floor := totalBytes / 10
+	if totalBytes%10 != 0 {
+		floor++
+	}
+	if availableBytes < floor || obligations > availableBytes-floor {
+		return errHistoryFreeFloor
+	}
+	b.reservedUnmaterializedDownloadBytes = obligations
+	r.downloadBytes = uint64(downloadBytes)
+	return nil
+}
+
 func historyUnmaterializedBytes(reserved, materialized uint64) uint64 {
 	if materialized >= reserved {
 		return 0

@@ -134,7 +134,7 @@ func (f *Folder) downloadOrReuseWith(ctx context.Context, root *rootFS, fi FileI
 			err = verifyCloneLeaf(parent, leaf, identity)
 		}
 		if err == nil {
-			return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity}, nil
+			return &stagedPayload{name: name, parent: parent, leaf: leaf, identity: identity, transferable: true}, nil
 		}
 		retryChanged := errors.Is(err, errCloneChanged)
 		cleanupErr := removeHistoryClone(parent, leaf, identity)

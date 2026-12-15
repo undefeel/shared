@@ -34,6 +34,50 @@ func copyApplyFiles(files map[string]*FileInfo) map[string]*FileInfo {
 	}
 	return next
 }
+func validateGroupIncoming(g groupIntent, trees []*commitTree) error {
+	if len(g.Entries) != len(trees) {
+		return errors.New("group incoming preparation count differs")
+	}
+	for i, entry := range g.Entries {
+		if entry.Tmp == "" {
+			continue
+		}
+		tree := trees[i]
+		if tree == nil || tree.incoming == nil || tree.tmpParent == nil || entry.After == nil {
+			return errors.New("group incoming preparation is incomplete")
+		}
+		if err := verifyCloneLeaf(tree.tmpParent, path.Base(entry.Tmp), tree.incoming); err != nil {
+			if errors.Is(err, errCloneChanged) {
+				return errLocalChanged
+			}
+			return err
+		}
+		dev, ino, err := fileDevice(tree.incoming)
+		if err != nil {
+			return err
+		}
+		if (captureIdentity{Device: dev, Inode: ino}) != entry.IncomingIdentity {
+			return errLocalChanged
+		}
+		info, err := verifyIncomingFile(tree.incoming, entry.After.Hash, entry.After.Size, entry.After.Exec)
+		if err != nil {
+			if errors.Is(err, errCloneChanged) {
+				return errLocalChanged
+			}
+			return err
+		}
+		if info.ModTime().UnixNano() != entry.After.ModTime {
+			return errLocalChanged
+		}
+		if err := verifyCloneLeaf(tree.tmpParent, path.Base(entry.Tmp), tree.incoming); err != nil {
+			if errors.Is(err, errCloneChanged) {
+				return errLocalChanged
+			}
+			return err
+		}
+	}
+	return nil
+}
 
 func (f *Folder) submitApply(ctx context.Context, peer string, generation uint64, st step, staged *stagedApply) (step, error) {
 	original := st.r
@@ -195,7 +239,10 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		if err := f.validateInboundGroupLocked(g, requests); err != nil {
 			return err
 		}
-		return f.revalidateHistoryGroupLocked(context.Background(), g, requests)
+		if err := f.revalidateHistoryGroupLocked(context.Background(), g, requests); err != nil {
+			return err
+		}
+		return validateGroupIncoming(g, trees)
 	}); err != nil {
 		return err
 	}

@@ -54,12 +54,20 @@ func TestReuseApplyAndChangedDonor(t *testing.T) {
 			afterWrites := n.f.WriteStats()
 			cloneBytes := afterWrites.CloneFallbackBytes - beforeWrites.CloneFallbackBytes +
 				afterWrites.CoWCloneBytes - beforeWrites.CoWCloneBytes
-			wantClones := uint64(len("body"))
+			wantClones := uint64(0)
 			if !changed {
-				wantClones *= 2 // donor reuse plus apply staging
+				wantClones = uint64(len("body")) // the private donor reuse copy only
 			}
 			if cloneBytes != wantClones {
 				t.Fatalf("clone bytes=%d want=%d stats before=%+v after=%+v", cloneBytes, wantClones, beforeWrites, afterWrites)
+			}
+			stagingBytes := afterWrites.FullBodyStagingBytes - beforeWrites.FullBodyStagingBytes
+			wantStaging := uint64(0)
+			if changed {
+				wantStaging = uint64(len("body"))
+			}
+			if stagingBytes != wantStaging {
+				t.Fatalf("full-body staging bytes=%d want=%d", stagingBytes, wantStaging)
 			}
 			body, _ := os.ReadFile(filepath.Join(n.f.Root, "x"))
 			if string(body) != "body" {
