@@ -1774,21 +1774,19 @@ func (d *Daemon) reloadConfiguredRoot(cfg *config.Config) (bool, error) {
 	if cfg.Folder == d.Config().Folder {
 		return true, nil
 	}
-	before := d.folder.Blocked()
 	d.stopFolder()
+	// Snapshot after the drain: stopping the folder cancels runners and the
+	// watcher, and either may latch the old root on its way out. Such a latch
+	// is not proof that the configured path was adopted.
+	before := d.folder.Blocked()
 	err := d.folder.SetConfiguredRoot(cfg.Folder)
-	// SetConfiguredRoot adopts the new path before it raises its own latch, and
-	// every refusal returns while the previous root and its latch stay as they
-	// were. A fresh latch therefore belongs to the accepted change; a
-	// preexisting latch plus some other error is a failure, not a switch.
 	after := d.folder.Blocked()
-	switched := err == nil || after != nil && (before == nil || before.Token != after.Token)
+	switched := rootSwitchAccepted(err, before, after)
 	if switched {
 		d.mu.Lock()
 		d.cfg.Folder = cfg.Folder
 		d.mu.Unlock()
-		var latch *folder.RootError
-		if errors.As(err, &latch) {
+		if _, typed := err.(*folder.RootError); typed {
 			// The accepted switch latched the new root on purpose; the typed
 			// block is reported through Status.FolderError and must not hide
 			// any other failure.
@@ -1800,6 +1798,28 @@ func (d *Daemon) reloadConfiguredRoot(cfg *config.Config) (bool, error) {
 	// путь тоже проходит через эту ветку и получает свежий watcher.
 	d.startWatch()
 	return switched, err
+}
+
+// rootSwitchAccepted requires positive proof that SetConfiguredRoot adopted the
+// configured path. The folder returns nil for an Abs-equal path and, for an
+// accepted change, exactly one typed root_changed latch that is the block
+// observed after the call (rootstate.go: SetConfiguredRoot adopts the path,
+// clears the previous block, then raises that latch). A latch raised by a
+// runner or watcher, a wrapped refusal such as ErrPendingRootRecovery, an
+// unrelated persistence error and any stale or joined error are not proof.
+func rootSwitchAccepted(err error, before, after *folder.RootError) bool {
+	if err == nil {
+		return true
+	}
+	latch, ok := err.(*folder.RootError)
+	if !ok || latch == nil || latch.Code != "root_changed" {
+		return false
+	}
+	if after == nil || latch.Token != after.Token {
+		return false
+	}
+	// A latch that was already closed before the call was not raised by it.
+	return before == nil || before.Token != after.Token
 }
 
 // revokeExcludedPeers keeps a rejected reload inside the previous sharing

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +26,38 @@ func newReloadTestDaemon(t *testing.T, home, root string, peers []config.Peer) *
 		d.lifecycle.Unlock()
 	})
 	return d
+}
+
+// A latch raised while the folder is being stopped, and a refusal that merely
+// happens to leave a latch behind, are not proof that the configured path was
+// adopted: only nil or SetConfiguredRoot's own live root_changed block is.
+func TestReloadRootSwitchAcceptanceRequiresProof(t *testing.T) {
+	oldLatch := &folder.RootError{Code: "root_unavailable", Message: "root vanished", Token: "t1"}
+	acceptedSwap := &folder.RootError{Code: "root_changed", Message: "configured path changed", Token: "t3"}
+	pendingIntent := fmt.Errorf("%w: recover the pending intent on %q before changing the configured root", folder.ErrPendingRootRecovery, "/old-root")
+	cases := []struct {
+		name   string
+		err    error
+		before *folder.RootError
+		after  *folder.RootError
+		want   bool
+	}{
+		{"unchanged path", nil, nil, nil, true},
+		{"accepted switch latches the new root", acceptedSwap, nil, acceptedSwap, true},
+		{"accepted switch replaces a latch closed during the drain", acceptedSwap, oldLatch, acceptedSwap, true},
+		{"fresh runner latch with a wrapped refusal", pendingIntent, nil, acceptedSwap, false},
+		{"fresh runner latch joined with the refusal", errors.Join(folder.ErrPendingRootRecovery, acceptedSwap), nil, acceptedSwap, false},
+		{"preexisting block returned by a refusal", oldLatch, oldLatch, oldLatch, false},
+		{"latch already closed before the call", acceptedSwap, acceptedSwap, acceptedSwap, false},
+		{"unrelated typed error with a fresh latch", &folder.RootError{Code: "commit_failed", Message: "fsync", Token: "t2"}, nil, &folder.RootError{Code: "commit_failed", Message: "fsync", Token: "t2"}, false},
+		{"typed latch that is no longer current", acceptedSwap, nil, oldLatch, false},
+		{"persistence failure with a fresh latch", errors.New("injected latch save failure"), nil, acceptedSwap, false},
+	}
+	for _, tc := range cases {
+		if got := rootSwitchAccepted(tc.err, tc.before, tc.after); got != tc.want {
+			t.Fatalf("%s: accepted=%v, want %v (err=%v)", tc.name, got, tc.want, tc.err)
+		}
+	}
 }
 
 // pendingRootSwitchDaemon leaves a real committed G5 intent behind: the group
