@@ -189,6 +189,7 @@ func TestFolderConfirmDoesNotAutoConfirm(t *testing.T) {
 }
 
 func TestStatusWithoutFolderError(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
 	mock := &mockControlServer{
 		status: app.Status{
 			Running:     true,
@@ -196,13 +197,27 @@ func TestStatusWithoutFolderError(t *testing.T) {
 			Folder:      "/tmp/sharedir-test",
 			FolderError: nil,
 			ScanError:   nil,
+			WriteAccounting: &app.WriteAccountingStatus{
+				LogicalWriteBytes: 15,
+				Folder: folder.WriteStats{
+					IntentBytes: 5, FullBodyStagingBytes: 7, CoWCloneBytes: 100,
+					SingleFetchPayloadBytes: 99, DeltaNetworkBytesAvoided: 1000,
+				},
+				Activity: app.ActivityWriteStats{Bytes: 3},
+			},
 		},
 	}
 	home, cleanup := startMockDaemon(t, mock)
 	defer cleanup()
 
-	if err := cmdStatus(home, nil); err != nil {
+	output, err := captureCommandStdout(t, func() error { return cmdStatus(home, nil) })
+	if err != nil {
 		t.Fatalf("cmdStatus without error failed: %v", err)
+	}
+	if !strings.Contains(output, "Logical write total: 15 B") ||
+		!strings.Contains(output, "CoW clone logical bytes (not writes; excluded): 100 B") ||
+		!strings.Contains(output, "single=99 B") {
+		t.Fatalf("status omitted write accounting boundaries: %s", output)
 	}
 	mock.mu.Lock()
 	calls := mock.confirmCalls

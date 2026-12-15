@@ -4,9 +4,24 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sharedir/internal/folder"
 	"testing"
 	"time"
 )
+
+func TestWriteAccountingLogicalSumExcludesPayloadAndCoW(t *testing.T) {
+	folderWrites := folder.WriteStats{
+		IndexBytes: 1, JournalBytes: 2, IntentBytes: 3, HistoryMetadataBytes: 4,
+		HistoryContentBytes: 5, MassDecisionBytes: 6, CloneFallbackBytes: 7,
+		DeltaPatchBytes: 8, FullBodyStagingBytes: 9, CoWCloneBytes: 10,
+		SingleFetchPayloadBytes: 11, BatchPayloadBytes: 12, DeltaPayloadBytes: 13,
+		DeltaNetworkBytesAvoided: 14,
+	}
+	activityWrites := ActivityWriteStats{Bytes: 15}
+	if got, want := logicalWriteBytes(folderWrites, activityWrites), uint64(60); got != want {
+		t.Fatalf("logical write sum=%d, want %d", got, want)
+	}
+}
 
 func TestActivityWriteAccounting(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "activity.json")

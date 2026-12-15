@@ -232,6 +232,7 @@ func cmdStatus(home string, args []string) error {
 	}
 	fmt.Printf("%s  %s\n", st.Name, identity.Pretty(st.ID))
 	fmt.Println(i18n.T("Folder: %s (%d files, %.1f MB)", st.Folder, st.Files, float64(st.Bytes)/(1<<20)))
+	printWriteAccountingStatus(st.WriteAccounting)
 	fmt.Println("\n" + i18n.T("Paired devices:"))
 	if len(st.Peers) == 0 {
 		fmt.Println("  " + i18n.T("none"))
@@ -262,6 +263,25 @@ func cmdStatus(home string, args []string) error {
 		}
 	}
 	return nil
+}
+
+func printWriteAccountingStatus(stats *app.WriteAccountingStatus) {
+	if stats == nil {
+		return
+	}
+	f := stats.Folder
+	fmt.Println("\n" + i18n.T("Logical write accounting (current Folder/activity lifetime; not physical SSD/NAND writes):"))
+	fmt.Printf("  "+i18n.T("Logical write total: %d B")+"\n", stats.LogicalWriteBytes)
+	fmt.Printf("  "+i18n.T("Actual content writes: staging=%d B, clone fallback=%d B, delta patches=%d B, history materialization=%d B")+"\n",
+		f.FullBodyStagingBytes, f.CloneFallbackBytes, f.DeltaPatchBytes, f.HistoryContentBytes)
+	fmt.Printf("  "+i18n.T("CoW clone logical bytes (not writes; excluded): %d B")+"\n", f.CoWCloneBytes)
+	fmt.Printf("  "+i18n.T("Persistence and activity: index/snapshot=%d B, journal=%d B, intent=%d B, history metadata=%d B, mass decision=%d B, activity=%d B (%d attempts, %d failures)")+"\n",
+		f.IndexBytes, f.JournalBytes, f.IntentBytes, f.HistoryMetadataBytes, f.MassDecisionBytes,
+		stats.Activity.Bytes, stats.Activity.WriteAttempts, stats.Activity.WriteFailures)
+	fmt.Printf("  "+i18n.T("Received payload: single=%d B, batch=%d B, delta=%d B; estimated network savings=%d B (excluded)")+"\n",
+		f.SingleFetchPayloadBytes, f.BatchPayloadBytes, f.DeltaPayloadBytes, f.DeltaNetworkBytesAvoided)
+	fmt.Printf("  "+i18n.T("Flush calls: fsync=%d, fullsync=%d, barrier fsync=%d, failures=%d; durable groups=%d")+"\n",
+		f.FsyncAttempts, f.FullSyncAttempts, f.BarrierFsyncAttempts, f.FlushFailures, f.DurableGroups)
 }
 
 // cmdWatch печатает статус одной JSON-строкой при каждом изменении.

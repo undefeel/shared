@@ -16,7 +16,11 @@ import (
 // pinned destination directory. It never falls back to copying file contents.
 // A nil file and nil error means the platform reported an unsupported clone
 // operation and left no destination entry behind.
-func cloneHistorySnapshot(src, dir *os.File, leaf string, before FileInfo) (_ *os.File, err error) {
+func cloneHistorySnapshot(src, dir *os.File, leaf string, before FileInfo) (*os.File, error) {
+	return cloneHistorySnapshotWithAccounting(src, dir, leaf, before, nil)
+}
+
+func cloneHistorySnapshotWithAccounting(src, dir *os.File, leaf string, before FileInfo, accounting *folderWriteAccounting) (_ *os.File, err error) {
 	if src == nil || dir == nil || !diskName(leaf) || strings.Contains(leaf, "/") ||
 		before.Size < 0 || !validSHA256(before.Hash) {
 		return nil, os.ErrInvalid
@@ -48,6 +52,9 @@ func cloneHistorySnapshot(src, dir *os.File, leaf string, before FileInfo) (_ *o
 	}
 
 	dst, created, cloneErr := platformHistoryClone(src, dir, leaf)
+	if created && cloneErr == nil {
+		accounting.addCoWCloneBytes(before.Size)
+	}
 	if cloneErr != nil {
 		cleanupErr := error(nil)
 		if created {

@@ -2,8 +2,9 @@ package folder
 
 import "sync"
 
-// PersistenceMeasurement observes real I/O without replacing it. Install Probe
-// before concurrent Folder use. Snapshots are safe during concurrent callbacks.
+// PersistenceMeasurement observes hooked persistence writes and durable G5
+// phases without replacing runtime accounting. Install Probe before concurrent
+// Folder use. Snapshots are safe during concurrent callbacks.
 type PersistenceMeasurement struct {
 	mu     sync.Mutex
 	bytes  map[string]uint64

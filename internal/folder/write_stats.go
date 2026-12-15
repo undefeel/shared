@@ -5,18 +5,18 @@ import (
 	"sync/atomic"
 )
 
-// WriteStats is an immutable snapshot of persistence and staging activity
-// observed by one Folder lifetime. Persistence bytes count hooked writes;
-// clone and delta totals count their actual operations and payloads. Full-body
-// counters are logical bytes at the staging-file, Fetcher-writer, and decoded
-// batch-result boundaries. They are not raw network frames or physical media
-// writes; unread transport data and OS/device write amplification are not
-// observable at these boundaries.
+// WriteStats is a bounded, per-Folder-lifetime snapshot of actual writes,
+// persistence metadata, payloads, and flush attempts. Each atomic field is
+// monotonic and individually race-safe; the snapshot is not a transactionally
+// consistent cross-field cut. Payload and CoW logical-size counters are not
+// part of an actual-write sum, and kernel/device write amplification is not
+// observable here.
 type WriteStats struct {
 	IndexBytes               uint64 `json:"index_bytes"`
 	JournalBytes             uint64 `json:"journal_bytes"`
 	IntentBytes              uint64 `json:"intent_bytes"`
 	HistoryMetadataBytes     uint64 `json:"history_metadata_bytes"`
+	HistoryContentBytes      uint64 `json:"history_content_bytes"`
 	MassDecisionBytes        uint64 `json:"mass_decision_bytes"`
 	CloneFallbackBytes       uint64 `json:"clone_fallback_bytes"`
 	CoWCloneBytes            uint64 `json:"cow_clone_bytes"`
@@ -44,6 +44,7 @@ type folderWriteAccounting struct {
 	journalBytes             atomic.Uint64
 	intentBytes              atomic.Uint64
 	historyMetadataBytes     atomic.Uint64
+	historyContentBytes      atomic.Uint64
 	massDecisionBytes        atomic.Uint64
 	cloneFallbackBytes       atomic.Uint64
 	cowCloneBytes            atomic.Uint64
@@ -83,6 +84,12 @@ func (a *folderWriteAccounting) addBytes(kind string, n int) {
 		a.historyMetadataBytes.Add(amount)
 	case "mass-change":
 		a.massDecisionBytes.Add(amount)
+	}
+}
+
+func (a *folderWriteAccounting) addHistoryContentBytes(n int64) {
+	if a != nil && n > 0 {
+		a.historyContentBytes.Add(uint64(n))
 	}
 }
 
@@ -160,6 +167,7 @@ func (a *folderWriteAccounting) snapshot() WriteStats {
 		JournalBytes:             a.journalBytes.Load(),
 		IntentBytes:              a.intentBytes.Load(),
 		HistoryMetadataBytes:     a.historyMetadataBytes.Load(),
+		HistoryContentBytes:      a.historyContentBytes.Load(),
 		MassDecisionBytes:        a.massDecisionBytes.Load(),
 		CloneFallbackBytes:       a.cloneFallbackBytes.Load(),
 		CoWCloneBytes:            a.cowCloneBytes.Load(),

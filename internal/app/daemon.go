@@ -71,26 +71,35 @@ type Candidate struct {
 	Source string `json:"source"` // "lan" — анонс в сети, "incoming" — пытался подключиться
 }
 
+type WriteAccountingStatus struct {
+	// LogicalWriteBytes sums actual accepted content, persistence, and activity writes.
+	// It excludes received payloads, CoW logical extents, and estimated network savings.
+	LogicalWriteBytes uint64             `json:"logical_write_bytes"`
+	Folder            folder.WriteStats  `json:"folder"`
+	Activity          ActivityWriteStats `json:"activity"`
+}
+
 type Status struct {
-	ScanError   *folder.ScanError        `json:"scan_error,omitempty"`
-	FolderError *folder.RootError        `json:"folder_error,omitempty"`
-	History     *HistoryStatus           `json:"history,omitempty"`
-	MassChange  *folder.MassChangeStatus `json:"mass_change,omitempty"`
-	Running     bool                     `json:"running"`
-	ID          string                   `json:"id"`
-	Name        string                   `json:"name"`
-	Folder      string                   `json:"folder"`
-	Files       int                      `json:"files"`
-	Bytes       int64                    `json:"bytes"`
-	LastScan    time.Time                `json:"last_scan,omitzero"`
-	Paused      bool                     `json:"paused"`
-	Syncing     bool                     `json:"syncing"`
-	Relay       *RelayStatus             `json:"relay,omitempty"`
-	Peers       []PeerStatus             `json:"peers"`
-	Candidates  []Candidate              `json:"candidates"`
-	Kinds       []folder.Kind            `json:"kinds"`
-	Days        []Day                    `json:"days"`   // последние 7 дней, старые первыми
-	Recent      []Event                  `json:"recent"` // новые первыми
+	ScanError       *folder.ScanError        `json:"scan_error,omitempty"`
+	FolderError     *folder.RootError        `json:"folder_error,omitempty"`
+	History         *HistoryStatus           `json:"history,omitempty"`
+	WriteAccounting *WriteAccountingStatus   `json:"write_accounting,omitempty"`
+	MassChange      *folder.MassChangeStatus `json:"mass_change,omitempty"`
+	Running         bool                     `json:"running"`
+	ID              string                   `json:"id"`
+	Name            string                   `json:"name"`
+	Folder          string                   `json:"folder"`
+	Files           int                      `json:"files"`
+	Bytes           int64                    `json:"bytes"`
+	LastScan        time.Time                `json:"last_scan,omitzero"`
+	Paused          bool                     `json:"paused"`
+	Syncing         bool                     `json:"syncing"`
+	Relay           *RelayStatus             `json:"relay,omitempty"`
+	Peers           []PeerStatus             `json:"peers"`
+	Candidates      []Candidate              `json:"candidates"`
+	Kinds           []folder.Kind            `json:"kinds"`
+	Days            []Day                    `json:"days"`   // последние 7 дней, старые первыми
+	Recent          []Event                  `json:"recent"` // новые первыми
 }
 
 type peerRunner struct {
@@ -1313,6 +1322,13 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 	}
 }
 
+func logicalWriteBytes(folderStats folder.WriteStats, activityStats ActivityWriteStats) uint64 {
+	return folderStats.IndexBytes + folderStats.JournalBytes + folderStats.IntentBytes +
+		folderStats.HistoryMetadataBytes + folderStats.HistoryContentBytes + folderStats.MassDecisionBytes +
+		folderStats.CloneFallbackBytes + folderStats.DeltaPatchBytes + folderStats.FullBodyStagingBytes +
+		activityStats.Bytes
+}
+
 func (d *Daemon) Status() Status {
 	cfg := d.Config()
 	st := Status{Running: true, ID: d.ID.ID, Name: cfg.Name, Folder: cfg.Folder, Paused: cfg.Paused, Peers: []PeerStatus{}, Candidates: []Candidate{}, Kinds: []folder.Kind{}}
@@ -1332,6 +1348,11 @@ func (d *Daemon) Status() Status {
 			FreeBytes: int64(history.FreeBytes), ReserveBytes: int64(history.ReserveBytes),
 			Blocked: history.Blocked, ReasonCode: history.ReasonCode, Reason: safeHistoryStatusReason(history),
 		}
+		writeAccounting := WriteAccountingStatus{
+			Folder: folderRef.WriteStats(), Activity: d.act.WriteStats(),
+		}
+		writeAccounting.LogicalWriteBytes = logicalWriteBytes(writeAccounting.Folder, writeAccounting.Activity)
+		st.WriteAccounting = &writeAccounting
 		if mass := folderRef.MassChangeStatus(); mass != nil {
 			if mass.State == "awaiting_decision" && mass.Token == "" {
 				mass.State = "stale"
