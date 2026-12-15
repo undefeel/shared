@@ -94,6 +94,7 @@ func (d *Daemon) handleMassChangeDecisionPost(w http.ResponseWriter, r *http.Req
 		writeMassControlError(w, http.StatusServiceUnavailable, folder.MassChangeCodePersistence)
 		return
 	}
+	d.changed()
 	writeMassControlJSON(w, http.StatusAccepted, MassChangeDecisionAccepted{
 		RequestID: accepted.RequestID,
 		State:     accepted.State,

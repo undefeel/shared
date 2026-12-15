@@ -74,10 +74,15 @@ func (f *Folder) RevalidateOutbound(ctx context.Context) error {
 	if f == nil {
 		return massChangeError(MassChangeCodeInvalid)
 	}
+	defer f.notifyMassScheduler()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	f.scanMu.Lock()
+	if err := ctx.Err(); err != nil {
+		f.scanMu.Unlock()
+		return err
+	}
 	f.mu.Lock()
 	generation := f.confirmedGeneration
 	rootBlocked := f.blocked != nil
@@ -91,7 +96,11 @@ func (f *Folder) RevalidateOutbound(ctx context.Context) error {
 	if rootBlocked && (rootWindow || record != nil && record.Source == string(MassChangeSourceRoot)) {
 		return f.revalidateRootOutbound(ctx)
 	}
-	return f.scanStaged(ctx, generation, true, f.rootScanIO())
+	err := f.scanStaged(ctx, generation, true, f.rootScanIO())
+	if err != nil && f.ConfirmedGeneration() != generation {
+		return ErrStaleWatchGeneration
+	}
+	return err
 }
 
 func (f *Folder) scanWindowMatchesBaseline(b *scanBaseline) bool {
@@ -287,6 +296,7 @@ func (f *Folder) setOutboundDeadline(deadline time.Time) {
 	f.mu.Lock()
 	f.outboundDeadline = deadline
 	f.mu.Unlock()
+	f.notifyMassScheduler()
 }
 
 func isMassChangeCode(err error, code string) bool {

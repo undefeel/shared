@@ -56,6 +56,26 @@ func (d *Daemon) wakeInboundMassChange(peerID string) bool {
 	pr.wakeMassDecision()
 	return true
 }
+func (d *Daemon) wakeInboundMassChangeRequest(peerID, requestID string) bool {
+	if d == nil || peerID == "" || requestID == "" {
+		return false
+	}
+	d.mu.Lock()
+	pr := d.peers[peerID]
+	if pr == nil {
+		d.mu.Unlock()
+		return false
+	}
+	if pr.massWakeRequestID == requestID && pr.massWakeGeneration == pr.runnerGeneration {
+		d.mu.Unlock()
+		return true
+	}
+	pr.massWakeRequestID = requestID
+	pr.massWakeGeneration = pr.runnerGeneration
+	d.mu.Unlock()
+	pr.wakeMassDecision()
+	return true
+}
 
 func (d *Daemon) pendingInboundMassRequest(pr *peerRunner) string {
 	if d == nil || d.folder == nil || pr == nil {

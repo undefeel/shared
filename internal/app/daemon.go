@@ -94,12 +94,15 @@ type Status struct {
 }
 
 type peerRunner struct {
-	cancel   context.CancelFunc // nil, пока синхронизация на паузе
-	lan      chan struct{}      // пир появился в LAN: пора уходить с relay
-	massWake chan struct{}      // локальный wake для revalidation конкретного полного peer ID
-	mu       sync.Mutex
-	done     chan struct{}
-	st       PeerStatus
+	cancel             context.CancelFunc // nil, пока синхронизация на паузе
+	lan                chan struct{}      // пир появился в LAN: пора уходить с relay
+	massWake           chan struct{}      // локальный wake для revalidation конкретного полного peer ID
+	runnerGeneration   uint64             // under Daemon.mu; changes at each runner lifetime boundary
+	massWakeRequestID  string             // last durable inbound request routed to this runner generation
+	massWakeGeneration uint64             // runner generation recorded in massWakeRequestID
+	mu                 sync.Mutex
+	done               chan struct{}
+	st                 PeerStatus
 }
 
 func (p *peerRunner) name() string {
@@ -134,6 +137,10 @@ type Daemon struct {
 	historyRunMu      sync.Mutex
 	historyCancel     context.CancelFunc
 	historyDone       chan struct{}
+	massMu            sync.Mutex
+	massCancel        context.CancelFunc
+	massDone          chan struct{}
+	massFolder        *folder.Folder
 	mu                sync.Mutex
 	cfg               *config.Config
 	peers             map[string]*peerRunner
@@ -232,17 +239,21 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.mu.Unlock()
 	}()
 	if err := d.folder.SetPeers(peerIDs(cfg.Peers)); err != nil {
+		d.lifecycle.Lock()
 		_ = d.folder.Close()
+		d.lifecycle.Unlock()
 		return err
 	}
 	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
 	defer func() {
 		d.stopHistoryMaintenance()
+		d.stopMassDispatcher(d.folder)
 		d.lifecycle.Lock()
-		defer d.lifecycle.Unlock()
 		d.stopFolder()
 		_ = d.folder.Close()
+		d.lifecycle.Unlock()
 	}()
+	d.startMassDispatcher(ctx, d.folder)
 	d.Log.Printf("устройство %q, ID %s", cfg.Name, identity.Pretty(d.ID.ID))
 	d.Log.Printf("папка %s", cfg.Folder)
 
@@ -267,9 +278,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.startHistoryMaintenance(ctx, d.folder, historyErr != nil)
 
-	if err := d.folder.Scan(); err != nil {
+	if err := d.folder.Scan(); err != nil && !errors.Is(err, folder.ErrScanHeld) {
 		d.Log.Printf("скан папки: %v", err)
 	}
+	d.changed()
 
 	ln, err := net.Listen("tcp", ":"+strconv.Itoa(cfg.Port))
 	if err != nil {
@@ -510,6 +522,17 @@ func (d *Daemon) watchLoop(ctx context.Context) {
 			continue
 		}
 		if err := d.folder.ScanWatchBatch(ctx, b); err != nil {
+			if errors.Is(err, folder.ErrScanHeld) {
+				// The folder retained the complete candidate. Preserve a bounded
+				// full-reconcile marker for the next watcher event; the independent
+				// mass dispatcher revalidates at its deadline or after a decision.
+				qmu.Lock()
+				q.merge(folder.WatchBatch{FullRequired: true, Generation: generation})
+				qmu.Unlock()
+				retryAt = time.Time{}
+				d.changed()
+				continue
+			}
 			if errors.Is(err, folder.ErrStaleWatchGeneration) || ctx.Err() != nil {
 				// Rebind invalidates the old watch stream's generation. Do not
 				// requeue that immutable batch forever; the new watcher or periodic
@@ -671,6 +694,7 @@ func (d *Daemon) syncPeersLocked() {
 		case (d.cfg.Paused || blocked) && pr.cancel != nil:
 			pr.cancel()
 			pr.cancel = nil
+			pr.runnerGeneration++
 			pr.set(func(s *PeerStatus) { s.Connected, s.Syncing, s.Progress, s.State = false, false, nil, StatePaused })
 		case d.cfg.Paused || blocked:
 			pr.set(func(s *PeerStatus) { s.State = StatePaused })
@@ -679,6 +703,7 @@ func (d *Daemon) syncPeersLocked() {
 		case pr.cancel == nil:
 			ctx, cancel := context.WithCancel(d.ctx)
 			pr.cancel = cancel
+			pr.runnerGeneration++
 			pr.done = make(chan struct{})
 			pr.set(func(s *PeerStatus) { s.State = StateSearching })
 			runDone := pr.done
@@ -687,6 +712,7 @@ func (d *Daemon) syncPeersLocked() {
 		}
 	}
 	d.mu.Unlock()
+	d.reconcileMassDecisionRequest()
 }
 
 // peerProgress переводит ход ApplyRemote в статус пира и ленту событий.
@@ -1368,7 +1394,11 @@ func (d *Daemon) peerMembershipSupersetLocked(target []config.Peer) error {
 }
 
 func (d *Daemon) reconcilePeerMembershipLocked() error {
-	return d.setPeerMembership(peerIDs(d.Config().Peers))
+	if err := d.setPeerMembership(peerIDs(d.Config().Peers)); err != nil {
+		return err
+	}
+	d.reconcileMassDecisionRequest()
+	return nil
 }
 
 func (d *Daemon) reconcileAfterSaveFailure(saveErr error) error {
@@ -1580,6 +1610,7 @@ func (d *Daemon) stopFolder() {
 		if p.cancel != nil {
 			p.cancel()
 			p.cancel = nil
+			p.runnerGeneration++
 		}
 	}
 	d.mu.Unlock()

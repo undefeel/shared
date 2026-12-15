@@ -91,6 +91,7 @@ func (f *Folder) scanPathsWith(ctx context.Context, paths []string, ioops scanIO
 }
 
 func (f *Folder) scanPathsWithGeneration(ctx context.Context, paths []string, ioops scanIO, expected *uint64) (result error) {
+	defer f.notifyMassScheduler()
 	full := func() error {
 		if expected != nil {
 			return f.scanStaged(ctx, *expected, true, ioops)

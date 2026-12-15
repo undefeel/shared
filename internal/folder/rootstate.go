@@ -451,6 +451,7 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 			return err
 		}
 	}
+	f.notifyMassScheduler()
 	return nil
 }
 
