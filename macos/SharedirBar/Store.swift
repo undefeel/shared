@@ -282,6 +282,8 @@ extension DaemonStatus.Peer {
     var isIncompatible: Bool { state == "incompatible" || errorCode == "protocol_incompatible" }
     var isPaused: Bool { state == "paused" || state == "peer_paused" }
     var isSynced: Bool { state == "synced" }
+    /// Демон отклонил индекс пира и повторит запрос сам (07-14D).
+    var isInvalidPeerIndex: Bool { state == "retry" && errorCode == "invalid_peer_index" }
 }
 
 extension DaemonStatus.Progress {
@@ -497,6 +499,41 @@ enum StatusLogic {
             detail += (detail.isEmpty ? "" : " · ") + path
         }
         return detail.isEmpty ? L("Scan error") : L("Scan error: %@", detail)
+    }
+
+    /// Строка состояния устройства в меню. Причина повтора берётся из кода
+    /// ошибки: текст демона и имена файлов пользователю не показываем.
+    /// Несовместимость и пауза проверяются раньше состояния retry.
+    static func peerStatusText(
+        _ peer: DaemonStatus.Peer,
+        progress: DaemonStatus.Progress?,
+        speed: Double?
+    ) -> String {
+        if peer.isIncompatible { return L("Update the other machine to the same sharedir version") }
+        if let p = peer.progress {
+            var text = L("Receiving %d of %d · %@ left", p.doneFiles, p.files, Format.bytes(p.leftBytes))
+            if let v = speed, v >= 1000 { text += " · " + Format.speed(v) }
+            return text
+        }
+        if peer.isPaused, let p = progress {
+            return L("Paused · %@, %@ left", Format.files(p.leftFiles), Format.bytes(p.leftBytes))
+        }
+        switch peer.state {
+        case "synced":
+            return peer.lastSync.map { L("Up to date · %@", Format.ago($0)) } ?? L("Up to date")
+        case "offline", "not_found":
+            return peer.lastSync.map { L("Offline · last seen %@", Format.ago($0)) } ?? L("Offline")
+        case "searching": return L("Looking for device…")
+        case "syncing": return L("Syncing…")
+        case "retry":
+            if peer.isInvalidPeerIndex {
+                return L("Invalid file index. Retrying automatically.")
+            }
+            return L("%d files failed, retrying", peer.failed ?? 0)
+        case "paused": return L("Paused")
+        case "peer_paused": return L("Paused on that device")
+        default: return peer.state
+        }
     }
 }
 

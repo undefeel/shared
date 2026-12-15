@@ -40,6 +40,7 @@
 "Offline" = "Не в сети";
 "Looking for device…" = "Поиск устройства…";
 "%d files failed, retrying" = "Не удалось файлов: %d, повтор";
+"Invalid file index. Retrying automatically." = "Некорректный индекс. Повтор автоматически.";
 "Paused" = "На паузе";
 "Paused on that device" = "На паузе на том устройстве";
 "direct" = "напрямую";

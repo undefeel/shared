@@ -795,27 +795,7 @@ private struct PeerRow: View {
     }
 
     private func status(_ progress: DaemonStatus.Progress?) -> String {
-        if peer.isIncompatible { return L("Update the other machine to the same sharedir version") }
-        if let p = peer.progress {
-            var text = L("Receiving %d of %d · %@ left", p.doneFiles, p.files, Format.bytes(p.leftBytes))
-            if let v = store.speeds[peer.id], v >= 1000 { text += " · " + Format.speed(v) }
-            return text
-        }
-        if peer.isPaused, let p = progress {
-            return L("Paused · %@, %@ left", Format.files(p.leftFiles), Format.bytes(p.leftBytes))
-        }
-        switch peer.state {
-        case "synced":
-            return peer.lastSync.map { L("Up to date · %@", Format.ago($0)) } ?? L("Up to date")
-        case "offline", "not_found":
-            return peer.lastSync.map { L("Offline · last seen %@", Format.ago($0)) } ?? L("Offline")
-        case "searching": return L("Looking for device…")
-        case "syncing": return L("Syncing…")
-        case "retry": return L("%d files failed, retrying", peer.failed ?? 0)
-        case "paused": return L("Paused")
-        case "peer_paused": return L("Paused on that device")
-        default: return peer.state
-        }
+        StatusLogic.peerStatusText(peer, progress: progress, speed: store.speeds[peer.id])
     }
 }
 
