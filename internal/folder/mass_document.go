@@ -168,7 +168,11 @@ func (f *Folder) writeMassDocument(doc *massDocument) error {
 	if prior == nil {
 		prior = emptyMassDocument()
 	} else if legacy {
-		prior, err = migrateMassDocumentV1(prior, 0)
+		epoch := uint64(0)
+		if f.store != nil {
+			epoch = f.store.state.Control.PeerSetEpoch
+		}
+		prior, err = migrateMassDocumentV1(prior, epoch)
 		if err != nil {
 			return fmt.Errorf("migrate existing mass-change document: %w", err)
 		}
@@ -307,7 +311,7 @@ func massDocumentStringBytes(doc *massDocument) int {
 	return total
 }
 
-func massDocumentWithActiveRecord(doc *massDocument, record *massRecord) *massDocument {
+func massDocumentWithActiveRecord(doc *massDocument, record *massRecord, membershipEpoch uint64) *massDocument {
 	if doc == nil {
 		doc = emptyMassDocument()
 	}
@@ -318,10 +322,8 @@ func massDocumentWithActiveRecord(doc *massDocument, record *massRecord) *massDo
 		return next
 	}
 	next.Active = cloneMassRecord(record)
-	if next.MembershipEpoch == nil {
-		epoch := uint64(0)
-		next.MembershipEpoch = &epoch
-	}
+	epoch := membershipEpoch
+	next.MembershipEpoch = &epoch
 	return next
 }
 

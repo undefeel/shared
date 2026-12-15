@@ -238,7 +238,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.historyStarting = false
 		d.mu.Unlock()
 	}()
-	if err := d.folder.SetPeers(peerIDs(cfg.Peers)); err != nil {
+	if err := d.folder.ReconcilePeerMembership(peerIDs(cfg.Peers)); err != nil {
 		d.lifecycle.Lock()
 		_ = d.folder.Close()
 		d.lifecycle.Unlock()
@@ -659,7 +659,8 @@ func (d *Daemon) syncPeers() {
 
 func (d *Daemon) syncPeersLocked() {
 	d.connections.Revoke(d.isPeer)
-	blocked := d.folder.Blocked() != nil
+	blocked := d.folder.Blocked() != nil ||
+		d.folder.MassProtectionEnabled() && !d.folder.MassProtectionHealthy()
 	d.mu.Lock()
 	want := map[string]config.Peer{}
 	for _, p := range d.cfg.Peers {
@@ -1426,6 +1427,28 @@ func peerIDSet(ids ...[]string) []string {
 	sort.Strings(union)
 	return union
 }
+func peerConfigSubset(preferred []config.Peer, allowedIDs, durableIDs []string) []config.Peer {
+	allowed := make(map[string]struct{}, len(allowedIDs))
+	for _, id := range allowedIDs {
+		allowed[id] = struct{}{}
+	}
+	durable := make(map[string]struct{}, len(durableIDs))
+	for _, id := range durableIDs {
+		durable[id] = struct{}{}
+	}
+	peers := make([]config.Peer, 0, len(preferred))
+	for _, peer := range preferred {
+		if _, ok := allowed[peer.ID]; !ok {
+			continue
+		}
+		if _, ok := durable[peer.ID]; !ok {
+			continue
+		}
+		peer.Addrs = append([]string(nil), peer.Addrs...)
+		peers = append(peers, peer)
+	}
+	return peers
+}
 
 // peerMembershipSupersetLocked adds current durable and configured members
 // before any target configuration can become authorized.
@@ -1436,7 +1459,24 @@ func (d *Daemon) peerMembershipSupersetLocked(target []config.Peer) error {
 }
 
 func (d *Daemon) reconcilePeerMembershipLocked() error {
-	if err := d.setPeerMembership(peerIDs(d.Config().Peers)); err != nil {
+	return d.reconcilePeerMembershipIDsLocked(peerIDs(d.Config().Peers))
+}
+
+func (d *Daemon) reconcilePeerMembershipIDsLocked(ids []string) error {
+	if err := d.folder.PreparePeerMembershipReconciliation(ids); err != nil {
+		reconcileErr := d.folder.ReconcilePeerMembership(ids)
+		if reconcileErr != nil {
+			return errors.Join(err, reconcileErr)
+		}
+		d.reconcileMassDecisionRequest()
+		return nil
+	}
+	if d.peerMembershipHook != nil {
+		if err := d.peerMembershipHook(ids); err != nil {
+			return err
+		}
+	}
+	if err := d.folder.ReconcilePeerMembership(ids); err != nil {
 		return err
 	}
 	d.reconcileMassDecisionRequest()
@@ -1475,25 +1515,34 @@ func (d *Daemon) Pair(id, name, addr string) error {
 	}
 	d.lifecycle.Lock()
 	defer d.lifecycle.Unlock()
-	d.mu.Lock()
-	candidate := cloneConfig(d.cfg)
-	d.mu.Unlock()
-	if err := pairInConfig(&candidate, id, name, addr); err != nil {
+	livePeers := d.Config().Peers
+	candidate, err := config.Load(d.Home)
+	if err != nil {
+		return err
+	}
+	if err := pairInConfig(candidate, id, name, addr); err != nil {
 		return err
 	}
 	if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
+		d.syncPeersLocked()
 		return err
 	}
 	if err := candidate.Save(d.Home); err != nil {
-		return d.reconcileAfterSaveFailure(err)
+		restoreErr := d.reconcileAfterSaveFailure(err)
+		d.syncPeersLocked()
+		return restoreErr
 	}
+	authorizedIDs := peerIDSet(peerIDs(livePeers), []string{id})
+	_, _, durable := d.folder.PeerACKState()
 	d.mu.Lock()
-	d.cfg = &candidate
+	d.cfg.Peers = peerConfigSubset(candidate.Peers, authorizedIDs, durable)
 	d.mu.Unlock()
 
-	d.Log.Printf("сопряжено устройство %s", identity.Pretty(id))
+	// The durable superset contains every peer authorized for the new config.
 	d.syncPeersLocked()
-	membershipErr := d.reconcilePeerMembershipLocked()
+	d.Log.Printf("сопряжено устройство %s", identity.Pretty(id))
+	membershipErr := d.reconcilePeerMembershipIDsLocked(peerIDs(candidate.Peers))
+	d.syncPeersLocked()
 	d.changed()
 	if membershipErr != nil {
 		return fmt.Errorf("peer was saved but membership reconciliation failed: %w", membershipErr)
@@ -1508,32 +1557,63 @@ func (d *Daemon) Unpair(id string) error {
 	if err != nil {
 		return err
 	}
-	candidate := d.Config()
-	if !candidate.RemovePeer(id) {
-		_, _, durable := d.folder.PeerACKState()
-		if !contains(durable, id) {
-			return errors.New("no such paired device")
-		}
-		if err := d.reconcilePeerMembershipLocked(); err != nil {
-			return err
-		}
-		d.changed()
-		return nil
-	}
-	if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
+	livePeers := d.Config().Peers
+	candidate, err := config.Load(d.Home)
+	if err != nil {
 		return err
 	}
-	if err := candidate.Save(d.Home); err != nil {
-		return d.reconcileAfterSaveFailure(err)
+	if !candidate.RemovePeer(id) {
+		_, _, durable := d.folder.PeerACKState()
+		liveHasID := contains(peerIDs(livePeers), id)
+		if !contains(durable, id) && !d.folder.PeerRemovalPending(id) && !liveHasID {
+			return errors.New("no such paired device")
+		}
+		ids := peerIDs(candidate.Peers)
+		prepareErr := d.folder.PreparePeerMembershipReconciliation(ids)
+		_, _, durable = d.folder.PeerACKState()
+		d.mu.Lock()
+		d.cfg.Peers = peerConfigSubset(candidate.Peers, peerIDs(livePeers), durable)
+		d.mu.Unlock()
+		d.syncPeersLocked()
+		membershipErr := d.reconcilePeerMembershipIDsLocked(ids)
+		_, _, durable = d.folder.PeerACKState()
+		d.mu.Lock()
+		d.cfg.Peers = peerConfigSubset(candidate.Peers, peerIDs(livePeers), durable)
+		d.mu.Unlock()
+		d.syncPeersLocked()
+		d.changed()
+		if membershipErr != nil {
+			return fmt.Errorf("peer removal retry remains fail-closed: %w", errors.Join(prepareErr, membershipErr))
+		}
+		return nil
 	}
+	barrierErr := d.folder.BeginPeerRemoval(id)
+	if barrierErr != nil {
+		// If the barrier cannot be persisted, the folder's sticky failure latch
+		// stops all runners while config removal and exact recovery proceed.
+		d.syncPeersLocked()
+	} else if err := d.peerMembershipSupersetLocked(candidate.Peers); err != nil {
+		cancelErr := d.folder.CancelPeerRemoval(id)
+		restoreErr := d.reconcileAfterSaveFailure(err)
+		d.syncPeersLocked()
+		return errors.Join(err, cancelErr, restoreErr)
+	}
+	if err := candidate.Save(d.Home); err != nil {
+		cancelErr := d.folder.CancelPeerRemoval(id)
+		restoreErr := d.reconcileAfterSaveFailure(err)
+		d.syncPeersLocked()
+		return errors.Join(err, barrierErr, cancelErr, restoreErr)
+	}
+	_, _, durable := d.folder.PeerACKState()
 	d.mu.Lock()
-	d.cfg = &candidate
+	d.cfg.Peers = peerConfigSubset(candidate.Peers, peerIDs(livePeers), durable)
 	d.mu.Unlock()
 
-	// Revoke inbound access and drain outbound runners even if durable GC
-	// membership cannot yet be narrowed; the saved config is authoritative.
+	// Drain revoked runners before exact membership removal.
 	d.syncPeersLocked()
-	membershipErr := d.reconcilePeerMembershipLocked()
+	membershipErr := d.reconcilePeerMembershipIDsLocked(peerIDs(candidate.Peers))
+	// Keep runners aligned even when durable reconciliation must be retried on restart.
+	d.syncPeersLocked()
 	d.changed()
 	if membershipErr != nil {
 		return fmt.Errorf("peer removal was saved but membership reconciliation failed: %w", membershipErr)
@@ -1552,9 +1632,10 @@ func (d *Daemon) Reload() error {
 	if d.reloadLoadedHook != nil {
 		d.reloadLoadedHook()
 	}
+	var rootErr error
 	if cfg.Folder != d.Config().Folder {
 		d.stopFolder()
-		rootErr := d.folder.SetConfiguredRoot(cfg.Folder)
+		rootErr = d.folder.SetConfiguredRoot(cfg.Folder)
 		if rootErr == nil || d.folder.Blocked() != nil {
 			d.mu.Lock()
 			d.cfg.Folder = cfg.Folder
@@ -1564,20 +1645,31 @@ func (d *Daemon) Reload() error {
 		// оставаться «зомби» без watchLoop. Текстуально другой, но Abs-равный
 		// путь тоже проходит через эту ветку и получает свежий watcher.
 		d.startWatch()
-		if rootErr != nil && d.folder.Blocked() == nil {
-			d.syncPeersLocked()
-			return rootErr
-		}
 	}
-	if err := d.peerMembershipSupersetLocked(cfg.Peers); err != nil {
-		return err
-	}
+	targetPeers := cloneConfig(cfg).Peers
+	targetIDs := peerIDs(targetPeers)
+	supersetErr := d.peerMembershipSupersetLocked(targetPeers)
+	prepareErr := d.folder.PreparePeerMembershipReconciliation(targetIDs)
+	_, _, durable := d.folder.PeerACKState()
+	authorized := peerConfigSubset(targetPeers, targetIDs, durable)
+	applyRelay := rootErr == nil || d.folder.Blocked() != nil
 	d.mu.Lock()
-	d.cfg.Peers = cloneConfig(cfg).Peers
-	relayChanged := d.cfg.Relay != cfg.Relay
-	d.cfg.Relay = cfg.Relay
+	d.cfg.Peers = authorized
+	relayChanged := false
+	if applyRelay {
+		relayChanged = d.cfg.Relay != cfg.Relay
+		d.cfg.Relay = cfg.Relay
+	}
 	d.mu.Unlock()
 
+	// Revoke removed peers and drain their runners before exact durable removal.
+	d.syncPeersLocked()
+	membershipErr := d.reconcilePeerMembershipIDsLocked(targetIDs)
+	_, _, durable = d.folder.PeerACKState()
+	authorized = peerConfigSubset(targetPeers, targetIDs, durable)
+	d.mu.Lock()
+	d.cfg.Peers = authorized
+	d.mu.Unlock()
 	d.syncPeersLocked()
 	if relayChanged {
 		select {
@@ -1585,12 +1677,16 @@ func (d *Daemon) Reload() error {
 		default:
 		}
 	}
-	membershipErr := d.reconcilePeerMembershipLocked()
 	d.changed()
-	if membershipErr != nil {
-		return fmt.Errorf("reloaded config was applied but membership reconciliation failed: %w", membershipErr)
+	reportedRootErr := rootErr
+	if reportedRootErr != nil && d.folder.Blocked() != nil {
+		reportedRootErr = nil
 	}
-	return nil
+	if membershipErr != nil {
+		membershipErr = errors.Join(supersetErr, prepareErr, membershipErr)
+		return errors.Join(reportedRootErr, fmt.Errorf("reloaded config was applied but membership reconciliation failed: %w", membershipErr))
+	}
+	return reportedRootErr
 }
 
 // pairInConfig добавляет или обновляет пира в cfg.
@@ -1691,10 +1787,11 @@ func (d *Daemon) ConfirmFolder(token, action string) error {
 	err := d.folder.Confirm(token, action, d.Config().Folder)
 	confirmed := err == nil
 	if confirmed {
-		err = d.folder.SetPeers(peerIDs(d.Config().Peers))
-		if maintenanceErr := d.maintainHistory(d.ctx, d.folder, false, false); maintenanceErr != nil {
-			code := historyMaintenanceErrorCode(maintenanceErr, d.folder.HistoryStatus())
-			err = errors.Join(err, fmt.Errorf("folder was confirmed but history maintenance failed (%s)", code))
+		if err = d.folder.ReconcilePeerMembership(peerIDs(d.Config().Peers)); err == nil {
+			if maintenanceErr := d.maintainHistory(d.ctx, d.folder, false, false); maintenanceErr != nil {
+				code := historyMaintenanceErrorCode(maintenanceErr, d.folder.HistoryStatus())
+				err = errors.Join(err, fmt.Errorf("folder was confirmed but history maintenance failed (%s)", code))
+			}
 		}
 	}
 	d.startWatch()

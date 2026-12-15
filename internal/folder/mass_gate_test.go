@@ -52,6 +52,13 @@ func massGateDeleteCandidate(baseline []FileInfo, deleteCount int) ([]FileInfo, 
 }
 
 func massGateInboundAssessment(f *Folder, peerID string, generation uint64, baseline, candidate, selected []FileInfo) MassChangeAssessment {
+	_, _, members := f.PeerACKState()
+	if len(members) == 0 {
+		if err := f.SetPeers([]string{peerID}); err != nil {
+			panic(err)
+		}
+		_, generation = f.DurableCursor()
+	}
 	return MassChangeAssessment{
 		Direction:          MassChangeInbound,
 		Source:             MassChangeSourcePeer,
@@ -156,6 +163,9 @@ func TestMassGateDecisionLifecycle(t *testing.T) {
 
 	peer := testMassPeerID()
 	otherPeer := "B" + peer[1:]
+	if err := f.SetPeers([]string{peer, otherPeer}); err != nil {
+		t.Fatal(err)
+	}
 	baseline := massGateBaseline(5)
 	candidate, selected := massGateDeleteCandidate(baseline, 2)
 	_, generation := f.DurableCursor()
@@ -372,7 +382,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	}
 	f = newMassGateTestFolder(t, home)
 	status = f.MassChangeStatus()
-	if status == nil || status.State != "stale" || status.Token != "" {
+	if status == nil || status.State != "interrupted_apply" || status.Token != "" {
 		t.Fatalf("reopened changed interrupted proposal = %+v", status)
 	}
 	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {
@@ -493,7 +503,7 @@ func TestMassGateInterruptedApplyReopen(t *testing.T) {
 	}
 	f = newMassGateTestFolder(t, home)
 	status = f.MassChangeStatus()
-	if status == nil || status.State != "awaiting_decision" || status.Token == "" || status.Token == historyDecisionToken {
+	if status == nil || status.State != "interrupted_apply" || status.Token != "" {
 		t.Fatalf("reopened history wait = %+v", status)
 	}
 	if record, err = f.readMassRecord(); err != nil || record == nil || record.Source != "interrupted_apply" {

@@ -636,10 +636,10 @@ func approveRetiredFixtureDeletion(t *testing.T, f *Folder) {
 		t.Fatalf("retired fixture deletion proposal = %+v", status)
 	}
 	if _, err := f.RequestMassChangeDecision(MassChangeOutbound, "", status.Token, MassChangeApprove); err != nil {
-		t.Fatal(err)
+		t.Fatalf("approve retired fixture: %v", err)
 	}
 	if err := f.RevalidateOutbound(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("revalidate retired fixture: %v", err)
 	}
 }
 

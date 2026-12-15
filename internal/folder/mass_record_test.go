@@ -568,12 +568,18 @@ func TestMassDocumentFaultRecoveryPreservesEvidence(t *testing.T) {
 				prior.Fences = []string{}
 				prior.RemovalIntent = ""
 			}
-			folder := &Folder{
-				statePath:   filepath.Join(dir, "index.json"),
-				massEnabled: true,
-				massRecord:  cloneMassRecord(prior.Active),
-				massWake:    make(chan struct{}, 1),
-			}
+			folder := newMassGateTestFolder(t, dir)
+			t.Cleanup(func() { _ = folder.Close() })
+			epoch := folder.store.state.Control.PeerSetEpoch
+			prior.MembershipEpoch = &epoch
+			prior.Active.StoreID = folder.store.state.StoreID
+			prior.Active.Binding = folder.binding
+			prior.Active.ConfirmedGeneration = folder.confirmedGeneration
+			prior.Active.BaselineGeneration = folder.durableGeneration
+			folder.mu.Lock()
+			folder.massRecord = cloneMassRecord(prior.Active)
+			folder.massDoc = cloneMassDocument(prior)
+			folder.mu.Unlock()
 			if err := folder.writeMassDocument(prior); err != nil {
 				t.Fatal(err)
 			}

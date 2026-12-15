@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -192,6 +193,7 @@ type massEvidence struct {
 	peerName            string
 	remoteEpoch         string
 	remoteCursor        uint64
+	peerSetEpoch        uint64
 	storeID             [16]byte
 	binding             rootBinding
 	confirmedGeneration uint64
@@ -210,9 +212,10 @@ type massRequestMeta struct {
 }
 
 type preparedMassAssessment struct {
-	evidence      massEvidence
-	rootBinding   *rootBinding
-	selectedCount int
+	evidence                massEvidence
+	rootBinding             *rootBinding
+	selectedCount           int
+	completeInboundSnapshot bool
 }
 
 // EnableMassProtection loads the private sidecar under scanMu → saveMu. It is
@@ -235,8 +238,10 @@ func (f *Folder) EnableMassProtection() error {
 		return nil
 	}
 	storeID := [16]byte{}
+	peerSetEpoch := uint64(0)
 	if f.store != nil {
 		storeID = f.store.state.StoreID
+		peerSetEpoch = f.store.state.Control.PeerSetEpoch
 	}
 	binding, confirmed, generation := f.binding, f.confirmedGeneration, f.durableGeneration
 	f.mu.Unlock()
@@ -244,66 +249,120 @@ func (f *Folder) EnableMassProtection() error {
 		return massChangeError(MassChangeCodePersistence)
 	}
 
-	record, err := f.readMassRecord()
+	doc, legacy, err := f.readMassDocument()
 	if err != nil {
 		return massChangeError(MassChangeCodePersistence)
 	}
-	changed := false
-	if record != nil {
+	if doc == nil {
+		doc = emptyMassDocument()
+	}
+	changed := legacy
+	invalidatedRequest := ""
+	if legacy {
+		doc, err = migrateMassDocumentV1(doc, peerSetEpoch)
+		if err != nil {
+			return massChangeError(MassChangeCodePersistence)
+		}
+	}
+	if record := doc.Active; record != nil {
+		original := cloneMassRecord(record)
 		next := cloneMassRecord(record)
-		switch next.Status.State {
-		case "applying":
+		if next.RequestID != "" && next.Status.State != "declined" {
+			invalidatedRequest = next.RequestID
+		}
+		interrupted := next.Source == "interrupted_apply" || next.Status.State == "applying" ||
+			next.Status.State == "interrupted_apply" || next.Status.State == "waiting_for_history"
+		switch {
+		case interrupted:
 			next.Source = "interrupted_apply"
-			next.Status.State = "interrupted_apply"
 			next.Status.Token = ""
 			next.Status.ReasonCode = "interrupted_apply"
 			next.Status.Reason = "An earlier inbound apply was interrupted; the remaining candidate must be reviewed again."
-			next.RequestID = ""
-			next.Decision = "approve"
-			next.Result = ""
-			changed = true
-		case "approval_requested", "approved_waiting_root_confirmation", "waiting_for_history":
-			token, tokenErr := newMassToken()
-			if tokenErr != nil {
-				return massChangeError(MassChangeCodePersistence)
+			if next.Status.State != "declined" {
+				next.Status.State = "interrupted_apply"
+				next.RequestID = ""
+				next.Decision = "approve"
+				next.Result = ""
 			}
-			next.Status.State = "awaiting_decision"
-			next.Status.Token = token
+		case next.Status.State == "approval_requested" || next.Status.State == "approved_waiting_root_confirmation":
+			invalidatedRequest = next.RequestID
+			next.Status.State = "stale"
+			next.Status.Token = ""
+			next.Status.ReasonCode = MassChangeCodeStale
+			next.Status.Reason = "The saved decision request must be revalidated against a fresh complete candidate."
 			next.RequestID, next.Decision, next.Result = "", "", ""
-			if next.Source == "interrupted_apply" {
+		}
+		if doc.MembershipEpoch == nil || *doc.MembershipEpoch != peerSetEpoch {
+			switch {
+			case next.Source == "interrupted_apply":
+				next.Status.Token = ""
 				next.Status.ReasonCode = "interrupted_apply"
 				next.Status.Reason = "An earlier inbound apply was interrupted; the remaining candidate must be reviewed again."
+				if next.Status.State != "declined" {
+					next.Status.State = "interrupted_apply"
+					next.RequestID, next.Decision, next.Result = "", "approve", ""
+				}
+			case next.Status.State == "declined":
+				next.Status.Token = ""
+				next.Decision = "decline"
+			default:
+				if invalidatedRequest == "" {
+					invalidatedRequest = next.RequestID
+				}
+				next.Status.State = "stale"
+				next.Status.Token = ""
+				next.Status.ReasonCode = MassChangeCodeStale
+				next.Status.Reason = "The saved candidate belongs to an earlier membership epoch. Review a fresh assessment."
+				next.RequestID, next.Decision, next.Result = "", "", ""
 			}
-			changed = true
+			epoch := peerSetEpoch
+			doc.MembershipEpoch = &epoch
 		}
-		if next.Status.State != "interrupted_apply" && next.Source != "root_rebind" &&
-			(next.StoreID != storeID || next.Binding != binding || next.ConfirmedGeneration != confirmed || next.BaselineGeneration != generation) {
+		if next.Source != "interrupted_apply" && next.StoreID != storeID {
 			next.Status.State = "stale"
 			next.Status.Token = ""
 			next.Status.ReasonCode = MassChangeCodeStale
 			next.Status.Reason = "The saved candidate no longer matches the accepted folder state. Review a fresh assessment."
+			if invalidatedRequest == "" {
+				invalidatedRequest = next.RequestID
+			}
 			next.RequestID, next.Decision, next.Result = "", "", ""
-			changed = true
 		} else if next.Source == "root_rebind" &&
-			(next.StoreID != storeID || next.ConfirmedGeneration != confirmed || next.BaselineGeneration != generation) {
+			(next.ConfirmedGeneration != confirmed || next.BaselineGeneration != generation) {
 			next.Status.State = "stale"
 			next.Status.Token = ""
 			next.Status.ReasonCode = MassChangeCodeStale
 			next.Status.Reason = "The saved root candidate no longer matches the accepted folder state. Review a fresh assessment."
+			if invalidatedRequest == "" {
+				invalidatedRequest = next.RequestID
+			}
 			next.RequestID, next.Decision, next.Result = "", "", ""
+		} else if next.Source != "interrupted_apply" && next.Source != "root_rebind" &&
+			(next.Binding != binding || next.ConfirmedGeneration != confirmed || next.BaselineGeneration != generation) {
+			next.Status.State = "stale"
+			next.Status.Token = ""
+			next.Status.ReasonCode = MassChangeCodeStale
+			next.Status.Reason = "The saved candidate no longer matches the accepted folder state. Review a fresh assessment."
+			if invalidatedRequest == "" {
+				invalidatedRequest = next.RequestID
+			}
+			next.RequestID, next.Decision, next.Result = "", "", ""
+		}
+		if !massRecordsEqual(original, next) {
+			doc.Active = next
 			changed = true
 		}
-		if changed {
-			if err := f.writeMassRecord(next); err != nil {
-				return massChangeError(MassChangeCodePersistence)
-			}
-			record = next
+	}
+	if changed {
+		if err := f.writeMassDocumentChecked(doc); err != nil {
+			return massChangeError(MassChangeCodePersistence)
 		}
 	}
 
 	f.mu.Lock()
 	f.massEnabled = true
-	f.massRecord = cloneMassRecord(record)
+	f.massRecord = cloneMassRecord(doc.Active)
+	f.massDoc = cloneMassDocument(doc)
 	f.massFault = false
 	f.massPermit = nil
 	f.massWake = make(chan struct{}, 1)
@@ -311,6 +370,12 @@ func (f *Folder) EnableMassProtection() error {
 	f.massResults = make(map[string]MassChangeDecisionResult)
 	f.massTokens = make(map[[32]byte]massRequestMeta)
 	f.massOrder = nil
+	if invalidatedRequest != "" {
+		f.massResults[invalidatedRequest] = MassChangeDecisionResult{
+			RequestID: invalidatedRequest, State: "stale", ErrorCode: MassChangeCodeStale,
+		}
+		f.massOrder = []string{invalidatedRequest}
+	}
 	f.mu.Unlock()
 	f.notifyMassScheduler()
 	return nil
@@ -368,11 +433,20 @@ func (f *Folder) assessMassChangeLocked(prepared preparedMassAssessment) (MassCh
 		return MassChangeAdmission{}, massChangeError(MassChangeCodePersistence)
 	}
 	storeID := f.store.state.StoreID
+	peerSetEpoch := f.store.state.Control.PeerSetEpoch
+	doc := cloneMassDocument(f.massDoc)
 	binding, blocked := f.binding, f.blocked != nil
 	confirmed, generation := f.confirmedGeneration, f.durableGeneration
 	activePermit := f.massPermit
 	f.mu.Unlock()
 
+	prepared.evidence.peerSetEpoch = peerSetEpoch
+	if prepared.evidence.direction == MassChangeInbound {
+		_, member := f.peerMembershipLocked(prepared.evidence.peerID)
+		if !member || doc != nil && doc.RemovalIntent == prepared.evidence.peerID {
+			return MassChangeAdmission{}, massChangeError(MassChangeCodeStale)
+		}
+	}
 	if prepared.evidence.baselineGeneration != generation {
 		return MassChangeAdmission{}, massChangeError(MassChangeCodeStale)
 	}
@@ -397,6 +471,21 @@ func (f *Folder) assessMassChangeLocked(prepared preparedMassAssessment) (MassCh
 	prepared.evidence.confirmedGeneration = confirmed
 
 	if current == nil {
+		if prepared.evidence.direction == MassChangeInbound && doc != nil &&
+			containsMassFence(doc.Fences, prepared.evidence.peerID) {
+			if !prepared.completeInboundSnapshot {
+				return MassChangeAdmission{}, massChangeError(MassChangeCodeStale)
+			}
+			if prepared.selectedCount == 0 {
+				next := cloneMassDocument(doc)
+				next.Fences = removeMassFence(next.Fences, prepared.evidence.peerID)
+				if err := f.persistMassDocumentLocked(doc, next, true); err != nil {
+					return MassChangeAdmission{}, err
+				}
+				return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
+			}
+			return f.createMassProposalLocked(prepared.evidence, "interrupted_apply", nil)
+		}
 		if !prepared.evidence.counts.exceeded() {
 			return admission(MassChangeAllowed, prepared.evidence.counts, "", nil), nil
 		}
@@ -1086,9 +1175,11 @@ func (f *Folder) completeMassChangeLocked(permit *MassChangePermit, prepared pre
 	f.mu.Lock()
 	active := f.massPermit
 	storeID := [16]byte{}
+	peerSetEpoch := uint64(0)
 	var storeFiles []storeFile
 	if f.store != nil {
 		storeID = f.store.state.StoreID
+		peerSetEpoch = f.store.state.Control.PeerSetEpoch
 		storeFiles = f.store.state.Files
 	}
 	ignore := append([]string(nil), f.ignore...)
@@ -1098,10 +1189,14 @@ func (f *Folder) completeMassChangeLocked(permit *MassChangePermit, prepared pre
 	if active == nil || active.nonce != permit.nonce {
 		return massChangeError(MassChangeCodeStale)
 	}
+	if f.store == nil || permit.evidence.peerSetEpoch != peerSetEpoch {
+		return f.invalidateMassPermitLocked(permit, current, MassChangeCodeStale)
+	}
 	if current == nil || current.RequestID != permit.requestID {
 		return f.invalidateMassPermitLocked(permit, current, MassChangeCodeStale)
 	}
 	prepared.evidence.storeID = storeID
+	prepared.evidence.peerSetEpoch = peerSetEpoch
 	if permit.evidence.source == MassChangeSourceRoot {
 		if prepared.rootBinding == nil {
 			return massChangeError(MassChangeCodeStale)
@@ -1275,6 +1370,7 @@ func (f *Folder) newMassPermit(e massEvidence, requestID string, rootConfirmatio
 func samePermitCandidate(a, b massEvidence) bool {
 	return a.direction == b.direction && a.source == b.source && a.peerID == b.peerID &&
 		a.remoteEpoch == b.remoteEpoch && a.remoteCursor == b.remoteCursor &&
+		a.peerSetEpoch == b.peerSetEpoch &&
 		a.candidateDigest == b.candidateDigest && a.selectedDigest == b.selectedDigest &&
 		a.baselineGeneration == b.baselineGeneration && a.baselineDigest == b.baselineDigest &&
 		a.storeID == b.storeID && a.binding == b.binding && a.confirmedGeneration == b.confirmedGeneration
@@ -1319,71 +1415,117 @@ func nonNilStrings(values []string) []string {
 
 func massRecordsEqual(a, b *massRecord) bool { return reflect.DeepEqual(a, b) }
 
-// ensureMassReadyLocked is called with scanMu → saveMu held. Every decision
-// path re-reads the bounded sidecar. Ambiguous writes are reconciled on one call
-// and denied; a subsequent fresh assessment is required before progress.
+// ensureMassReadyLocked is called with scanMu → saveMu held. It verifies the
+// complete durable document, including its membership epoch, barrier and fences.
 func (f *Folder) ensureMassReadyLocked() (*massRecord, error) {
 	f.mu.Lock()
-	enabled, cached, fault := f.massEnabled, cloneMassRecord(f.massRecord), f.massFault
+	enabled := f.massEnabled
+	cached := cloneMassDocument(f.massDoc)
+	fault := f.massFault
+	membershipFault := f.massMembershipFault
+	activePermit := f.massPermit
 	f.mu.Unlock()
 	if !enabled {
 		return nil, massChangeError(MassChangeCodeInvalid)
 	}
-	disk, err := f.readMassRecord()
-	if err != nil {
-		f.mu.Lock()
-		f.massFault = true
-		f.mu.Unlock()
+	if membershipFault {
 		return nil, massChangeError(MassChangeCodePersistence)
 	}
-	if !fault && !massRecordsEqual(cached, disk) {
-		f.mu.Lock()
-		f.massFault = true
-		f.mu.Unlock()
+	if f.store == nil {
+		f.setMassFault()
+		return nil, massChangeError(MassChangeCodePersistence)
+	}
+	peerSetEpoch := f.store.state.Control.PeerSetEpoch
+	disk, legacy, err := f.readMassDocument()
+	if err != nil {
+		f.setMassFault()
+		return nil, massChangeError(MassChangeCodePersistence)
+	}
+	if disk == nil {
+		disk = emptyMassDocument()
+	}
+	if legacy {
+		disk, err = migrateMassDocumentV1(disk, peerSetEpoch)
+		if err != nil {
+			f.setMassFault()
+			return nil, massChangeError(MassChangeCodePersistence)
+		}
+	}
+	if !fault && (cached == nil || !reflect.DeepEqual(cached, disk)) {
+		f.setMassFault()
 		return nil, massChangeError(MassChangeCodePersistence)
 	}
 	if fault {
-		var target *massRecord
-		switch {
-		case disk != nil && cached != nil && massRecordsEqual(cached, disk):
-			target = cached
-		case disk != nil:
-			target, err = recoverUntrustedMassRecord(disk)
-			if err != nil {
-				return nil, massChangeError(MassChangeCodePersistence)
-			}
-		case cached != nil:
-			target = cached
-		}
-		if target != nil {
-			err = f.writeMassRecord(target)
-		} else {
-			err = f.syncMassRecordDir()
-		}
-		if err != nil {
+		if cached == nil || !reflect.DeepEqual(cached, disk) {
 			return nil, massChangeError(MassChangeCodePersistence)
 		}
-		targetRequestID := ""
-		if target != nil {
-			targetRequestID = target.RequestID
-		}
-		cachedRequestID := ""
-		if cached != nil {
-			cachedRequestID = cached.RequestID
+		if err := f.syncMassRecordDir(); err != nil {
+			return nil, massChangeError(MassChangeCodePersistence)
 		}
 		f.mu.Lock()
-		if cachedRequestID != "" && cachedRequestID != targetRequestID {
-			f.setMassRequestResultLocked(cachedRequestID, "stale", MassChangeCodeStale)
-		}
-		if disk != nil && disk.RequestID != "" && disk.RequestID != targetRequestID && disk.RequestID != cachedRequestID {
-			f.setMassRequestResultLocked(disk.RequestID, "stale", MassChangeCodeStale)
-		}
-		f.massRecord = cloneMassRecord(target)
 		f.massFault = false
 		f.mu.Unlock()
+		f.notifyMassScheduler()
 		return nil, massChangeError(MassChangeCodePersistence)
 	}
-	return cached, nil
+	if legacy {
+		f.setMassFault()
+		return nil, massChangeError(MassChangeCodePersistence)
+	}
+
+	next := cloneMassDocument(disk)
+	changed := false
+	var invalidatedRequest string
+	if next.Active != nil {
+		original := cloneMassRecord(next.Active)
+		epochChanged := next.MembershipEpoch == nil || *next.MembershipEpoch != peerSetEpoch
+		record := cloneMassRecord(next.Active)
+		if epochChanged || record.Status.State == "applying" && activePermit == nil {
+			record = normalizeMassRecordForMembership(record, epochChanged)
+		}
+		if epochChanged {
+			epoch := peerSetEpoch
+			next.MembershipEpoch = &epoch
+			changed = true
+		}
+		permitMatches := activePermit != nil && permitMatchesRecord(activePermit, record)
+		if record.StoreID != f.store.state.StoreID || !permitMatches && (record.Source == "root_rebind" &&
+			(record.ConfirmedGeneration != f.confirmedGeneration || record.BaselineGeneration != f.durableGeneration) ||
+			record.Source != "interrupted_apply" && record.Source != "root_rebind" &&
+				(record.Binding != f.binding || record.ConfirmedGeneration != f.confirmedGeneration ||
+					record.BaselineGeneration != f.durableGeneration)) {
+			if record.Status.State != "interrupted_apply" && record.Status.State != "declined" {
+				record.Status.State = "stale"
+				record.Status.Token = ""
+				record.Status.ReasonCode = MassChangeCodeStale
+				record.Status.Reason = "The saved candidate no longer matches the accepted folder state. Review a fresh assessment."
+				record.RequestID, record.Decision, record.Result = "", "", ""
+			}
+		}
+		if !massRecordsEqual(original, record) {
+			if invalidatedRequest == "" && original.RequestID != "" &&
+				(original.RequestID != record.RequestID || record.Status.State == "stale" ||
+					record.Status.State == "interrupted_apply") {
+				invalidatedRequest = original.RequestID
+			}
+			next.Active = record
+			changed = true
+		}
+	}
+	if changed {
+		if err := f.persistMassDocumentLocked(disk, next, true); err != nil {
+			return nil, err
+		}
+		if invalidatedRequest != "" {
+			f.mu.Lock()
+			f.setMassRequestResultLocked(invalidatedRequest, "stale", MassChangeCodeStale)
+			f.mu.Unlock()
+		}
+	}
+	f.mu.Lock()
+	current := cloneMassRecord(f.massRecord)
+	f.mu.Unlock()
+	return current, nil
 }
 
 func recoverUntrustedMassRecord(record *massRecord) (*massRecord, error) {
@@ -1414,42 +1556,56 @@ func recoverUntrustedMassRecord(record *massRecord) (*massRecord, error) {
 
 func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 	f.mu.Lock()
+	cached := cloneMassDocument(f.massDoc)
 	old := cloneMassRecord(f.massRecord)
-	// A held outbound candidate must wake for a physical full revalidation
-	// after the inbound owner clears its exclusive sidecar.
 	wakeOutbound := next == nil && old != nil &&
 		old.Status.Direction == string(MassChangeInbound) && f.scanWindow != nil
-	f.massFault = true
 	f.outboundDeadline = time.Time{}
 	f.mu.Unlock()
 
+	epoch := uint64(0)
+	if f.store != nil {
+		epoch = f.store.state.Control.PeerSetEpoch
+	} else if next != nil {
+		f.setMassFault()
+		return massChangeError(MassChangeCodePersistence)
+	}
 	prior, legacy, err := f.readMassDocument()
 	if err == nil {
 		if prior == nil {
 			prior = emptyMassDocument()
 		} else if legacy {
-			prior, err = migrateMassDocumentV1(prior, 0)
+			if f.store == nil {
+				err = errors.New("cannot migrate mass-change document without durable membership state")
+			} else {
+				prior, err = migrateMassDocumentV1(prior, epoch)
+			}
 		}
+	}
+	if err == nil && (cached == nil || !reflect.DeepEqual(cached, prior)) {
+		err = errors.New("complete mass-change document differs from in-memory snapshot")
 	}
 	if err == nil && !massRecordsEqual(prior.Active, old) {
-		err = fmt.Errorf("active mass-change record differs from in-memory gate")
-	}
-	if err == nil {
-		err = f.writeMassDocumentChecked(massDocumentWithActiveRecord(prior, next))
+		err = errors.New("active mass-change record differs from in-memory gate")
 	}
 	if err != nil {
-		// The transaction-local prior document includes its epoch, removal
-		// barrier, and all fences. Keep the fault latch set even if rollback
-		// succeeds; a fresh serialized assessment must reconcile it.
-		if isMassDocumentUncertainWrite(err) {
-			_ = f.writeMassDocumentChecked(prior)
-		}
-		f.mu.Lock()
-		f.massRecord = old
-		f.massFault = true
-		f.mu.Unlock()
+		f.setMassFault()
+		return errors.Join(massChangeError(MassChangeCodePersistence), err)
+	}
+
+	nextDoc := massDocumentWithActiveRecord(prior, next, epoch)
+	if next != nil && next.Status.Direction == string(MassChangeInbound) &&
+		next.Source == "interrupted_apply" {
+		nextDoc.Fences = removeMassFence(nextDoc.Fences, next.Status.PeerID)
+	}
+	if next != nil && next.Status.Direction == string(MassChangeInbound) &&
+		nextDoc.RemovalIntent == next.Status.PeerID {
+		f.setMassFault()
+		return massChangeError(MassChangeCodeStale)
+	}
+	if err := f.persistMassDocumentLocked(prior, nextDoc, true); err != nil {
 		f.notifyMassScheduler()
-		return massChangeError(MassChangeCodePersistence)
+		return err
 	}
 
 	wakeDeadline := time.Time{}
@@ -1457,8 +1613,6 @@ func (f *Folder) persistMassRecordLocked(next *massRecord) error {
 		wakeDeadline = time.Now()
 	}
 	f.mu.Lock()
-	f.massRecord = cloneMassRecord(next)
-	f.massFault = false
 	f.outboundDeadline = wakeDeadline
 	f.mu.Unlock()
 	f.notifyMassScheduler()

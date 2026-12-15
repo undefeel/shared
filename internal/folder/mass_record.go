@@ -83,7 +83,11 @@ func (f *Folder) readMassRecord() (*massRecord, error) {
 		return nil, err
 	}
 	if legacy {
-		doc, err = migrateMassDocumentV1(doc, 0)
+		epoch := uint64(0)
+		if f.store != nil {
+			epoch = f.store.state.Control.PeerSetEpoch
+		}
+		doc, err = migrateMassDocumentV1(doc, epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -112,12 +116,22 @@ func (f *Folder) writeMassRecord(record *massRecord) error {
 		doc = emptyMassDocument()
 	}
 	if legacy {
-		doc, err = migrateMassDocumentV1(doc, 0)
+		epoch := uint64(0)
+		if f.store != nil {
+			epoch = f.store.state.Control.PeerSetEpoch
+		}
+		doc, err = migrateMassDocumentV1(doc, epoch)
 		if err != nil {
 			return fmt.Errorf("migrate existing mass-change document: %w", err)
 		}
 	}
-	next := massDocumentWithActiveRecord(doc, record)
+	epoch := uint64(0)
+	if f.store != nil {
+		epoch = f.store.state.Control.PeerSetEpoch
+	} else if doc.MembershipEpoch != nil {
+		epoch = *doc.MembershipEpoch
+	}
+	next := massDocumentWithActiveRecord(doc, record, epoch)
 	if err := f.writeMassDocumentChecked(next); err != nil {
 		if isMassDocumentUncertainWrite(err) {
 			_ = f.writeMassDocumentChecked(doc)

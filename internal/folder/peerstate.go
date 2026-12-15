@@ -55,12 +55,9 @@ func (f *Folder) appendControlLocked(c storeControl, kind string) error {
 }
 
 func (f *Folder) SetPeers(ids []string) error {
-	ids = append([]string(nil), ids...)
-	sort.Strings(ids)
-	for i, id := range ids {
-		if id == "" || (i > 0 && ids[i-1] == id) {
-			return ErrPeerState
-		}
+	ids, err := canonicalPeerIDs(ids)
+	if err != nil {
+		return err
 	}
 	f.scanMu.Lock()
 	defer f.scanMu.Unlock()
@@ -69,17 +66,69 @@ func (f *Folder) SetPeers(ids []string) error {
 	if f.store == nil {
 		return ErrPeerState
 	}
-	c := cloneControl(f.store.state.Control)
-	same := len(ids) == len(c.Members)
+	same := peerIDsEqual(ids, f.store.state.Control.Members)
 	if same {
-		for i := range ids {
-			if ids[i] != c.Members[i].ID {
-				same = false
-				break
+		return nil
+	}
+	if f.store.state.Control.PeerSetEpoch == ^uint64(0) {
+		return ErrPeerState
+	}
+
+	f.mu.Lock()
+	enabled := f.massEnabled
+	cached := cloneMassDocument(f.massDoc)
+	f.mu.Unlock()
+	var prior, next *massDocument
+	if enabled {
+		var legacy bool
+		prior, legacy, err = f.readMassDocument()
+		if err != nil {
+			f.setMassFault()
+			return errors.Join(ErrPeerState, massChangeError(MassChangeCodePersistence), err)
+		}
+		if prior == nil {
+			prior = emptyMassDocument()
+		} else if legacy {
+			f.setMassFault()
+			return errors.Join(ErrPeerState, massChangeError(MassChangeCodePersistence), errors.New("legacy mass-change document requires protected startup migration"))
+		}
+		if cached == nil || !reflect.DeepEqual(cached, prior) {
+			f.setMassFault()
+			return errors.Join(ErrPeerState, massChangeError(MassChangeCodePersistence), errors.New("complete mass-change document differs from in-memory snapshot"))
+		}
+		next = cloneMassDocument(prior)
+		if next.Active != nil {
+			next.Active = normalizeMassRecordForMembership(next.Active, true)
+			epoch := f.store.state.Control.PeerSetEpoch + 1
+			next.MembershipEpoch = &epoch
+			if err := f.persistMassDocumentLocked(prior, next, true); err != nil {
+				return errors.Join(ErrPeerState, err)
 			}
 		}
 	}
-	if same {
+	if err := f.setPeersLocked(ids); err != nil {
+		if enabled && next != nil && next.Active != nil {
+			f.mu.Lock()
+			current := cloneMassDocument(f.massDoc)
+			f.mu.Unlock()
+			if restoreErr := f.persistMassDocumentLocked(current, prior, true); restoreErr != nil {
+				f.setMassFault()
+				return errors.Join(err, restoreErr)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// setPeersLocked writes a new durable member set. The caller holds scanMu and
+// saveMu; exact reconciliation stages its sidecar barrier before this append.
+func (f *Folder) setPeersLocked(ids []string) error {
+	if f.store == nil {
+		return ErrPeerState
+	}
+	c := cloneControl(f.store.state.Control)
+	if peerIDsEqual(ids, c.Members) {
 		return nil
 	}
 	if c.PeerSetEpoch == ^uint64(0) {
