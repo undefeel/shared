@@ -78,7 +78,7 @@ func newMassToken() (string, error) {
 // records are made non-actionable in memory; migration is persisted only by an
 // explicit document write or a later state transition.
 func (f *Folder) readMassRecord() (*massRecord, error) {
-	doc, legacy, err := f.readMassDocumentForActive()
+	doc, legacy, err := f.readMassDocument()
 	if err != nil || doc == nil || doc.Active == nil {
 		return nil, err
 	}
@@ -117,33 +117,13 @@ func (f *Folder) writeMassRecord(record *massRecord) error {
 			return fmt.Errorf("migrate existing mass-change document: %w", err)
 		}
 	}
-	before := cloneMassDocument(doc)
-	doc = cloneMassDocument(doc)
-	if record == nil {
-		doc.Active = nil
-		doc.MembershipEpoch = nil
-	} else {
-		next := cloneMassRecord(record)
-		switch {
-		case doc.Active != nil && doc.MembershipEpoch != nil:
-			epoch := *doc.MembershipEpoch
-			doc.MembershipEpoch = &epoch
-		default:
-			epoch, ok := pendingMassDocumentRollback(f.massRecordPath(), record)
-			if !ok {
-				zero := uint64(0)
-				epoch = &zero
-			}
-			doc.MembershipEpoch = epoch
+	next := massDocumentWithActiveRecord(doc, record)
+	if err := f.writeMassDocumentChecked(next); err != nil {
+		if isMassDocumentUncertainWrite(err) {
+			_ = f.writeMassDocumentChecked(doc)
 		}
-		doc.Active = next
-	}
-	err = f.writeMassDocument(doc)
-	if err != nil {
-		rememberMassDocumentRollback(f.massRecordPath(), before)
 		return err
 	}
-	clearMassDocumentRollback(f.massRecordPath())
 	return nil
 }
 

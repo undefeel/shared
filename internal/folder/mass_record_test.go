@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testMassRecord(dir string) *massRecord {
@@ -214,18 +215,18 @@ func TestMassRecordWriteFailureAndUncertainRenameRetry(t *testing.T) {
 		t.Fatalf("post-rename sync error = %v, want %v", err, dirSyncFailure)
 	}
 	got, err = f.readMassRecord()
-	if err != nil || got == nil || got.CandidateDigest != newRecord.CandidateDigest {
-		t.Fatalf("post-rename evidence = %#v, %v; want new record", got, err)
+	if err != nil || got == nil || got.CandidateDigest != oldRecord.CandidateDigest {
+		t.Fatalf("post-rename rollback did not restore prior evidence: got %#v, %v", got, err)
 	}
 
-	// Reconcile the ambiguous result above, then retry with the observed record.
+	// The error still requires a successful serialized retry before continuing.
 	f.persistHooks.syncDir = nil
 	if err := f.writeMassRecord(got); err != nil {
-		t.Fatalf("retry after reconciliation: %v", err)
+		t.Fatalf("retry after rollback: %v", err)
 	}
 	got, err = f.readMassRecord()
-	if err != nil || got == nil || got.CandidateDigest != newRecord.CandidateDigest {
-		t.Fatalf("retried evidence = %#v, %v; want new record", got, err)
+	if err != nil || got == nil || got.CandidateDigest != oldRecord.CandidateDigest {
+		t.Fatalf("retried evidence = %#v, %v; want prior record", got, err)
 	}
 }
 
@@ -241,7 +242,7 @@ func TestMassDocumentRoundTripAndActiveOnlyPreservation(t *testing.T) {
 	*input.MembershipEpoch = 999
 	input.Active.Status.DeleteExamples[0] = "mutated-input.txt"
 	// Document reads are defensive; mutating the input or returned references
-	// must not mutate the cached or durable copy.
+	// must not mutate the returned or durable document.
 	got, legacy, err := f.readMassDocument()
 	if err != nil || legacy || !reflect.DeepEqual(got, want) {
 		t.Fatalf("mutated writer input changed document = %#v, legacy=%v, err=%v", got, legacy, err)
@@ -519,7 +520,6 @@ func TestMassDocumentFaultRecoveryPreservesEvidence(t *testing.T) {
 	if err := f.writeMassDocument(nextDoc); !errors.Is(err, preRenameErr) {
 		t.Fatalf("pre-rename write error = %v, want %v", err, preRenameErr)
 	}
-	forgetMassDocumentCache(f.massRecordPath())
 	reopened := &Folder{statePath: f.statePath}
 	got, legacy, err := reopened.readMassDocument()
 	if err != nil || legacy || !reflect.DeepEqual(got, oldDoc) {
@@ -532,30 +532,213 @@ func TestMassDocumentFaultRecoveryPreservesEvidence(t *testing.T) {
 
 	f.persistHooks.syncFile = nil
 	postRenameErr := errors.New("injected directory sync failure")
-	f.persistHooks.syncDir = func(*os.File) error { return postRenameErr }
+	postRenameSyncs := 0
+	f.persistHooks.syncDir = func(d *os.File) error {
+		postRenameSyncs++
+		if postRenameSyncs == 1 {
+			return postRenameErr
+		}
+		return syncDir(d)
+	}
 	if err := f.writeMassDocument(nextDoc); !errors.Is(err, postRenameErr) {
 		t.Fatalf("post-rename write error = %v, want %v", err, postRenameErr)
 	}
-	forgetMassDocumentCache(f.massRecordPath())
+	if postRenameSyncs != 2 {
+		t.Fatalf("post-rename sync attempts = %d, want initial write plus rollback", postRenameSyncs)
+	}
 	reopened = &Folder{statePath: f.statePath}
 	got, legacy, err = reopened.readMassDocument()
-	if err != nil || legacy || !reflect.DeepEqual(got, nextDoc) {
-		t.Fatalf("post-rename restart evidence = %#v, legacy=%v, err=%v", got, legacy, err)
+	if err != nil || legacy || !reflect.DeepEqual(got, oldDoc) {
+		t.Fatalf("post-rename restart did not restore prior evidence: %#v, legacy=%v, err=%v", got, legacy, err)
+	}
+	gotBytes, err = os.ReadFile(f.massRecordPath())
+	if err != nil || !bytes.Equal(gotBytes, oldBytes) {
+		t.Fatalf("post-rename rollback changed persisted bytes: err=%v", err)
 	}
 
-	oldActive := cloneMassRecord(nextDoc.Active)
-	if err := f.writeMassRecord(nil); !errors.Is(err, postRenameErr) {
-		t.Fatalf("active clear sync error = %v, want %v", err, postRenameErr)
+	for _, withFences := range []bool{false, true} {
+		name := "without dormant fences"
+		if withFences {
+			name = "with dormant fences"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			prior := testMassDocument(dir)
+			if !withFences {
+				prior.Fences = []string{}
+				prior.RemovalIntent = ""
+			}
+			folder := &Folder{
+				statePath:   filepath.Join(dir, "index.json"),
+				massEnabled: true,
+				massRecord:  cloneMassRecord(prior.Active),
+				massWake:    make(chan struct{}, 1),
+			}
+			if err := folder.writeMassDocument(prior); err != nil {
+				t.Fatal(err)
+			}
+			dirSyncs := 0
+			folder.persistHooks.syncDir = func(d *os.File) error {
+				dirSyncs++
+				if dirSyncs == 1 {
+					return postRenameErr
+				}
+				return syncDir(d)
+			}
+
+			folder.scanMu.Lock()
+			folder.saveMu.Lock()
+			err := folder.persistMassRecordLocked(nil)
+			folder.saveMu.Unlock()
+			folder.scanMu.Unlock()
+			requireMassChangeCode(t, err, MassChangeCodePersistence)
+			if dirSyncs != 2 {
+				t.Fatalf("directory sync attempts = %d, want failed publication and durable rollback", dirSyncs)
+			}
+			folder.mu.Lock()
+			faulted := folder.massFault
+			folder.mu.Unlock()
+			if !faulted {
+				t.Fatal("ambiguous clear did not retain the persistence fault latch")
+			}
+
+			reopened := &Folder{statePath: folder.statePath}
+			got, legacy, err := reopened.readMassDocument()
+			if err != nil || legacy || !reflect.DeepEqual(got, prior) {
+				t.Fatalf("transaction rollback = %#v, legacy=%v, err=%v; want %#v", got, legacy, err, prior)
+			}
+
+			folder.scanMu.Lock()
+			folder.saveMu.Lock()
+			_, err = folder.ensureMassReadyLocked()
+			folder.saveMu.Unlock()
+			folder.scanMu.Unlock()
+			requireMassChangeCode(t, err, MassChangeCodePersistence)
+			folder.scanMu.Lock()
+			folder.saveMu.Lock()
+			reconciled, err := folder.ensureMassReadyLocked()
+			folder.saveMu.Unlock()
+			folder.scanMu.Unlock()
+			if err != nil || !massRecordsEqual(reconciled, prior.Active) {
+				t.Fatalf("post-ambiguity reconciliation = %#v, %v", reconciled, err)
+			}
+		})
 	}
-	f.persistHooks.syncDir = nil
-	if err := f.writeMassRecord(oldActive); err != nil {
-		t.Fatalf("restore prior active evidence after ambiguous clear: %v", err)
+}
+
+func TestMassDocumentReadsActualBytesAfterRestoredMtime(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		name := "valid same-size edit"
+		if corrupt {
+			name = "corrupt same-size edit"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			f := &Folder{
+				statePath:   filepath.Join(dir, "index.json"),
+				massEnabled: true,
+				massWake:    make(chan struct{}, 1),
+			}
+			prior := testMassDocument(dir)
+			f.massRecord = cloneMassRecord(prior.Active)
+			if err := f.writeMassDocument(prior); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.readMassDocument(); err != nil {
+				t.Fatalf("warm read: %v", err)
+			}
+			oldInfo, err := os.Stat(f.massRecordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(f.massRecordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := append([]byte(nil), before...)
+			if corrupt {
+				after[0] = '!'
+			} else {
+				after = bytes.Replace(after, []byte("This candidate"), []byte("That candidate"), 1)
+				if bytes.Equal(after, before) || len(after) != len(before) {
+					t.Fatal("could not construct a valid same-size edit")
+				}
+			}
+			rewriteMassDocumentInPlace(t, f.massRecordPath(), after, oldInfo.ModTime())
+			freshInfo, err := os.Stat(f.massRecordPath())
+			if err != nil || !os.SameFile(oldInfo, freshInfo) || oldInfo.Size() != freshInfo.Size() ||
+				!oldInfo.ModTime().Equal(freshInfo.ModTime()) {
+				t.Fatalf("test edit did not preserve file identity, size, and mtime: %v", err)
+			}
+
+			got, legacy, readErr := f.readMassDocument()
+			if corrupt {
+				if readErr == nil || got != nil {
+					t.Fatalf("corrupt bytes read as %#v, legacy=%v, err=%v", got, legacy, readErr)
+				}
+			} else if readErr != nil || legacy || got.Active.Status.Reason != "That candidate exceeds the threshold." {
+				t.Fatalf("same-size edit was not read: %#v, legacy=%v, err=%v", got, legacy, readErr)
+			}
+
+			assertDecisionRejectsDiskState := func(candidate *Folder) {
+				candidate.scanMu.Lock()
+				candidate.saveMu.Lock()
+				_, err := candidate.ensureMassReadyLocked()
+				candidate.saveMu.Unlock()
+				candidate.scanMu.Unlock()
+				requireMassChangeCode(t, err, MassChangeCodePersistence)
+			}
+			assertDecisionRejectsDiskState(f)
+			fresh := &Folder{
+				statePath:   filepath.Join(dir, "index.json"),
+				massEnabled: true,
+				massRecord:  cloneMassRecord(prior.Active),
+			}
+			if corrupt {
+				if _, _, err := fresh.readMassDocument(); err == nil {
+					t.Fatal("fresh folder accepted corrupt same-size bytes")
+				}
+				if err := fresh.writeMassRecord(nil); err == nil {
+					t.Fatal("write replaced corrupt evidence")
+				}
+				persisted, err := os.ReadFile(fresh.massRecordPath())
+				if err != nil || !bytes.Equal(persisted, after) {
+					t.Fatalf("corrupt evidence changed after rejected write: %v", err)
+				}
+			} else {
+				loaded, legacy, err := fresh.readMassDocument()
+				if err != nil || legacy || loaded.Active.Status.Reason != "That candidate exceeds the threshold." {
+					t.Fatalf("fresh folder missed same-size edit: %#v, legacy=%v, err=%v", loaded, legacy, err)
+				}
+			}
+			assertDecisionRejectsDiskState(fresh)
+		})
 	}
-	forgetMassDocumentCache(f.massRecordPath())
-	reopened = &Folder{statePath: f.statePath}
-	got, legacy, err = reopened.readMassDocument()
-	if err != nil || legacy || !reflect.DeepEqual(got, nextDoc) {
-		t.Fatalf("active rollback did not restore full document: %#v, legacy=%v, err=%v", got, legacy, err)
+}
+
+func rewriteMassDocumentInPlace(t *testing.T, path string, data []byte, mtime time.Time) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := file.WriteAt(data, 0)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
 	}
 }
 

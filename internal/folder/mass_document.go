@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -98,90 +97,60 @@ func (doc *massDocument) validate() error {
 // the document must serialize with saveMu (and follow scanMu → saveMu when
 // participating in gate transitions).
 func (f *Folder) readMassDocument() (*massDocument, bool, error) {
-	return f.readMassDocumentWithCopy(true)
-}
-
-// readMassDocumentForActive exposes only an immutable cached document to the
-// active-only wrapper, which clones the active record without copying fences.
-func (f *Folder) readMassDocumentForActive() (*massDocument, bool, error) {
-	return f.readMassDocumentWithCopy(false)
-}
-
-func (f *Folder) readMassDocumentWithCopy(copyResult bool) (*massDocument, bool, error) {
 	if f == nil || f.statePath == "" {
 		return nil, false, errors.New("mass-change state path is empty")
 	}
 	path := f.massRecordPath()
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		forgetMassDocumentCache(path)
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("stat mass-change document: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		forgetMassDocumentCache(path)
 		return nil, false, errors.New("mass-change document is not a regular file")
 	}
 	if info.Size() > massRecordMaxBytes {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("%w: encoded document exceeds %d bytes", ErrMassDocumentCapacity, massRecordMaxBytes)
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("open mass-change document: %w", err)
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("stat opened mass-change document: %w", err)
 	}
-	if !opened.Mode().IsRegular() || !sameMassDocumentFile(info, opened) {
-		forgetMassDocumentCache(path)
+	if !opened.Mode().IsRegular() || !sameMassDocumentSnapshot(info, opened) {
 		return nil, false, errors.New("mass-change document changed or is not a regular file")
-	}
-	if doc, legacy, ok := cachedMassDocument(path, opened, copyResult); ok {
-		return doc, legacy, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(file, massRecordMaxBytes+1))
 	if err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("read mass-change document: %w", err)
 	}
 	if len(data) > massRecordMaxBytes {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("%w: encoded document exceeds %d bytes", ErrMassDocumentCapacity, massRecordMaxBytes)
 	}
 	afterRead, err := file.Stat()
 	if err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("restat mass-change document: %w", err)
 	}
-	if !sameMassDocumentFile(opened, afterRead) {
-		forgetMassDocumentCache(path)
+	if !sameMassDocumentSnapshot(opened, afterRead) {
 		return nil, false, errors.New("mass-change document changed while being read")
 	}
 	doc, legacy, err := decodeMassDocument(data)
 	if err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("decode mass-change document: %w", err)
 	}
 	if legacy {
 		if err := doc.Active.validate(); err != nil {
-			forgetMassDocumentCache(path)
 			return nil, false, fmt.Errorf("validate legacy mass-change record: %w", err)
 		}
 	} else if err := doc.validate(); err != nil {
-		forgetMassDocumentCache(path)
 		return nil, false, fmt.Errorf("validate mass-change document: %w", err)
-	}
-	cacheMassDocument(path, afterRead, doc, legacy)
-	if copyResult {
-		doc = cloneMassDocument(doc)
 	}
 	return doc, legacy, nil
 }
@@ -192,8 +161,32 @@ func (f *Folder) writeMassDocument(doc *massDocument) error {
 	if f == nil || f.statePath == "" {
 		return errors.New("mass-change state path is empty")
 	}
-	if _, _, err := f.readMassDocument(); err != nil {
+	prior, legacy, err := f.readMassDocument()
+	if err != nil {
 		return fmt.Errorf("existing mass-change document is invalid: %w", err)
+	}
+	if prior == nil {
+		prior = emptyMassDocument()
+	} else if legacy {
+		prior, err = migrateMassDocumentV1(prior, 0)
+		if err != nil {
+			return fmt.Errorf("migrate existing mass-change document: %w", err)
+		}
+	}
+	if err := f.writeMassDocumentChecked(doc); err != nil {
+		if isMassDocumentUncertainWrite(err) {
+			_ = f.writeMassDocumentChecked(prior)
+		}
+		return err
+	}
+	return nil
+}
+
+// writeMassDocumentChecked publishes a document already based on a successful
+// strict read. It takes no Folder locks or additional disk reads.
+func (f *Folder) writeMassDocumentChecked(doc *massDocument) error {
+	if f == nil || f.statePath == "" {
+		return errors.New("mass-change state path is empty")
 	}
 	if massDocumentStringBytes(doc) > massRecordMaxBytes {
 		return fmt.Errorf("%w: document string data exceeds %d bytes", ErrMassDocumentCapacity, massRecordMaxBytes)
@@ -203,12 +196,11 @@ func (f *Folder) writeMassDocument(doc *massDocument) error {
 	}
 	path := f.massRecordPath()
 	if massDocumentEmpty(doc) {
-		forgetMassDocumentCache(path)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove mass-change document: %w", err)
 		}
 		if err := f.syncMassRecordDir(); err != nil {
-			return fmt.Errorf("mass-change clear durability is uncertain: %w", err)
+			return &massDocumentUncertainWrite{err: fmt.Errorf("mass-change clear durability is uncertain: %w", err)}
 		}
 		return nil
 	}
@@ -253,15 +245,11 @@ func (f *Folder) writeMassDocument(doc *massDocument) error {
 	if rename == nil {
 		rename = os.Rename
 	}
-	forgetMassDocumentCache(path)
 	if err := rename(tmpName, path); err != nil {
 		return fmt.Errorf("replace mass-change document: %w", err)
 	}
 	if err := f.syncMassRecordDir(); err != nil {
-		return fmt.Errorf("mass-change rename completed but directory durability is uncertain: %w", err)
-	}
-	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-		cacheMassDocument(path, info, doc, false)
+		return &massDocumentUncertainWrite{err: fmt.Errorf("mass-change rename completed but directory durability is uncertain: %w", err)}
 	}
 	return nil
 }
@@ -317,6 +305,24 @@ func massDocumentStringBytes(doc *massDocument) int {
 		}
 	}
 	return total
+}
+
+func massDocumentWithActiveRecord(doc *massDocument, record *massRecord) *massDocument {
+	if doc == nil {
+		doc = emptyMassDocument()
+	}
+	next := cloneMassDocument(doc)
+	if record == nil {
+		next.Active = nil
+		next.MembershipEpoch = nil
+		return next
+	}
+	next.Active = cloneMassRecord(record)
+	if next.MembershipEpoch == nil {
+		epoch := uint64(0)
+		next.MembershipEpoch = &epoch
+	}
+	return next
 }
 
 func massDocumentEmpty(doc *massDocument) bool {
@@ -474,92 +480,26 @@ func migrateMassDocumentV1(legacy *massDocument, membershipEpoch uint64) (*massD
 	return next, next.validate()
 }
 
-type cachedMassDocumentEntry struct {
-	info   os.FileInfo
-	doc    *massDocument
-	legacy bool
+type massDocumentUncertainWrite struct {
+	err error
 }
 
-var massDocumentCache = struct {
-	sync.Mutex
-	entries map[string]cachedMassDocumentEntry
-}{entries: make(map[string]cachedMassDocumentEntry)}
-
-var massDocumentRollbackCache = struct {
-	sync.Mutex
-	entries map[string]*massDocument
-}{entries: make(map[string]*massDocument)}
-
-func cachedMassDocument(path string, info os.FileInfo, copyResult bool) (*massDocument, bool, bool) {
-	massDocumentCache.Lock()
-	defer massDocumentCache.Unlock()
-	entry, ok := massDocumentCache.entries[path]
-	if !ok || !sameMassDocumentFile(entry.info, info) {
-		delete(massDocumentCache.entries, path)
-		return nil, false, false
-	}
-	if copyResult {
-		return cloneMassDocument(entry.doc), entry.legacy, true
-	}
-	return entry.doc, entry.legacy, true
+func (e *massDocumentUncertainWrite) Error() string {
+	return e.err.Error()
 }
 
-func cacheMassDocument(path string, info os.FileInfo, doc *massDocument, legacy bool) {
-	massDocumentCache.Lock()
-	if len(massDocumentCache.entries) >= 128 {
-		for key := range massDocumentCache.entries {
-			delete(massDocumentCache.entries, key)
-			break
-		}
-	}
-	massDocumentCache.entries[path] = cachedMassDocumentEntry{info: info, doc: cloneMassDocument(doc), legacy: legacy}
-	massDocumentCache.Unlock()
+func (e *massDocumentUncertainWrite) Unwrap() error {
+	return e.err
 }
 
-func forgetMassDocumentCache(path string) {
-	massDocumentCache.Lock()
-	delete(massDocumentCache.entries, path)
-	massDocumentCache.Unlock()
+func isMassDocumentUncertainWrite(err error) bool {
+	var uncertain *massDocumentUncertainWrite
+	return errors.As(err, &uncertain)
 }
 
-func sameMassDocumentFile(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
-}
-
-func rememberMassDocumentRollback(path string, doc *massDocument) {
-	massDocumentRollbackCache.Lock()
-	if doc == nil {
-		delete(massDocumentRollbackCache.entries, path)
-	} else {
-		if len(massDocumentRollbackCache.entries) >= 128 {
-			for key := range massDocumentRollbackCache.entries {
-				delete(massDocumentRollbackCache.entries, key)
-				break
-			}
-		}
-		massDocumentRollbackCache.entries[path] = cloneMassDocument(doc)
-	}
-	massDocumentRollbackCache.Unlock()
-}
-
-func pendingMassDocumentRollback(path string, record *massRecord) (*uint64, bool) {
-	if record == nil {
-		return nil, false
-	}
-	massDocumentRollbackCache.Lock()
-	defer massDocumentRollbackCache.Unlock()
-	prior := massDocumentRollbackCache.entries[path]
-	if prior == nil || prior.Active == nil || prior.MembershipEpoch == nil || !massRecordsEqual(prior.Active, record) {
-		return nil, false
-	}
-	epoch := *prior.MembershipEpoch
-	return &epoch, true
-}
-
-func clearMassDocumentRollback(path string) {
-	massDocumentRollbackCache.Lock()
-	delete(massDocumentRollbackCache.entries, path)
-	massDocumentRollbackCache.Unlock()
+func sameMassDocumentSnapshot(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() &&
+		a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
 }
 
 func isJSONNull(raw json.RawMessage) bool {
