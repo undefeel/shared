@@ -2,6 +2,7 @@ package folder
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"golang.org/x/sys/unix"
 	"io"
@@ -185,6 +186,68 @@ func TestWriteAccountingCloneFallbackAndCloneSuccess(t *testing.T) {
 	}
 	if got := after.CoWCloneBytes - before.CoWCloneBytes; got != 3 {
 		t.Fatalf("injected cloneAt CoW bytes=%d, want 3", got)
+	}
+}
+
+func TestPersistenceMeasurementProbeKeepsRuntimeAccounting(t *testing.T) {
+	base := t.TempDir()
+	f, err := Open(filepath.Join(base, "root"), filepath.Join(base, "index.json"), "me", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var measurement PersistenceMeasurement
+	f.SetPersistenceProbe(measurement.Probe())
+	before := f.WriteStats()
+	var destination bytes.Buffer
+	if n, err := f.persistHooks.write("intent", "temporary", &destination, []byte("data")); n != 4 || err != nil {
+		t.Fatalf("instrumented write = %d, %v", n, err)
+	}
+	f.persistHooks.phase("tx", "G5")
+	after := f.WriteStats()
+	byKind, groups := measurement.Snapshot()
+	if got := byKind["intent"]; got != 4 || groups != 1 {
+		t.Fatalf("probe snapshot = %v, groups=%d", byKind, groups)
+	}
+	if after.IntentBytes-before.IntentBytes != 4 || after.DurableGroups-before.DurableGroups != 1 {
+		t.Fatalf("runtime accounting was replaced or counted twice: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestWriteAccountingHistoryRestoreCopy(t *testing.T) {
+	base := t.TempDir()
+	f, err := Open(filepath.Join(base, "root"), filepath.Join(base, "index.json"), "me", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	body := []byte("retained history bytes")
+	source, err := os.CreateTemp(t.TempDir(), "history-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if _, err := source.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := os.CreateTemp(t.TempDir(), "history-stage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+
+	before := f.WriteStats()
+	if err := copyHistoryRestoreStage(context.Background(), source, stage, int64(len(body)), f.persistHooks.writeAccounting); err != nil {
+		t.Fatal(err)
+	}
+	after := f.WriteStats()
+	if got := after.HistoryContentBytes - before.HistoryContentBytes; got != uint64(len(body)) {
+		t.Fatalf("history materialization bytes=%d, want %d", got, len(body))
+	}
+	if after.CloneFallbackBytes != before.CloneFallbackBytes || after.FullBodyStagingBytes != before.FullBodyStagingBytes {
+		t.Fatalf("history materialization was double-counted: before=%+v after=%+v", before, after)
 	}
 }
 

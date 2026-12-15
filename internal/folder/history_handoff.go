@@ -270,7 +270,7 @@ func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, be
 	f.historyStages[id] = historyStageRegistration{key: key, binding: binding, settled: make(chan struct{})}
 	f.historyStageMu.Unlock()
 
-	stage, err := cloneHistorySnapshot(src, dir, id.stageLeaf(), before)
+	stage, err := cloneHistorySnapshotWithAccounting(src, dir, id.stageLeaf(), before, f.persistHooks.writeAccounting)
 	if err != nil || stage == nil {
 		if stage != nil {
 			cleanupErr := removeHistoryClone(dir, id.stageLeaf(), stage)

@@ -168,7 +168,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if variant == "snapshot" {
 		outputExec = manifest.Before.Exec
 	}
-	stage, stageLeaf, err := prepareHistoryRestoreStage(ctx, source, parent, parsedID, copyBefore)
+	stage, stageLeaf, err := prepareHistoryRestoreStage(ctx, source, parent, parsedID, copyBefore, f.persistHooks.writeAccounting)
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "restore staging failed", err)
 	}
@@ -467,13 +467,13 @@ func (r historyContextReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-func prepareHistoryRestoreStage(ctx context.Context, source, parent *os.File, id historyID, before FileInfo) (*os.File, string, error) {
+func prepareHistoryRestoreStage(ctx context.Context, source, parent *os.File, id historyID, before FileInfo, accounting *folderWriteAccounting) (*os.File, string, error) {
 	for attempt := 0; attempt < 8; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
 		leaf := tmpPrefix + "history-restore-" + id.String()[:12] + "-" + captureToken()
-		stage, err := cloneHistorySnapshot(source, parent, leaf, before)
+		stage, err := cloneHistorySnapshotWithAccounting(source, parent, leaf, before, accounting)
 		if err == nil && stage != nil {
 			return stage, leaf, nil
 		}
@@ -490,7 +490,7 @@ func prepareHistoryRestoreStage(ctx context.Context, source, parent *os.File, id
 		if err != nil {
 			return nil, "", err
 		}
-		if err = copyHistoryRestoreStage(ctx, source, stage, before.Size); err != nil {
+		if err = copyHistoryRestoreStage(ctx, source, stage, before.Size, accounting); err != nil {
 			_ = removeHistoryClone(parent, leaf, stage)
 			_ = stage.Close()
 			return nil, "", err
@@ -730,11 +730,12 @@ func syncHistoryRestoreParents(f *Folder, parents []historyRestoreParent) error 
 	return nil
 }
 
-func copyHistoryRestoreStage(ctx context.Context, source, stage *os.File, size int64) error {
+func copyHistoryRestoreStage(ctx context.Context, source, stage *os.File, size int64, accounting *folderWriteAccounting) error {
 	if size < 0 {
 		return errors.New("negative restore size")
 	}
 	n, err := io.Copy(stage, historyContextReader{ctx: ctx, reader: io.NewSectionReader(source, 0, size)})
+	accounting.addHistoryContentBytes(n)
 	if err != nil {
 		return err
 	}

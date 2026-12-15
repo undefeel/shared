@@ -61,7 +61,14 @@ var ru = map[string]string{
 
 	// sharedir status.
 	"Folder is blocked": "Папка остановлена",
-	"Confirm with: sharedir folder-confirm --action reset|rebind --token %s": "Подтвердите: sharedir folder-confirm --action reset|rebind --token %s",
+	"Logical write accounting (current Folder/activity lifetime; not physical SSD/NAND writes):": "Логический учёт записей (срок жизни Folder/активности; не запись SSD/NAND):",
+	"Logical write total: %d B": "Логические записи всего: %d Б",
+	"Actual content writes: staging=%d B, clone fallback=%d B, delta patches=%d B, history materialization=%d B":                                                    "Фактические записи содержимого: временные файлы=%d Б, копии fallback=%d Б, патчи delta=%d Б, материализация истории=%d Б",
+	"CoW clone logical bytes (not writes; excluded): %d B":                                                                                                          "Логический размер CoW-клонов (это не запись; не входит в итог): %d Б",
+	"Persistence and activity: index/snapshot=%d B, journal=%d B, intent=%d B, history metadata=%d B, mass decision=%d B, activity=%d B (%d attempts, %d failures)": "Хранение и активность: индекс/снимок=%d Б, журнал=%d Б, намерение=%d Б, метаданные истории=%d Б, решение массового изменения=%d Б, активность=%d Б (попыток: %d, ошибок: %d)",
+	"Received payload: single=%d B, batch=%d B, delta=%d B; estimated network savings=%d B (excluded)":                                                              "Полученная полезная нагрузка: одиночная=%d Б, пачки=%d Б, delta=%d Б; оценка экономии сети=%d Б (не входит в итог)",
+	"Flush calls: fsync=%d, fullsync=%d, barrier fsync=%d, failures=%d; durable groups=%d":                                                                          "Сбросы: fsync=%d, fullsync=%d, barrier fsync=%d, ошибок=%d; долговечных групп=%d",
+	"Confirm with: sharedir folder-confirm --action reset|rebind --token %s":                                                                                        "Подтвердите: sharedir folder-confirm --action reset|rebind --token %s",
 	"Last scan failed (%s): %s":                  "Последний скан не удался (%s): %s — локальные изменения не отправляются",
 	"Sync is paused (sharedir resume)":           "⏸  синхронизация на паузе (sharedir resume)",
 	"Folder: %s (%d files, %.1f MB)":             "Папка: %s (%d файлов, %.1f МБ)",

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -315,10 +316,33 @@ func TestNoOpScanWrites(t *testing.T) {
 	d := perfDaemon(t, t.TempDir(), "source", nil)
 	writeTestFile(t, filepath.Join(d.folder.Root, "file"), []byte("content"), 0600)
 	mustScan(t, d.folder)
-	before := d.folder.PersistenceStats()
-	mustScan(t, d.folder)
-	if after := d.folder.PersistenceStats(); before != after {
-		t.Errorf("no-op Scan wrote/flushed: before=%+v after=%+v", before, after)
+	beforePersistence := d.folder.PersistenceStats()
+	beforeWrites := d.folder.WriteStats()
+	beforeActivity := d.act.WriteStats()
+	handler := d.controlHandler()
+	for range 3 {
+		mustScan(t, d.folder)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/status", nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status code=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var status Status
+		if err := json.NewDecoder(recorder.Body).Decode(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status.WriteAccounting == nil {
+			t.Fatal("status omitted write accounting snapshot")
+		}
+	}
+	if after := d.folder.PersistenceStats(); beforePersistence != after {
+		t.Errorf("no-op scans and status queries wrote/flushed: before=%+v after=%+v", beforePersistence, after)
+	}
+	if after := d.folder.WriteStats(); beforeWrites != after {
+		t.Errorf("no-op scans and status queries changed logical writes: before=%+v after=%+v", beforeWrites, after)
+	}
+	if after := d.act.WriteStats(); beforeActivity != after {
+		t.Errorf("no-op scans and status queries changed activity writes: before=%+v after=%+v", beforeActivity, after)
 	}
 }
 

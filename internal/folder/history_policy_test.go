@@ -2,11 +2,14 @@ package folder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,6 +181,153 @@ func TestHistoryMaintenanceGCFailureBlocksCachedStatus(t *testing.T) {
 	if recovered.Blocked || recovered.Versions != before.Versions || recovered.LogicalBytes != before.LogicalBytes {
 		t.Fatalf("status after successful maintenance retry = %#v", recovered)
 	}
+}
+
+func TestWriteAccountingConcurrentHistoryPublishAndGC(t *testing.T) {
+	fx := newHistoryAPIFixture(t)
+	f := fx.folder
+	setHistoryPolicyVolume(f, 1<<40, 2<<40)
+	now := time.Now()
+	var clock atomic.Int64
+	clock.Store(now.UnixNano())
+	var measurement PersistenceMeasurement
+	probe := measurement.Probe()
+	probe.ClockNow = func() time.Time {
+		return time.Unix(0, clock.Load())
+	}
+	f.SetPersistenceProbe(probe)
+	expired := historyID{88}
+	fx.add(t, expired, "expired/file.txt", "old history", "old history", false, false, "retained", now.Add(-8*24*time.Hour).UnixNano())
+
+	name := "docs/published.txt"
+	path := filepath.Join(f.Root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	current, _, ok := f.Lookup(name)
+	if !ok || current.Deleted {
+		t.Fatalf("published file missing from index: %+v", current)
+	}
+	next := []byte("after publication")
+	digest := sha256.Sum256(next)
+	record := current
+	record.Version = current.Version.Copy()
+	record.Version["accounting-writer"]++
+	record.Size = int64(len(next))
+	record.ModTime = time.Now().Add(time.Second).UnixNano()
+	record.Hash = hex.EncodeToString(digest[:])
+	record.Deleted = false
+	before := f.WriteStats()
+	clock.Store(now.Add(31 * 24 * time.Hour).UnixNano())
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		fetch := func(_ context.Context, _ FileInfo, w io.Writer) error {
+			_, err := w.Write(next)
+			return err
+		}
+		applied, failed := f.ApplyRemoteResults(context.Background(), "accounting-writer", []FileInfo{record}, fetch, nil, nil)
+		if applied != 1 || failed != 0 {
+			results <- errors.New("concurrent history publish did not apply exactly one file")
+			return
+		}
+		results <- nil
+	}()
+	go func() {
+		<-start
+		results <- f.MaintainHistory(context.Background())
+	}()
+
+	snapshotStop, snapshotDone := make(chan struct{}), make(chan struct{})
+	var snapshotFailed atomic.Bool
+	go func() {
+		defer close(snapshotDone)
+		previous := f.WriteStats()
+		for {
+			current := f.WriteStats()
+			if !writeStatsMonotonic(previous, current) {
+				snapshotFailed.Store(true)
+			}
+			previous = current
+			_ = f.HistoryStatus()
+			_, _ = measurement.Snapshot()
+			select {
+			case <-snapshotStop:
+				return
+			default:
+			}
+		}
+	}()
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	close(snapshotStop)
+	<-snapshotDone
+	if snapshotFailed.Load() {
+		t.Fatal("concurrent write snapshots were not monotonic")
+	}
+	after := f.WriteStats()
+	measuredBytes, _ := measurement.Snapshot()
+	if after.HistoryMetadataBytes <= before.HistoryMetadataBytes ||
+		measuredBytes[historyGCCursorPhase] == 0 || measuredBytes[historyDeletePersistPhase] == 0 {
+		t.Fatalf("history GC/delete metadata writes were not counted: before=%+v after=%+v probe=%v", before, after, measuredBytes)
+	}
+	if after.IndexBytes != before.IndexBytes {
+		t.Fatalf("history GC/delete bytes leaked into index accounting: before=%+v after=%+v", before, after)
+	}
+	if after.HistoryContentBytes != before.HistoryContentBytes {
+		t.Fatalf("GC counted deleted history content as writes: before=%+v after=%+v", before, after)
+	}
+	page, err := f.ListHistory(context.Background(), f.HistoryStatus().Generation, "expired/file.txt", "", 50)
+	if err != nil || len(page.Entries) != 0 {
+		t.Fatalf("expired history entry remains after concurrent GC: %#v, %v", page, err)
+	}
+
+	persistenceBefore, writesBefore := f.PersistenceStats(), f.WriteStats()
+	measuredBytes, measuredGroups := measurement.Snapshot()
+	for range 100 {
+		_ = f.WriteStats()
+		_ = f.HistoryStatus()
+		_, _ = measurement.Snapshot()
+	}
+	afterBytes, afterGroups := measurement.Snapshot()
+	if f.PersistenceStats() != persistenceBefore || f.WriteStats() != writesBefore ||
+		measuredGroups != afterGroups || !reflect.DeepEqual(measuredBytes, afterBytes) {
+		t.Fatal("write/history snapshots changed persistence counters")
+	}
+}
+
+func writeStatsMonotonic(before, after WriteStats) bool {
+	return after.IndexBytes >= before.IndexBytes &&
+		after.JournalBytes >= before.JournalBytes &&
+		after.IntentBytes >= before.IntentBytes &&
+		after.HistoryMetadataBytes >= before.HistoryMetadataBytes &&
+		after.HistoryContentBytes >= before.HistoryContentBytes &&
+		after.MassDecisionBytes >= before.MassDecisionBytes &&
+		after.CloneFallbackBytes >= before.CloneFallbackBytes &&
+		after.CoWCloneBytes >= before.CoWCloneBytes &&
+		after.DeltaPatchBytes >= before.DeltaPatchBytes &&
+		after.DeltaPayloadBytes >= before.DeltaPayloadBytes &&
+		after.DeltaNetworkBytesAvoided >= before.DeltaNetworkBytesAvoided &&
+		after.FullBodyStagingBytes >= before.FullBodyStagingBytes &&
+		after.SingleFetchPayloadBytes >= before.SingleFetchPayloadBytes &&
+		after.BatchPayloadBytes >= before.BatchPayloadBytes &&
+		after.DurableGroups >= before.DurableGroups &&
+		after.FsyncAttempts >= before.FsyncAttempts &&
+		after.FullSyncAttempts >= before.FullSyncAttempts &&
+		after.BarrierFsyncAttempts >= before.BarrierFsyncAttempts &&
+		after.FlushFailures >= before.FlushFailures
 }
 
 func TestHistoryPolicyRecoveryAndRebind(t *testing.T) {

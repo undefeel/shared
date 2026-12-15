@@ -65,11 +65,19 @@ func (r *rootFS) cloneFile(src *os.File, name string, size int64) (*os.File, err
 }
 
 func (r *rootFS) cloneFileWithAccounting(src *os.File, name string, size int64, accounting *folderWriteAccounting) (*os.File, error) {
-	return r.cloneFileWithOps(src, name, size, cloneFileOps{
+	ops := defaultCloneFileOps()
+	if r.cloneOpsOverride != nil {
+		ops = *r.cloneOpsOverride
+	}
+	return r.cloneFileWithOps(src, name, size, ops, accounting)
+}
+
+func defaultCloneFileOps() cloneFileOps {
+	return cloneFileOps{
 		cloneAt:       platformCloneAt,
 		clone:         platformClone,
 		openRegularAt: openRegularAt,
-	}, accounting)
+	}
 }
 
 // cloneFileWithOps keeps clone primitives injectable so cleanup and accounting
