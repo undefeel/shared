@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,12 +195,13 @@ func measureWriteWorkload(t *testing.T, name string, f *writeWorkloadFixture, lo
 	if result.groups != result.folderStats.DurableGroups {
 		t.Fatalf("probe/runtime durable group deltas differ: probe=%d runtime=%d", result.groups, result.folderStats.DurableGroups)
 	}
-	p95 := "not_applicable"
+	p95, spread := "not_applicable", "not_applicable"
 	if result.publicationSamples > 0 {
 		p95 = result.publicationP95.String()
+		spread = fmt.Sprintf("%s..%s", publication[0], publication[len(publication)-1])
 	}
-	fmt.Printf("write-workload case=%s elapsed=%s fixture_file_bytes=%d publication_p95=%s publication_samples=%d probe_persistence_bytes_by_kind={%s} runtime_write_delta=%+v activity_write_delta=%+v logical_write_bytes=%d durable_group_delta=%d [logical application writes; not physical SSD/NAND writes]\\n",
-		name, result.elapsed, result.fixtureFileBytes, p95, result.publicationSamples, formatPersistenceBytes(result.bytes),
+	fmt.Printf("write-workload case=%s elapsed=%s fixture_file_bytes=%d publication_p95=%s publication_samples=%d publication_spread=%s probe_persistence_bytes_by_kind={%s} runtime_write_delta=%+v activity_write_delta=%+v logical_write_bytes=%d durable_group_delta=%d [logical application writes; not physical SSD/NAND writes]\\n",
+		name, result.elapsed, result.fixtureFileBytes, p95, result.publicationSamples, spread, formatPersistenceBytes(result.bytes),
 		result.folderStats, result.activityStats, logicalWriteBytes(result.folderStats, result.activityStats), result.groups)
 	return result
 }
@@ -273,12 +277,90 @@ func deterministicWorkloadBody(size int, seed byte) []byte {
 	return body
 }
 
+func activityEventsEqual(left, right []Event) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		a, b := left[i], right[i]
+		if !a.Time.Equal(b.Time) || a.Kind != b.Kind || a.Name != b.Name || a.Peer != b.Peer || a.Size != b.Size {
+			return false
+		}
+	}
+	return true
+}
+
+func runActivityPersistenceTrace(t *testing.T, path string, interval, duration time.Duration, changes map[time.Duration]int64) (ActivityWriteStats, int) {
+	t.Helper()
+	act := loadActivity(path)
+	start := time.Now()
+	flushCalls := 0
+	for elapsed := time.Duration(0); elapsed <= duration; elapsed += 250 * time.Millisecond {
+		if size, ok := changes[elapsed]; ok {
+			act.add(Event{
+				Time: start.Add(elapsed), Kind: "in", Name: fmt.Sprintf("trace-%d", elapsed), Peer: "trace-peer", Size: size,
+			})
+		}
+		if elapsed > 0 && elapsed%interval == 0 {
+			act.flush()
+			flushCalls++
+		}
+	}
+	// Mirrors watchLoop's orderly-shutdown flush after its periodic writer stops.
+	act.flush()
+	flushCalls++
+	persisted := loadActivity(path)
+	wantDays, wantEvents := act.snapshot(1, keepEvents)
+	gotDays, gotEvents := persisted.snapshot(1, keepEvents)
+	if !reflect.DeepEqual(gotDays, wantDays) || !activityEventsEqual(gotEvents, wantEvents) {
+		t.Fatalf("activity trace failed to persist equivalent content: days=%+v/%+v events=%d/%d",
+			gotDays, wantDays, len(gotEvents), len(wantEvents))
+	}
+	return act.WriteStats(), flushCalls
+}
+
 func TestPerfWriteWorkloads(t *testing.T) {
 	if os.Getenv("SHAREDIR_PERF") != "1" {
 		t.Skip("set SHAREDIR_PERF=1")
 	}
-	fmt.Println("write-workload note: the 5s outbound quiet window is outside this direct loopback measurement.")
 	fmt.Println("write-workload note: direct cases run with mass admission disabled; a separate case measures protected publication with complete-snapshot evidence.")
+	t.Run("group_batch_limits", runPerfGroupBatchLimits)
+
+	t.Run("activity_persistence_schedule", func(t *testing.T) {
+		type traceCase struct {
+			name     string
+			duration time.Duration
+			changes  map[time.Duration]int64
+		}
+		cases := []traceCase{
+			{
+				name: "sustained", duration: 5 * time.Minute,
+				changes: make(map[time.Duration]int64, 1200),
+			},
+			{
+				name: "sparse", duration: 182 * time.Second,
+				changes: map[time.Duration]int64{
+					0: 1, 15 * time.Second: 2, 75 * time.Second: 3, 181 * time.Second: 4,
+				},
+			},
+			{name: "idle", duration: 182 * time.Second, changes: map[time.Duration]int64{}},
+		}
+		for i := range 1200 {
+			cases[0].changes[time.Duration(i)*250*time.Millisecond] = 1
+		}
+		for repetition := range 3 {
+			for _, interval := range []time.Duration{2 * time.Second, time.Minute} {
+				for _, trace := range cases {
+					t.Run(fmt.Sprintf("%s_%s_rep%d", trace.name, interval, repetition+1), func(t *testing.T) {
+						stats, flushCalls := runActivityPersistenceTrace(t,
+							filepath.Join(t.TempDir(), "activity.json"), interval, trace.duration, trace.changes)
+						fmt.Printf("activity-workload case=%s interval=%s repetition=%d flush_calls=%d write_stats=%+v logical_activity_bytes=%d\n",
+							trace.name, interval, repetition+1, flushCalls, stats, stats.Bytes)
+					})
+				}
+			}
+		}
+	})
 
 	const samples = 5
 	t.Run("idle_repeated_scan_and_status", func(t *testing.T) {
@@ -563,4 +645,102 @@ func TestPerfWriteWorkloads(t *testing.T) {
 		fmt.Printf("protected-pre-g2 evidence=actual-complete-reset admission=allowed samples=%d start-to-G2-p95=%s G1-to-G2-p95=%s G2-to-G5-p95=%s\n",
 			samples, durationP95(startToG2), durationP95(g1ToG2), durationP95(g2ToG5))
 	})
+}
+
+func runConcurrentApplyBatch(t *testing.T, f *writeWorkloadFixture, round, fileCount, bodySize int, publications *[]time.Duration) {
+	t.Helper()
+	prefix := fmt.Sprintf("group-batch/round-%02d/", round)
+	bodies := make(map[string][]byte, fileCount)
+	for i := range fileCount {
+		body := deterministicWorkloadBody(bodySize, byte((round*fileCount+i)%251))
+		id := uint64(round*fileCount + i)
+		for offset := range 8 {
+			body[offset] = byte(id >> (8 * offset))
+		}
+		name := filepath.Join(prefix, fmt.Sprintf("file-%03d.bin", i))
+		bodies[filepath.ToSlash(name)] = body
+		writeWorkloadFile(t, f.source.folder.Root, name, body)
+	}
+	mustScan(t, f.source.folder)
+
+	snapshot, _ := f.source.folder.Snapshot()
+	records := make([]folder.FileInfo, 0, fileCount)
+	for _, record := range snapshot {
+		if strings.HasPrefix(record.Name, filepath.ToSlash(prefix)) {
+			records = append(records, record)
+		}
+	}
+	if len(records) != fileCount {
+		t.Fatalf("group workload indexed %d files, want %d", len(records), fileCount)
+	}
+
+	start := make(chan struct{})
+	durations := make([]time.Duration, len(records))
+	errs := make(chan error, len(records))
+	var workers sync.WaitGroup
+	fetch := folder.Fetcher(func(_ context.Context, record folder.FileInfo, dst io.Writer) error {
+		body := bodies[record.Name]
+		if body == nil {
+			return fmt.Errorf("missing group workload body for %q", record.Name)
+		}
+		_, err := dst.Write(body)
+		return err
+	})
+	for i, record := range records {
+		workers.Add(1)
+		go func(i int, record folder.FileInfo) {
+			defer workers.Done()
+			<-start
+			began := time.Now()
+			var applyErr error
+			applied, failed := f.receiver.folder.ApplyRemoteResults(
+				f.ctx, f.source.ID.ID, []folder.FileInfo{record}, fetch, nil,
+				func(_ folder.FileInfo, err error) {
+					if applyErr == nil {
+						applyErr = err
+					}
+				},
+			)
+			durations[i] = time.Since(began)
+			if applied != 1 || failed != 0 {
+				errs <- fmt.Errorf("ApplyRemote(%s) applied=%d failed=%d error=%v", record.Name, applied, failed, applyErr)
+			}
+		}(i, record)
+	}
+	close(start)
+	workers.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	*publications = append(*publications, durations...)
+}
+
+func runPerfGroupBatchLimits(t *testing.T) {
+	cases := []struct {
+		name      string
+		fileCount int
+		bodySize  int
+		rounds    int
+	}{
+		{name: "group_delay", fileCount: 8, bodySize: 1 << 10, rounds: 5},
+		{name: "group_count", fileCount: 129, bodySize: 1 << 10, rounds: 3},
+		{name: "group_bytes", fileCount: 5, bodySize: 9 << 20, rounds: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWriteWorkloadFixture(t, nil)
+			result := measureWriteWorkload(t, tc.name, f, int64(tc.rounds*tc.fileCount*tc.bodySize),
+				func(publications *[]time.Duration) {
+					for round := range tc.rounds {
+						runConcurrentApplyBatch(t, f, round, tc.fileCount, tc.bodySize, publications)
+					}
+				},
+				func() { f.verifyTree(t) },
+			)
+			t.Logf("group workload=%s requests_per_round=%d rounds=%d body_bytes_per_request=%d durable_groups=%d fsync=%d fullsync=%d p95=%s samples=%d",
+				tc.name, tc.fileCount, tc.rounds, tc.bodySize, result.groups, result.folderStats.FsyncAttempts,
+				result.folderStats.FullSyncAttempts, result.publicationP95, result.publicationSamples)
+		})
+	}
 }

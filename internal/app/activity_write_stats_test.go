@@ -33,7 +33,9 @@ func TestActivityWriteAccounting(t *testing.T) {
 	if err := os.Mkdir(temp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	act.flush()
+	if act.flush() {
+		t.Fatal("flush reported success for an unwriteable activity path")
+	}
 	failed := act.WriteStats()
 	if failed.WriteAttempts != 1 || failed.WriteFailures != 1 || failed.Bytes != 0 {
 		t.Fatalf("failed dirty flush stats=%+v", failed)
@@ -42,7 +44,9 @@ func TestActivityWriteAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	act.flush()
+	if !act.flush() {
+		t.Fatal("flush did not retry after the temporary path became writable")
+	}
 	written := act.WriteStats()
 	data, err := os.ReadFile(path)
 	if err != nil {
