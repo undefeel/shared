@@ -179,12 +179,21 @@ const (
 // envelope, or an empty deletion vector. Pending approval, stale evidence, and
 // local persistence failures are separate outcomes and must not match.
 func invalidPeerIndex(err error) bool {
-	var invalid *transport.InvalidIndexError
-	if errors.As(err, &invalid) {
+	if errors.Is(err, transport.ErrInvalidIndex) {
 		return true
 	}
 	var gateErr *folder.MassChangeError
 	return errors.As(err, &gateErr) && gateErr.Code == folder.MassChangeCodeInvalid
+}
+
+// markInvalidPeerIndex is the single status transition for both rejection
+// paths. It reports the reason instead of an older retry counter: a stale
+// file-failure count would otherwise hide the index reason in clients.
+func markInvalidPeerIndex(s *PeerStatus) {
+	s.State, s.Syncing, s.Progress = StateRetry, false, nil
+	s.Failed = 0
+	s.ErrorCode, s.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
+	s.ExpectedProtocol, s.ReceivedProtocol = 0, ""
 }
 
 // clearInvalidPeerIndex drops a stale rejected-index reason once a valid

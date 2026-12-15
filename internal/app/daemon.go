@@ -1135,11 +1135,12 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 			if invalidPeerIndex(err) {
 				invalidIndexDelay = nextInvalidPeerIndexWait(invalidIndexDelay)
 				pr.mu.Lock()
-				pr.st.Connected, pr.st.Syncing, pr.st.Progress = false, false, nil
-				pr.st.State = StateRetry
-				pr.st.ErrorCode, pr.st.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
-				pr.st.ExpectedProtocol, pr.st.ReceivedProtocol = 0, ""
+				pr.st.Connected = false
+				markInvalidPeerIndex(&pr.st)
 				pr.mu.Unlock()
+				// The observed cursor came from an earlier snapshot; a rejected
+				// response never justifies polling it again for a heartbeat.
+				refreshBaseline = true
 				d.changed()
 				if !protection {
 					sleepCtx(ctx, invalidIndexDelay)
@@ -1225,10 +1226,10 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				// queued, applied, or acknowledged; only held approval is.
 				if invalidPeerIndex(assessErr) {
 					invalidIndexDelay = nextInvalidPeerIndexWait(invalidIndexDelay)
-					pr.set(func(s *PeerStatus) {
-						s.State, s.Syncing, s.Progress = StateRetry, false, nil
-						s.ErrorCode, s.ErrorMessage = invalidPeerIndexCode, invalidPeerIndexMessage
-					})
+					pr.set(markInvalidPeerIndex)
+					// A held baseline would otherwise poll the cursor the
+					// rejected snapshot left behind and receive a heartbeat.
+					refreshBaseline = true
 					d.changed()
 					switch waitPeerMassOrLAN(ctx, pr, addr == transport.RelayHost, invalidIndexDelay) {
 					case peerPollLAN:

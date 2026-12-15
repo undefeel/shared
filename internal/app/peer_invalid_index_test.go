@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -29,18 +30,37 @@ func TestRunPeerInvalidPeerIndexReportsAndRecovers(t *testing.T) {
 	requireNoError(t, destination.SetPeers([]string{serverID.ID}))
 	requireNoError(t, destination.EnableMassProtection())
 
-	var rejectInvalid atomic.Bool
-	rejectInvalid.Store(true)
+	type indexPoll struct {
+		epoch, since string
+		phase        int32
+	}
+	const (
+		phaseHeld int32 = iota
+		phaseReject
+		phaseCorrected
+	)
+	var phase atomic.Int32
+	var pollsMu sync.Mutex
+	var polls []indexPoll
+	recordPoll := func(epoch, since string, seen int32) {
+		pollsMu.Lock()
+		polls = append(polls, indexPoll{epoch: epoch, since: since, phase: seen})
+		pollsMu.Unlock()
+	}
+	requestLog := func() []indexPoll {
+		pollsMu.Lock()
+		defer pollsMu.Unlock()
+		return append([]indexPoll(nil), polls...)
+	}
 	var bodyRequests, ackRequests, invalidResponses atomic.Int32
 	api := (&transport.Server{
 		Folder: source, State: folderPeerState{source},
 		Allowed: func(peerID string) bool { return peerID == clientID.ID },
 	}).Handler()
 	invalidEpoch := strings.Repeat("a", 32)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/index" && r.URL.Query().Get("epoch") == "" && rejectInvalid.Load() {
-			invalidResponses.Add(1)
-			w.Header().Set("Content-Type", "application/json")
+	reject := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		if invalidResponses.Add(1) == 1 {
 			_ = json.NewEncoder(w).Encode(transport.IndexResponse{
 				Protocol: transport.ProtocolVersion, StoreEpoch: invalidEpoch, Cursor: 0, Reset: true,
 				Files: []folder.FileInfo{
@@ -49,6 +69,33 @@ func TestRunPeerInvalidPeerIndexReportsAndRecovers(t *testing.T) {
 				},
 			})
 			return
+		}
+		_, _ = io.WriteString(w, `{"protocol":2,"storeEpoch":"`+invalidEpoch+`","cursor":3,"reset":true,"files":[`)
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/index" {
+			epoch, since := r.URL.Query().Get("epoch"), r.URL.Query().Get("since")
+			seen := phase.Load()
+			switch {
+			case seen == phaseHeld && epoch == "":
+				recordPoll(epoch, since, phaseHeld)
+				w.Header().Set("Content-Type", "application/json")
+				// An incomplete response holds the observed cursor: the peer
+				// never justified this position as a baseline.
+				_ = json.NewEncoder(w).Encode(transport.IndexResponse{
+					Protocol: transport.ProtocolVersion, StoreEpoch: invalidEpoch, Cursor: 3,
+				})
+				return
+			case seen == phaseHeld:
+				phase.CompareAndSwap(phaseHeld, phaseReject)
+				seen = phaseReject
+			}
+			if seen == phaseReject {
+				recordPoll(epoch, since, phaseReject)
+				reject(w)
+				return
+			}
+			recordPoll(epoch, since, phaseCorrected)
 		}
 		if r.URL.Path == "/files" || r.URL.Path == "/file" || r.URL.Path == "/delta" {
 			bodyRequests.Add(1)
@@ -60,7 +107,8 @@ func TestRunPeerInvalidPeerIndexReportsAndRecovers(t *testing.T) {
 	})
 	server := testTLSServer(t, handler, serverID)
 	addr := strings.TrimPrefix(server.URL, "https://")
-	pr := &peerRunner{st: PeerStatus{ID: serverID.ID, Name: "peer"}, lan: make(chan struct{}, 1)}
+	// A stale file-failure count must not survive the rejected snapshot.
+	pr := &peerRunner{st: PeerStatus{ID: serverID.ID, Name: "peer", Failed: 3}, lan: make(chan struct{}, 1)}
 	d := &Daemon{
 		Home: base, ID: clientID, folder: destination, Log: log.New(io.Discard, "", 0),
 		cfg:   &config.Config{Port: 0, Peers: []config.Peer{{ID: serverID.ID, Name: "peer", Addrs: []string{addr}}}},
@@ -72,16 +120,17 @@ func TestRunPeerInvalidPeerIndexReportsAndRecovers(t *testing.T) {
 	go func() { d.runPeer(ctx, pr); close(done) }()
 	defer func() { cancel(); <-done }()
 
-	// The reason must survive recurring rejected responses, not just the first.
+	// The reason must survive recurring rejected responses, not just the first,
+	// and both rejection kinds (invalid record, malformed body) must be seen.
 	waitPeerCondition(t, func() bool {
 		pr.mu.Lock()
 		defer pr.mu.Unlock()
-		return invalidResponses.Load() >= 2 && pr.st.State == StateRetry && pr.st.ErrorCode == invalidPeerIndexCode
+		return invalidResponses.Load() >= 3 && pr.st.State == StateRetry && pr.st.ErrorCode == invalidPeerIndexCode
 	})
 	pr.mu.Lock()
 	status := pr.st
 	pr.mu.Unlock()
-	if status.ErrorMessage != invalidPeerIndexMessage || status.Syncing || status.Progress != nil {
+	if status.ErrorMessage != invalidPeerIndexMessage || status.Failed != 0 || status.Syncing || status.Progress != nil {
 		t.Fatalf("rejected snapshot status = %+v", status)
 	}
 	if bodyRequests.Load() != 0 || ackRequests.Load() != 0 {
@@ -94,7 +143,29 @@ func TestRunPeerInvalidPeerIndexReportsAndRecovers(t *testing.T) {
 		t.Fatalf("rejected snapshot wrote a file: %v", err)
 	}
 
-	rejectInvalid.Store(false)
+	// The rejected snapshot was polled from a held cursor, not a full request.
+	polled := requestLog()
+	rejected := 0
+	for i, poll := range polled {
+		if poll.phase != phaseReject {
+			continue
+		}
+		if rejected == 0 && poll.epoch == "" {
+			t.Fatalf("first rejected response answered a full poll, held cursor was not exercised: %+v", polled)
+		}
+		rejected++
+		if i+1 >= len(polled) {
+			continue
+		}
+		if next := polled[i+1]; next.epoch != "" || next.since != "0" {
+			t.Fatalf("poll after rejected response used epoch=%q since=%q, want a full poll", next.epoch, next.since)
+		}
+	}
+	if rejected < 2 {
+		t.Fatalf("only %d rejected responses recorded: %+v", rejected, polled)
+	}
+
+	phase.Store(phaseCorrected)
 	waitPeerCondition(t, func() bool {
 		pr.mu.Lock()
 		defer pr.mu.Unlock()
