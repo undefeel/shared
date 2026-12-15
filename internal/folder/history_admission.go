@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"math"
 	"os"
 	"reflect"
@@ -42,11 +41,7 @@ func (f *Folder) reservePhysicalOnlyHistory(ctx context.Context, policy *history
 	var volumeRoot *os.File
 	var duplicateErr error
 	if root != nil && root.root != nil {
-		var fd int
-		fd, duplicateErr = unix.Dup(int(root.root.Fd()))
-		if duplicateErr == nil {
-			volumeRoot = os.NewFile(uintptr(fd), "pinned-root-history-admission")
-		}
+		volumeRoot, duplicateErr = duplicateCloseOnExec(root.root)
 	}
 	f.mu.Unlock()
 	if blocked != nil {

@@ -528,10 +528,20 @@ func TestHistoryUnreferencedStageBlocksAndPreservesSubstitution(t *testing.T) {
 func TestHistoryCancellationRemovesOwnedStage(t *testing.T) {
 	fixture := newHistoryApplyFixture(t, false)
 	st := step{l: &fixture.before, r: fixture.remote, act: take}
-	staged, err := fixture.f.stageApply(context.Background(), st, bodyFetch("new"))
+	demand, footprint, _, err := stepNeedsHistoryAdmission(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.history, err = fixture.f.reserveHistory(context.Background(), []historyDemand{demand}, footprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := fixture.f.stageApply(context.Background(), st, bodyFetch("new"))
+	if err != nil {
+		fixture.f.releaseHistoryReservation(st.history)
+		t.Fatal(err)
+	}
+	staged.reservation = st.history
 	if staged.history == nil {
 		staged.close(fixture.f)
 		t.Fatal("live replacement did not retain its history ticket")
