@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"sharedir/internal/folder"
 )
@@ -90,7 +89,7 @@ func (d *Daemon) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		writeHistoryControlError(w, http.StatusServiceUnavailable, folder.HistoryUnavailable)
 		return
 	}
-	if !writeHistoryControlJSON(w, http.StatusOK, HistoryRestoreResponse{Name: name}, maxHistoryControlBody) {
+	if !writeHistoryControlJSON(w, http.StatusOK, HistoryRestoreResponse{Name: name}, maxControlErrorBody) {
 		writeHistoryControlError(w, http.StatusServiceUnavailable, folder.HistoryUnavailable)
 	}
 }
@@ -170,7 +169,7 @@ func parseHistoryListQuery(r *http.Request) (uint64, int, string, string, error)
 
 	cursor := ""
 	if value, present := singleHistoryQueryValue(values, "cursor"); present {
-		if value == "" || len(value) > maxHistoryControlCursor || !validHistoryControlCursor(value) {
+		if value == "" || len(value) > maxHistoryControlCursor || !validHistoryCursor(value) {
 			return 0, 0, "", "", errors.New("history cursor is invalid")
 		}
 		cursor = value
@@ -205,16 +204,6 @@ func parseHistoryDecimal(value string, bitSize int) (uint64, bool) {
 	}
 	parsed, err := strconv.ParseUint(value, 10, bitSize)
 	return parsed, err == nil
-}
-
-func validHistoryControlCursor(cursor string) bool {
-	for _, r := range cursor {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') || strings.ContainsRune("-._~", r)) {
-			return false
-		}
-	}
-	return true
 }
 
 func decodeHistoryControlBody(w http.ResponseWriter, r *http.Request, out any, allowed, required []string) bool {
