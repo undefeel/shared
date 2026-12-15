@@ -27,6 +27,11 @@ function historySummary(status) {
       (history.reason_code !== undefined && typeof history.reason_code !== "string")) return null
   return history
 }
+function historyReadingsUnavailable(history) {
+  return !!history && history.blocked === true &&
+    (history.reason_code === "history_unavailable" || history.reason_code === "history_collision")
+}
+
 
 function canonicalHistoryName(name) {
   if (typeof name !== "string" || name === "" || name.charAt(0) === "/" ||

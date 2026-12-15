@@ -91,6 +91,7 @@ var ru = {
   "Threshold exceeded; review the counts and examples above": "Превышен порог; проверьте числа и примеры выше",
   "History is unavailable on this daemon": "История недоступна в этой версии демона",
   "History": "История",
+  "History readings are unavailable": "Показатели истории недоступны",
   "History usage: %1 / %2": "Использовано истории: %1 / %2",
   "Versions: %1": "Версий: %1",
   "Free: %1 · reserve: %2": "Свободно: %1 · резерв: %2",

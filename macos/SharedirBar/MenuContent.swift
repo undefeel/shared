@@ -613,8 +613,9 @@ private struct HistoryView: View {
     @ViewBuilder
     private var historySummary: some View {
         let summary = store.status.history
+        let readingsUnavailable = StatusLogic.historyReadingsUnavailable(summary)
         VStack(alignment: .leading, spacing: 3) {
-            if let summary, let used = summary.logicalBytes, used >= 0,
+            if !readingsUnavailable, let summary, let used = summary.logicalBytes, used >= 0,
                let limit = summary.limitBytes, limit >= 0 {
                 Text(L("History usage: %@ of %@", Format.bytes(used), Format.bytes(limit)))
                     .font(.system(size: 11))
@@ -623,7 +624,7 @@ private struct HistoryView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(secondaryColor)
             }
-            if let summary, let free = summary.freeBytes, free >= 0,
+            if !readingsUnavailable, let summary, let free = summary.freeBytes, free >= 0,
                let reserve = summary.reserveBytes, reserve >= 0 {
                 Text(L("Volume free: %@ · reserve: %@", Format.bytes(free), Format.bytes(reserve)))
                     .font(.system(size: 11))
@@ -632,7 +633,7 @@ private struct HistoryView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(secondaryColor)
             }
-            if let versions = summary?.versions, versions >= 0 {
+            if !readingsUnavailable, let versions = summary?.versions, versions >= 0 {
                 Text(L("Retained versions: %@", Format.number(versions)))
                     .font(.system(size: 11))
             } else {
