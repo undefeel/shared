@@ -1287,7 +1287,7 @@ func (d *Daemon) Status() Status {
 			Generation: history.Generation, Versions: history.Versions,
 			LogicalBytes: history.LogicalBytes, LimitBytes: int64(history.LimitBytes),
 			FreeBytes: int64(history.FreeBytes), ReserveBytes: int64(history.ReserveBytes),
-			Blocked: history.Blocked, ReasonCode: history.ReasonCode, Reason: history.Reason,
+			Blocked: history.Blocked, ReasonCode: history.ReasonCode, Reason: safeHistoryStatusReason(history),
 		}
 		if mass := folderRef.MassChangeStatus(); mass != nil {
 			if mass.State == "awaiting_decision" && mass.Token == "" {

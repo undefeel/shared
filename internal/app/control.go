@@ -147,6 +147,7 @@ func (d *Daemon) controlHandler() http.Handler {
 		}
 	})
 	registerMassChangeControlRoutes(mux, d)
+	registerHistoryControlRoutes(mux, d)
 	return mux
 }
 

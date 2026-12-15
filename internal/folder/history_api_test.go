@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -555,6 +556,13 @@ func TestHistoryRestoreInterruptionAndStability(t *testing.T) {
 		fx := newHistoryAPIFixture(t)
 		id := historyID{23}
 		_, carrierPath, _ := fx.add(t, id, "docs/file.txt", "source", "source", true, false, "retained", time.Now().UnixNano())
+		setHistoryPolicyVolume(fx.folder, 1<<40, 2<<40)
+		volume := fx.folder.historyPolicy.volume
+		var volumeReads atomic.Int32
+		fx.folder.historyPolicy.volume = func(root *os.File) (historyPolicyVolume, error) {
+			volumeReads.Add(1)
+			return volume(root)
+		}
 		flushes := 0
 		fx.folder.persistHooks.probe.Fault = func(kind, phase string, _, _ uint64) error {
 			if kind == "fsync" && phase == "history-restore" {
@@ -570,6 +578,9 @@ func TestHistoryRestoreInterruptionAndStability(t *testing.T) {
 			t.Fatalf("restore = %q, %v; wanted visible uncertain result", name, err)
 		}
 		requireHistoryError(t, err, HistoryUnavailable)
+		if got := volumeReads.Load(); got < 2 {
+			t.Fatalf("visible uncertain restore refreshed volume %d times, want admission and reconciliation refreshes", got)
+		}
 		if got, readErr := os.ReadFile(filepath.Join(fx.folder.Root, filepath.FromSlash(name))); readErr != nil || string(got) != "source" {
 			t.Fatalf("post-rename copy = %q err=%v", got, readErr)
 		}

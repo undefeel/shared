@@ -285,18 +285,37 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 			return "", historyError(HistoryUnavailable, "restore file could not be published without replacement", err)
 		}
 		name = canonicalName
+		settleVisibleRestore := func() error {
+			// Publication cannot be rolled back safely; reconcile its physical
+			// reservation even when the request context is canceled.
+			if err := f.settleHistoryReservationLocked(context.Background(), receipt, nil); err != nil {
+				return err
+			}
+			settled = true
+			return nil
+		}
 		closeErr := stage.Close()
 		stage = nil
 		if closeErr != nil {
-			return name, historyError(HistoryUnavailable, "restored file is visible but descriptor close was uncertain", closeErr)
+			visibleErr := historyError(HistoryUnavailable, "restored file is visible but descriptor close was uncertain", closeErr)
+			if reconcileErr := settleVisibleRestore(); reconcileErr != nil {
+				visibleErr = errors.Join(visibleErr, reconcileErr)
+			}
+			return name, visibleErr
 		}
 		if err = syncHistoryRestoreParents(f, parents); err != nil {
-			return name, historyError(HistoryUnavailable, "restored file is visible but directory durability is uncertain", err)
+			visibleErr := historyError(HistoryUnavailable, "restored file is visible but directory durability is uncertain", err)
+			if reconcileErr := settleVisibleRestore(); reconcileErr != nil {
+				visibleErr = errors.Join(visibleErr, reconcileErr)
+			}
+			return name, visibleErr
 		}
-		if err = f.settleHistoryReservationLocked(ctx, receipt, nil); err != nil {
+		if err = settleVisibleRestore(); err != nil {
 			return name, historyError(HistoryUnavailable, "restored file is durable but capacity settlement failed", err)
 		}
-		settled = true
+		if err = ctx.Err(); err != nil {
+			return name, historyError(HistoryUnavailable, "restored file is durable but the request was canceled before confirmation", err)
+		}
 		return name, nil
 	}
 	return "", historyErrorf(HistoryUnavailable, "no collision-free restore name was available")
