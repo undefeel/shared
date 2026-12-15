@@ -259,7 +259,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	if err := d.folder.ReconcilePeerMembership(peerIDs(cfg.Peers)); err != nil {
-		return err
+		rootErr, deferred := err.(*folder.RootError)
+		blocked := d.folder.Blocked()
+		if !deferred || blocked == nil || blocked.Token != rootErr.Token {
+			return err
+		}
+		// The intent stays bound to the missing root. Control stays live so the
+		// user can restore and confirm; no data is served while latched.
+		d.Log.Printf("отложено восстановление интента: корень заблокирован; локальное управление остаётся доступным")
 	}
 	d.folder.SetDownloadConcurrency(cfg.DownloadConcurrency)
 	d.startMassDispatcher(ctx, d.folder)
@@ -1657,7 +1664,7 @@ func (d *Daemon) Reload() error {
 	if cfg.Folder != d.Config().Folder {
 		d.stopFolder()
 		rootErr = d.folder.SetConfiguredRoot(cfg.Folder)
-		if rootErr == nil || d.folder.Blocked() != nil {
+		if !errors.Is(rootErr, folder.ErrPendingRootRecovery) && (rootErr == nil || d.folder.Blocked() != nil) {
 			d.mu.Lock()
 			d.cfg.Folder = cfg.Folder
 			d.mu.Unlock()

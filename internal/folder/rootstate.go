@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -38,6 +39,11 @@ func (f *Folder) Blocked() *RootError {
 	}
 	c := *f.blocked
 	return &c
+}
+
+// rootTrusted reports whether startup verified an available root binding.
+func (f *Folder) rootTrusted() bool {
+	return f != nil && f.root != nil && f.Blocked() == nil
 }
 
 func bindingOf(r *rootFS, path string) (rootBinding, error) {
@@ -210,6 +216,11 @@ func (f *Folder) ConfirmedGeneration() uint64 {
 // ErrStaleToken means the displayed root error is no longer current.
 var ErrStaleToken = errors.New("stale folder confirmation token")
 
+// ErrPendingRootRecovery refuses a root switch that would abandon a pending
+// apply intent. The intent is bound to the root that recorded it; only that
+// exact root, once available again, may be replayed or replaced.
+var ErrPendingRootRecovery = errors.New("pending root recovery requires the original root")
+
 // SetConfiguredRoot serializes path changes with all tree commits.
 func (f *Folder) SetConfiguredRoot(configuredPath string) error {
 	f.DrainApply()
@@ -221,6 +232,11 @@ func (f *Folder) SetConfiguredRoot(configuredPath string) error {
 	defer f.scanMu.Unlock()
 	if p == f.Root {
 		return nil
+	}
+	if _, err := os.Lstat(f.intentPath()); err == nil {
+		return fmt.Errorf("%w: recover the pending intent on %q before changing the configured root", ErrPendingRootRecovery, f.Root)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	f.saveMu.Lock()
 	f.mu.Lock()
@@ -251,6 +267,165 @@ func (f *Folder) SetConfiguredRoot(configuredPath string) error {
 	f.blocked = nil
 	f.mu.Unlock()
 	return f.blockRoot("root_changed", "configured path changed")
+}
+
+// filesFromSnapshot renders one durable snapshot as the in-memory index.
+func filesFromSnapshot(s storeSnapshot) map[string]*FileInfo {
+	p := storePersisted(s)
+	files := make(map[string]*FileInfo, len(p.Files))
+	for _, fi := range p.Files {
+		files[fi.Name] = fi
+	}
+	return files
+}
+
+// preLatchSnapshot proves that the current latch is exactly one durable
+// Control append past a fully validated state, and returns that state. A
+// pending intent is bound to its pre-latch generation, so confirmation must
+// replay it there; the latch frame is never rewritten or dropped and the
+// durable generation never moves backwards. Compacted evidence or any extra
+// frame makes the predecessor unprovable and therefore fails closed.
+func (f *Folder) preLatchSnapshot(rootErr *RootError) (storeSnapshot, error) {
+	s := f.store
+	if s == nil {
+		return storeSnapshot{}, fmt.Errorf("%w: no durable store frame records the latch", ErrPendingRootRecovery)
+	}
+	post := s.state
+	if post.Generation == 0 || post.Control.Blocked == nil || rootErr.Token != post.Control.Blocked.Token {
+		return storeSnapshot{}, fmt.Errorf("%w: the latch is not the latest durable control state", ErrPendingRootRecovery)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(f.statePath), "index.snapshot"))
+	if err != nil {
+		return storeSnapshot{}, err
+	}
+	snapshot, err := decodeSnapshot(bytes.NewReader(data))
+	if err != nil {
+		return storeSnapshot{}, err
+	}
+	log, err := os.Open(s.log.Name())
+	if err != nil {
+		return storeSnapshot{}, err
+	}
+	defer log.Close()
+	pre, frame, err := replayStoreBeforeFrame(log, snapshot, post.Generation-1)
+	if err != nil {
+		return storeSnapshot{}, fmt.Errorf("%w: pre-latch state is unprovable: %v", ErrPendingRootRecovery, err)
+	}
+	control := frame.Control
+	if frame.Kind != "Control" || len(frame.Operations) != 0 || control == nil ||
+		frame.Generation != post.Generation || frame.PreviousGeneration != post.Generation-1 ||
+		frame.Clock != pre.Clock || !reflect.DeepEqual(control.Blocked, post.Control.Blocked) {
+		return storeSnapshot{}, fmt.Errorf("%w: the latch frame is not a pure control append", ErrPendingRootRecovery)
+	}
+	want := *control
+	want.Blocked = nil
+	if pre.Generation != post.Generation-1 || !reflect.DeepEqual(want, pre.Control) ||
+		pre.StoreID != post.StoreID || !reflect.DeepEqual(pre.Files, post.Files) {
+		return storeSnapshot{}, fmt.Errorf("%w: the latch frame changed more than the root latch", ErrPendingRootRecovery)
+	}
+	return pre, nil
+}
+
+// recoverConfirmationIntentLocked requires scanMu → saveMu. A pending intent
+// may be replayed only against its exact persisted root and pre-latch
+// generation. The live folder keeps its durable generation; only the recovery
+// view runs at the older generation, on the original root descriptor.
+func (f *Folder) recoverConfirmationIntentLocked(root *rootFS, rootPath string, binding rootBinding, token string) error {
+	f.mu.Lock()
+	blocked := f.blocked
+	oldBinding, confirmed := f.binding, f.confirmedGeneration
+	generation, durable, clock := f.generation, f.durableGeneration, f.clock
+	files := copyApplyFiles(f.files)
+	statePath, me, logger := f.statePath, f.me, f.log
+	store, hooks, policy := f.store, f.persistHooks, f.historyPolicy
+	ignore := append([]string(nil), f.ignore...)
+	f.mu.Unlock()
+	if blocked == nil || blocked.Token != token {
+		return ErrStaleToken
+	}
+	if _, err := os.Lstat(f.intentPath()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if rootPath != oldBinding.Path || binding != oldBinding {
+		return fmt.Errorf("%w: restore the original root %q with its exact identity before reset or rebind", ErrPendingRootRecovery, oldBinding.Path)
+	}
+	pre, err := f.preLatchSnapshot(blocked)
+	if err != nil {
+		return err
+	}
+	if pre.Generation+1 != generation || pre.Control.Binding != oldBinding ||
+		pre.Control.ConfirmedGeneration != confirmed {
+		return fmt.Errorf("%w: the pre-latch state does not match the live binding", ErrPendingRootRecovery)
+	}
+	preFiles := filesFromSnapshot(pre)
+	if !reflect.DeepEqual(preFiles, files) {
+		return fmt.Errorf("%w: the live index is not the pre-latch state", ErrPendingRootRecovery)
+	}
+
+	recovery := &Folder{
+		Root: rootPath, root: root, binding: oldBinding, statePath: statePath, me: me, log: logger,
+		files: preFiles, clock: pre.Clock, generation: pre.Generation, durableGeneration: pre.Generation,
+		confirmedGeneration: pre.Control.ConfirmedGeneration, persistHooks: hooks, historyPolicy: policy,
+		ignore: ignore, changed: make(chan struct{}),
+	}
+	// Recovery may write history handoffs. Validate the reserved namespace on
+	// the descriptor it will touch before replaying anything into it.
+	if err := recovery.validateHistoryRoot(); err != nil {
+		return fmt.Errorf("%w: %v", ErrPendingRootRecovery, err)
+	}
+	// The latch frame already owns the next durable generation. Recovery only
+	// reads the store; any attempted append must fail rather than rewrite it.
+	recovery.store = &indexStore{log: store.log, state: pre,
+		write: func([]byte) (int, error) {
+			return 0, errors.New("pending recovery must not extend the store")
+		},
+		flush: store.flush}
+	recovery.scanMu.Lock()
+	err = recovery.recoverApplyIntent()
+	recovery.scanMu.Unlock()
+	if err != nil {
+		if next := recovery.Blocked(); next != nil {
+			f.mu.Lock()
+			if f.blocked != nil && f.blocked.Token == token {
+				f.blocked = next
+			}
+			f.mu.Unlock()
+			f.Kick()
+		}
+		return fmt.Errorf("pending recovery before root confirmation failed: %w", err)
+	}
+	if recovery.generation != pre.Generation {
+		return fmt.Errorf("%w: pending recovery changed the durable generation", ErrPendingRootRecovery)
+	}
+	if _, err := os.Lstat(f.intentPath()); err == nil {
+		return fmt.Errorf("%w: pending recovery intent remains", ErrPendingRootRecovery)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	current, err := openRootFS(rootPath)
+	if err != nil {
+		return fmt.Errorf("root changed during pending recovery: %w", err)
+	}
+	currentBinding, identityErr := bindingOf(current, rootPath)
+	closeErr := current.Close()
+	if identityErr != nil || closeErr != nil || currentBinding != binding {
+		return errors.Join(fmt.Errorf("%w: root identity changed during pending recovery", ErrPendingRootRecovery), identityErr, closeErr)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.blocked == nil || f.blocked.Token != token || f.binding != oldBinding || f.Root != rootPath ||
+		f.confirmedGeneration != confirmed || f.generation != generation || f.durableGeneration != durable {
+		return ErrStaleToken
+	}
+	f.files, f.clock = recovery.files, recovery.clock
+	if recovery.clock != clock {
+		f.notify()
+	}
+	return nil
 }
 
 // Confirm requires callers to cancel and drain old runners and watchers first.
@@ -290,6 +465,10 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 		return err
 	}
 	f.saveMu.Lock()
+	if err = f.recoverConfirmationIntentLocked(r, p, binding, token); err != nil {
+		f.saveMu.Unlock()
+		return err
+	}
 	f.mu.Lock()
 	baseline := &scanBaseline{root: f.root, generation: f.generation, durable: f.durableGeneration, confirmed: f.confirmedGeneration, clock: f.clock, binding: f.binding, files: make(map[string]*FileInfo), ignore: append([]string(nil), f.ignore...)}
 	if f.store != nil {
@@ -359,6 +538,11 @@ func (f *Folder) Confirm(token, action, configuredPath string) error {
 	// Reject a changed candidate before resetStore or save commits the new
 	// binding. A failure after that point would leave the live root behind.
 	if err = c.validateHistoryCandidate(binding); err != nil {
+		return err
+	}
+	if _, err = os.Lstat(f.intentPath()); err == nil {
+		return errors.New("pending apply intent appeared before root confirmation; retry after recovery")
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if action == "reset" {

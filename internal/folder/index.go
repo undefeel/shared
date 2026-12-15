@@ -266,7 +266,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		f.files[fi.Name] = fi
 	}
 	f.wireStore()
-	if err = f.initRoot(nil); err == nil && f.Blocked() == nil {
+	if err = f.initRoot(nil); err == nil && f.rootTrusted() {
 		if historyErr := f.validateHistoryRoot(); historyErr != nil {
 			err = f.latchHistoryCollision(historyErr)
 			var collision *RootError
@@ -275,10 +275,12 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 			}
 		}
 	}
-	if err == nil && !f.historyBlocked() {
+	if err == nil && f.rootTrusted() && !f.historyBlocked() {
+		f.scanMu.Lock()
 		err = f.latchHistoryStageAmbiguous(f.recoverApplyIntent())
+		f.scanMu.Unlock()
 	}
-	if err == nil && f.root != nil && !f.historyBlocked() {
+	if err == nil && f.rootTrusted() && !f.historyBlocked() {
 		// Восстановление интентов закончено: оставшиеся после краха
 		// временные файлы — мусор, убираем до первого скана.
 		f.removeOrphanTmp()
@@ -292,7 +294,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		f.Close()
 		return nil, err
 	}
-	if f.root != nil && !f.historyBlocked() {
+	if f.rootTrusted() && !f.historyBlocked() {
 		f.observeInitialNoHistoryDirectory()
 	}
 	return f, nil
@@ -367,7 +369,7 @@ func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHoo
 		return nil, err
 	}
 	err = nil
-	if f.Blocked() == nil {
+	if f.rootTrusted() {
 		if historyErr := f.validateHistoryRoot(); historyErr != nil {
 			err = f.latchHistoryCollision(historyErr)
 			var collision *RootError
@@ -376,14 +378,16 @@ func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHoo
 			}
 		}
 	}
-	if err == nil && !f.historyBlocked() {
+	if err == nil && f.rootTrusted() && !f.historyBlocked() {
+		f.scanMu.Lock()
 		err = f.latchHistoryStageAmbiguous(f.recoverIntent())
+		f.scanMu.Unlock()
 	}
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	if f.root != nil && !f.historyBlocked() {
+	if f.rootTrusted() && !f.historyBlocked() {
 		f.observeInitialNoHistoryDirectory()
 	}
 	return f, nil

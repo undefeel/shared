@@ -154,7 +154,10 @@ func TestJournalMaliciousPaths(t *testing.T) {
 				if e := os.WriteFile(f.intentPath(), b, 0600); e != nil {
 					t.Fatal(e)
 				}
-				if e := f.recoverIntent(); e == nil {
+				f.scanMu.Lock()
+				e := f.recoverIntent()
+				f.scanMu.Unlock()
+				if e == nil {
 					t.Fatal("malicious intent accepted")
 				}
 				journalBytes(t, f, "a", "old")

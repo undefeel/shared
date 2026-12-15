@@ -927,6 +927,9 @@ func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) e
 // The durable intent is the only recovery ownership evidence; unreferenced
 // stages are preserved and reported as an actionable root block.
 func (f *Folder) recoverOrphanHistoryStages() error {
+	if err := f.guardRoot(); err != nil {
+		return err
+	}
 	dir, err := f.openHistoryDir(false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

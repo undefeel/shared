@@ -34,18 +34,17 @@ func (f *Folder) recoverGroup(g groupIntent, state storeSnapshot, commit *storeF
 		return err
 	}
 	f.scanMu.Lock()
-	err := f.guardRoot()
-	f.scanMu.Unlock()
-	if err != nil {
+	defer f.scanMu.Unlock()
+	if err := f.guardRoot(); err != nil {
 		return err
 	}
-	return f.recoverGroupUnlocked(g, state, commit)
+	return f.recoverGroupUnlocked(g, state, commit, false)
 }
 
 // recoverGroupUnlocked requires scanMu (root stability) and no mu/saveMu; the
 // caller has already guardRoot'ed. In-process rollback of an uncommitted group
 // reuses this path after a concurrent local write in the group window.
-func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit *storeFrame) error {
+func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit *storeFrame, saveHeld bool) error {
 	ambiguous := func() error {
 		return &RootError{Code: "recovery_ambiguous", Message: "group recovery evidence differs", Token: captureToken()}
 	}
@@ -214,6 +213,9 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 		}
 	}
 	if committed {
+		if err := f.guardRootWithSaveLock(saveHeld); err != nil {
+			return err
+		}
 		return f.cleanupGroup(&g)
 	}
 	for _, e := range g.Entries {
@@ -371,6 +373,11 @@ func (f *Folder) resolvePendingIntentLocked() error {
 	}
 	if commit == nil {
 		return fmt.Errorf("pending group intent requires recovery")
+	}
+	// Recheck the pathname and held descriptor before any G5 root access. Every
+	// caller holds scanMu then saveMu; keep this guard save-lock aware.
+	if err = f.guardRootWithSaveLock(true); err != nil {
+		return err
 	}
 	// Группа опубликована, интент остался после сбоя зачистки (G5).
 	// Повторяем ту же зачистку; при повторном сбое возвращаем ошибку —

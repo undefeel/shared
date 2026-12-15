@@ -450,7 +450,10 @@ func TestHistoryHandoffCompatibilityAndMalformedTicket(t *testing.T) {
 		if err = os.WriteFile(f.intentPath(), data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err = f.recoverApplyIntent(); err == nil {
+		f.scanMu.Lock()
+		err = f.recoverApplyIntent()
+		f.scanMu.Unlock()
+		if err == nil {
 			t.Fatal("accepted malformed new-schema ticket")
 		}
 		if _, err = os.Stat(filepath.Join(f.Root, j.Capture)); err != nil {
