@@ -307,6 +307,43 @@ func (f *Folder) writeGroupRecovery(g groupIntent) error {
 	return f.syncIntentDir()
 }
 
+// deferUncommittedIntentLocked reports the durable root block for a group that
+// crashed after its intent became durable but before the commit frame (G2/G3,
+// no G4). The group is still owned by restart recovery: only a latch that is
+// provably the single durable append after the group's base state, with the
+// exact store, binding and pre-latch records, may defer startup this way.
+// Without a durable latch the runtime stays strict; any extra frame, moved
+// generation or record mismatch keeps the hard error.
+func (f *Folder) deferUncommittedIntentLocked(g groupIntent) error {
+	pending := fmt.Errorf("pending group intent requires recovery")
+	blocked := f.Blocked()
+	if blocked == nil || f.store == nil || g.StoreID != f.store.state.StoreID {
+		return pending
+	}
+	pre, err := f.preLatchSnapshot(blocked)
+	if err != nil {
+		return pending
+	}
+	if pre.Generation != g.BaseGeneration || pre.StoreID != g.StoreID ||
+		pre.Control.Binding != g.Binding || pre.Control.ConfirmedGeneration != g.ConfirmedGeneration {
+		return pending
+	}
+	for _, e := range g.Entries {
+		name := recordName(journalIntent{Before: e.Before, After: e.After})
+		var current *storeFile
+		for i := range pre.Files {
+			if pre.Files[i].Name == name {
+				current = &pre.Files[i]
+				break
+			}
+		}
+		if !reflect.DeepEqual(current, recoveryFile(e.Before)) {
+			return pending
+		}
+	}
+	return blocked
+}
+
 // findGroupFrame ищет кадр группы в журнале. nil означает «кадра нет»:
 // группа не опубликована. Требует scanMu (журнал добротен и не меняется).
 func (f *Folder) findGroupFrame(g groupIntent) (*storeFrame, error) {
@@ -372,7 +409,7 @@ func (f *Folder) resolvePendingIntentLocked() error {
 		return err
 	}
 	if commit == nil {
-		return fmt.Errorf("pending group intent requires recovery")
+		return f.deferUncommittedIntentLocked(g)
 	}
 	// Recheck the pathname and held descriptor before any G5 root access. Every
 	// caller holds scanMu then saveMu; keep this guard save-lock aware.

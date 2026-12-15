@@ -333,21 +333,24 @@ func (f *Folder) preLatchSnapshot(rootErr *RootError) (storeSnapshot, error) {
 func (f *Folder) recoverConfirmationIntentLocked(root *rootFS, rootPath string, binding rootBinding, token string) error {
 	f.mu.Lock()
 	blocked := f.blocked
-	oldBinding, confirmed := f.binding, f.confirmedGeneration
-	generation, durable, clock := f.generation, f.durableGeneration, f.clock
-	files := copyApplyFiles(f.files)
-	statePath, me, logger := f.statePath, f.me, f.log
-	store, hooks, policy := f.store, f.persistHooks, f.historyPolicy
-	ignore := append([]string(nil), f.ignore...)
 	f.mu.Unlock()
 	if blocked == nil || blocked.Token != token {
 		return ErrStaleToken
 	}
+	// The common no-intent confirmation must not copy the whole index.
 	if _, err := os.Lstat(f.intentPath()); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
+	f.mu.Lock()
+	oldBinding, confirmed := f.binding, f.confirmedGeneration
+	generation, durable, clock := f.generation, f.durableGeneration, f.clock
+	liveFiles := f.files
+	statePath, me, logger := f.statePath, f.me, f.log
+	store, hooks, policy := f.store, f.persistHooks, f.historyPolicy
+	ignore := append([]string(nil), f.ignore...)
+	f.mu.Unlock()
 	if rootPath != oldBinding.Path || binding != oldBinding {
 		return fmt.Errorf("%w: restore the original root %q with its exact identity before reset or rebind", ErrPendingRootRecovery, oldBinding.Path)
 	}
@@ -360,7 +363,7 @@ func (f *Folder) recoverConfirmationIntentLocked(root *rootFS, rootPath string, 
 		return fmt.Errorf("%w: the pre-latch state does not match the live binding", ErrPendingRootRecovery)
 	}
 	preFiles := filesFromSnapshot(pre)
-	if !reflect.DeepEqual(preFiles, files) {
+	if !reflect.DeepEqual(preFiles, liveFiles) {
 		return fmt.Errorf("%w: the live index is not the pre-latch state", ErrPendingRootRecovery)
 	}
 
@@ -386,14 +389,8 @@ func (f *Folder) recoverConfirmationIntentLocked(root *rootFS, rootPath string, 
 	err = recovery.recoverApplyIntent()
 	recovery.scanMu.Unlock()
 	if err != nil {
-		if next := recovery.Blocked(); next != nil {
-			f.mu.Lock()
-			if f.blocked != nil && f.blocked.Token == token {
-				f.blocked = next
-			}
-			f.mu.Unlock()
-			f.Kick()
-		}
+		// A private recovery view may latch transiently, but that latch was never
+		// durable here. Keep the persisted token so a retry can still prove it.
 		return fmt.Errorf("pending recovery before root confirmation failed: %w", err)
 	}
 	if recovery.generation != pre.Generation {
