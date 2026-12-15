@@ -87,8 +87,8 @@
 | 07-08QF2 | Сохранение параллельности при обычном приёме и проверка исходных версий | 07-08QF | `internal/app/peer_pipeline.go`, `internal/folder/mass_inbound.go` | L3 / luna | done | task_5fd255902b0f | ctx_6b771d36403d |
 | 07-08V | Отличать пустой индекс от неполного ответа | 07-08IF | `internal/transport/transport.go`, тесты | L3 / luna | done | task_9b88cd931768 | ctx_494525e68591 |
 | 07-08H | Локальные запросы решений и статус | 07-08CF | `internal/app/{control,control_mass,daemon}.go` | L3 / luna | done | task_b29a96ab4c36 | ctx_609e96697336 |
-| 07-08 | Включение защиты и сквозная проверка двух демонов | 07-07, 07-08MF, 07-08WF | `internal/app/daemon.go`, интеграционные тесты, `README.md` | L3 / luna | review | task_f84c9374914c | ctx_a68d67d50bcf |
-| 07-08F | Стабильный курсор при двух получателях без начального ACK | 07-08 | `internal/folder/peerstate.go`, тесты | L3 / luna | in_progress | task_cdb7a04a0e02 | ctx_c9d9fdd8c653 |
+| 07-08 | Включение защиты и сквозная проверка двух демонов | 07-07, 07-08MF, 07-08WF | `internal/app/daemon.go`, интеграционные тесты, `README.md` | L3 / luna | done | task_f84c9374914c | ctx_a68d67d50bcf |
+| 07-08F | Стабильный курсор при двух получателях без начального ACK | 07-08 | `internal/folder/peerstate.go`, тесты | L3 / luna | done | task_cdb7a04a0e02 | ctx_c9d9fdd8c653 |
 | 07-09 | История и подтверждения в меню macOS | 07-08 при интеграции | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L3 / luna | done | task_de0acfb1a589 | ctx_08834ffb66ec |
 | 07-09F | Актуальность статуса перед действием и сверка ответов | 07-09 | `macos/SharedirBar/`, `macos/Resources/`, `macos/tests/` | L2 / luna | done | task_6de9c7a9879e | ctx_df724ec2ba99 |
 | 07-10 | История и подтверждения в Linux | 07-08 при интеграции | `omarchy/sharedir/`, `internal/{tray,i18n}/` | L3 / luna | done | task_9a5489832a3c | ctx_c33dfad0e64b |
@@ -101,8 +101,8 @@
 | 07-11C | Учёт клонов, дельт и безопасная очистка при ошибке | 07-11BF | `internal/folder/{clone,delta,reuse,write_stats,apply}.go` | L3 / luna | done | task_5ef40b3a8f00 | ctx_0074e49459ca |
 | 07-11CF | Защита при подмене файла перед передачей дельты и повторном использовании | 07-11C | `internal/folder/{clone,delta,reuse}.go`, тесты | L2 / luna | done | task_8a6a3a8aa38d | ctx_6c2b67810828 |
 | 07-11D | Учёт полных и пакетных загрузок, безопасная очистка | 07-11CF | `internal/folder/{apply,download_pool,write_stats}.go` | L3 / luna | done | task_6f830516c540 | ctx_ed1dde77b073 |
-| 07-11 | Счётчики записи и исходные замеры | 07-11A/B/C/D, 07-08 | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | todo | — | — |
-| 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / sol | todo | — | — |
+| 07-11 | Счётчики записи и исходные замеры | 07-11A/B/C/D, 07-08F | `internal/folder/` — запись и клоны, `internal/app/{daemon,perf_integration_test,perf_write_workloads_test}.go`, `cmd/sharedir/` | L3 / luna | in_progress | task_44374babbd74 | ctx_bf3133dd9dd2 |
+| 07-12 | Устранение повторного копирования | 07-11 | `internal/folder/{apply,apply_stage,clone,delta,download_pool,reuse}.go` | L3 / luna | todo | — | — |
 | 07-13 | Настройка служебных записей по замерам: потеря статистики при аварии ≤60 с, рост p95 ≤25 мс | 07-04, 07-12 | `internal/app/{activity,daemon}.go`, `internal/folder/group.go`, профильные замеры | L2 / luna | todo | — | — |
 
 Первая волна: 07-01, 07-03, 07-04, 07-05 и подготовка 07-06D (проект хранения для 07-02 и 07-06). Для 07-04 зависимость от 07-03 только при интеграции: разные функции daemon.go, раздельные тесты. Далее по зависимостям. 07-09, 07-10 и 07-11 можно вести параллельно после фиксации контракта control. L4 — сначала согласовать дизайн, не менять архитектуру без разрешения.
