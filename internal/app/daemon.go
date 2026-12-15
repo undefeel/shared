@@ -802,6 +802,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 	attempt := 0
 	reconnect := newReconnectLog(d.Log, id)
 	var ackIndex *transport.IndexResponse
+	var ackEvidence *folder.InboundSnapshotEvidence
 	var refreshBaseline bool
 	var lastCollect time.Time
 	var pinned *peerMassSnapshot
@@ -841,6 +842,18 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 		// A cursor exists only once every queued item, including delayed retries,
 		// has completed. Do not authorize a baseline before that boundary.
 		if ackIndex != nil {
+			if protection && (ackEvidence == nil || d.folder.ValidateInboundSnapshotMembership(ackEvidence) != nil) {
+				queue.abandonPinned(id, ackIndex.StoreEpoch, ackIndex.Cursor)
+				observedEpoch, observedCursor = ackIndex.StoreEpoch, ackIndex.Cursor
+				ackIndex = nil
+				ackEvidence = nil
+				refreshBaseline = true
+				held = false
+				heldReassess = false
+				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+				d.changed()
+				continue
+			}
 			completedEpoch, completedCursor, completed := queue.cursor(id)
 			if completed && completedEpoch == ackIndex.StoreEpoch && completedCursor == ackIndex.Cursor {
 				challenge := ackIndex.BaselineChallenge
@@ -855,7 +868,13 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 					}
 				}
 				failed := false
+				staleMembership := false
 				sendChunk := func(deletions []transport.AckDeletion) bool {
+					if protection && (ackEvidence == nil || d.folder.ValidateInboundSnapshotMembership(ackEvidence) != nil) {
+						failed = true
+						staleMembership = true
+						return false
+					}
 					msg := transport.AckMessage{
 						StoreEpoch: ackIndex.StoreEpoch, MembershipEpoch: ackIndex.MembershipEpoch,
 						BaselineChallenge: challenge, Deletions: deletions,
@@ -864,6 +883,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 						failed = true
 						if errors.Is(err, transport.ErrStaleACK) {
 							ackIndex = nil
+							ackEvidence = nil
 							refreshBaseline = true
 						}
 						return false
@@ -889,12 +909,25 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 						sendChunk(covered)
 					}
 				}
+				if staleMembership {
+					queue.abandonPinned(id, ackIndex.StoreEpoch, ackIndex.Cursor)
+					observedEpoch, observedCursor = ackIndex.StoreEpoch, ackIndex.Cursor
+					ackIndex = nil
+					ackEvidence = nil
+					refreshBaseline = true
+					held = false
+					heldReassess = false
+					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
+					d.changed()
+					continue
+				}
 				if failed {
 					addr = ""
 					sleepCtx(ctx, peerRetryMin)
 					continue
 				}
 				ackIndex = nil
+				ackEvidence = nil
 				if !d.massChangeBlocksCollection() {
 					if _, err := d.folder.CollectTombstones(time.Now()); err != nil {
 						d.Log.Printf("tombstone collection: %v", err)
@@ -1150,6 +1183,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
 				pinned = nil
 				ackIndex = nil
+				ackEvidence = nil
 				held = false
 				refreshBaseline = true
 				pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
@@ -1173,6 +1207,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 					queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
 					pinned = nil
 					ackIndex = nil
+					ackEvidence = nil
 					held = false
 					refreshBaseline = true
 					pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateRetry, false })
@@ -1180,6 +1215,7 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 					continue
 				}
 				ackIndex = pinned.index
+				ackEvidence = pinned.evidence
 				pinned = nil
 				held = false
 			}
@@ -1189,9 +1225,9 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 			pr.set(func(s *PeerStatus) { s.State, s.Syncing = StateSyncing, true })
 			d.changed()
 			var applied, failed int
-			var invalidated bool
+			var invalidated, historyBlocked bool
 			if protection && pinned != nil {
-				applied, failed, invalidated = d.applyPeerDueWithEvidence(
+				applied, failed, invalidated, historyBlocked = d.applyPeerDueWithEvidence(
 					ctx, client, addr, id, short, pinned.index.StoreEpoch, pinned.index.Cursor,
 					due, queue, peerProgress{d, pr}, pinned.evidence,
 				)
@@ -1203,19 +1239,25 @@ func (d *Daemon) runPeer(ctx context.Context, pr *peerRunner) {
 				return // пауза или удаление пира: статус уже выставил syncPeers
 			}
 			if invalidated && pinned != nil {
-				if permit := pinned.evidence.Permit(); permit != nil {
-					_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+				if !historyBlocked {
+					if permit := pinned.evidence.Permit(); permit != nil {
+						_ = d.folder.AbortMassChange(permit, "interrupted_apply")
+					}
 				}
 				queue.abandonPinned(id, pinned.index.StoreEpoch, pinned.index.Cursor)
 				observedEpoch, observedCursor = pinned.index.StoreEpoch, pinned.index.Cursor
 				pinned = nil
 				ackIndex = nil
+				ackEvidence = nil
 				held = true
 				heldReassess = true
 				if heldReassessDelay == 0 {
 					heldReassessDelay = time.Second
 				}
 				refreshBaseline = false
+				if historyBlocked {
+					failed = 0
+				}
 				pr.set(func(s *PeerStatus) { s.State, s.Failed = StateRetry, failed })
 				d.changed()
 				continue

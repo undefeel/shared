@@ -153,12 +153,42 @@ func TestMassInboundSnapshotSelectionMatchesApplyDecisions(t *testing.T) {
 		t.Fatalf("omitted-record completion = %v, %v; want stale and incomplete", completed, err)
 	}
 	var replaceBody = []byte("remote replacement body")
-	applied, failed := f.ApplyRemoteResults(context.Background(), decisionPeer, candidate, func(_ context.Context, _ FileInfo, w io.Writer) error {
+	fetches := 0
+	fetch := func(_ context.Context, fi FileInfo, w io.Writer) error {
+		fetches++
 		_, err := w.Write(replaceBody)
 		return err
-	}, nil, nil)
-	if failed != 0 || applied == 0 {
-		t.Fatalf("actual apply = applied %d, failed %d", applied, failed)
+	}
+	if applied, failed := f.ApplyRemoteResults(context.Background(), decisionPeer, candidate, fetch, nil, nil); applied != 0 || failed == 0 || fetches != 0 {
+		t.Fatalf("unadmitted mutation = applied %d, failed %d, fetches %d; want rejected before fetch", applied, failed, fetches)
+	}
+	withEvidence := WithInboundSnapshot(context.Background(), evidence)
+	if applied, failed := f.ApplyRemoteResults(withEvidence, decisionPeer+"-wrong", candidate, fetch, nil, nil); applied != 0 || failed == 0 || fetches != 0 {
+		t.Fatalf("wrong decision peer = applied %d, failed %d, fetches %d; want rejected before fetch", applied, failed, fetches)
+	}
+	mismatched := append([]FileInfo(nil), candidate...)
+	for i := range mismatched {
+		if mismatched[i].Name == "replace" {
+			mismatched[i].Hash = strings.Repeat("e", 64)
+		}
+	}
+	if applied, failed := f.ApplyRemoteResults(withEvidence, decisionPeer, mismatched, fetch, nil, nil); applied != 0 || failed == 0 || fetches != 0 {
+		t.Fatalf("wrong remote record = applied %d, failed %d, fetches %d; want rejected before fetch", applied, failed, fetches)
+	}
+	batchFetches := 0
+	batchFetch := func(context.Context) (map[string][]byte, error) {
+		batchFetches++
+		return map[string][]byte{"replace": replaceBody}, nil
+	}
+	if applied, failed, err := f.ApplyRemoteBatch(context.Background(), decisionPeer, candidate, batchFetch, nil, nil); applied != 0 || failed == 0 || batchFetches != 0 || !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("unadmitted batch = applied %d, failed %d, fetches %d, err %v; want rejected before fetch", applied, failed, batchFetches, err)
+	}
+	if applied, failed, err := f.ApplyRemoteBatch(withEvidence, decisionPeer+"-wrong", candidate, batchFetch, nil, nil); applied != 0 || failed == 0 || batchFetches != 0 || !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("wrong-peer batch = applied %d, failed %d, fetches %d, err %v; want rejected before fetch", applied, failed, batchFetches, err)
+	}
+	applied, failed := f.ApplyRemoteResults(withEvidence, decisionPeer, candidate, fetch, nil, nil)
+	if failed != 0 || applied == 0 || fetches != 1 {
+		t.Fatalf("evidence-bound apply = applied %d, failed %d, fetches %d; want successful selected work", applied, failed, fetches)
 	}
 	after, _ := f.Snapshot()
 	afterByName := make(map[string]FileInfo, len(after))
@@ -185,6 +215,198 @@ func TestMassInboundSnapshotSelectionMatchesApplyDecisions(t *testing.T) {
 	}
 	if f.MassChangeStatus() != nil {
 		t.Fatal("ordinary admission created durable mass-change state")
+	}
+}
+
+func TestMassInboundGroupRevalidatesEveryPreimageBeforeIntent(t *testing.T) {
+	f := newMassGateTestFolder(t, t.TempDir())
+	defer f.Close()
+	peerID := testMassPeerID()
+	decisionPeer := identity.ShortID(peerID)
+	for _, name := range []string{"edit", "untouched", "support-00", "support-01", "support-02", "support-03", "support-04", "support-05", "support-06", "support-07"} {
+		if err := os.WriteFile(filepath.Join(f.Root, name), []byte("original:"+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
+	records, _ := f.Snapshot()
+	baseline := append([]FileInfo(nil), records...)
+	remoteBody := []byte("remote replacement body")
+	remoteHash := sha256.Sum256(remoteBody)
+	for i := range records {
+		switch records[i].Name {
+		case "edit":
+			records[i].Hash = hex.EncodeToString(remoteHash[:])
+			records[i].Size = int64(len(remoteBody))
+			records[i].ModTime++
+			records[i].Version = greaterInboundVersion(records[i])
+		case "untouched":
+			records[i].Version = Vector{decisionPeer: 1}
+		}
+	}
+	admission, evidence, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 0, true, true, false, records)
+	if err != nil || admission.State != MassChangeAllowed || evidence == nil {
+		t.Fatalf("assessment = %+v, %v; want ordinary admission", admission, err)
+	}
+	plan := f.planRemoteRecords(decisionPeer, records)
+	if len(plan.steps) != 2 || plan.failed != 0 {
+		t.Fatalf("planned steps = %d, failed %d; want both selected", len(plan.steps), plan.failed)
+	}
+	ctx := WithInboundSnapshot(context.Background(), evidence)
+	generation := f.ConfirmedGeneration()
+	requests := make([]*groupRequest, 0, len(plan.steps))
+	var stages []*stagedApply
+	var receipts []*historyReservationReceipt
+	defer func() {
+		for _, stage := range stages {
+			stage.close(f)
+		}
+	}()
+	fetch := func(_ context.Context, fi FileInfo, w io.Writer) error {
+		if fi.Name != "edit" {
+			return fmt.Errorf("unexpected fetch for %q", fi.Name)
+		}
+		_, err := w.Write(remoteBody)
+		return err
+	}
+	for _, st := range plan.steps {
+		if st.r.Name == "edit" && st.act != take {
+			t.Fatalf("replacement action = %v; want take", st.act)
+		}
+		if st.r.Name == "untouched" && st.act != mergeOnly {
+			t.Fatalf("same-content action = %v; want mergeOnly", st.act)
+		}
+		var receipt *historyReservationReceipt
+		if demand, ok := historyDemandForStep(st); ok {
+			receipt, err = f.reserveHistory(ctx, []historyDemand{demand}, st.r.Size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts = append(receipts, receipt)
+		}
+		stage, err := f.stageApply(ctx, st, fetch)
+		if err != nil {
+			f.releaseHistoryReservation(receipt)
+			t.Fatal(err)
+		}
+		stage.reservation = receipt
+		stages = append(stages, stage)
+		original := st.r
+		original.Version = st.r.Version.Copy()
+		req := &groupRequest{
+			apply:      &applyOperation{peer: decisionPeer, step: st, staged: stage, original: original},
+			Context:    ctx,
+			Names:      []string{st.r.Name},
+			Generation: generation,
+			Bytes:      st.r.Size,
+			History:    receipt,
+			done:       make(chan error, 1),
+			ready:      time.Now().Add(-groupDelay),
+		}
+		requests = append(requests, req)
+	}
+	f.mu.Lock()
+	generationBefore := f.durableGeneration
+	f.mu.Unlock()
+	var edited bool
+	f.SetPersistenceProbe(PersistenceProbe{Phase: func(_, phase string) {
+		if phase == "G1" && !edited {
+			edited = true
+			if err := os.WriteFile(filepath.Join(f.Root, "edit"), []byte("external local edit"), 0o600); err != nil {
+				panic(err)
+			}
+		}
+	}})
+	coordinator := newGroupCoordinator(f.applyGroup)
+	closed := false
+	defer func() {
+		if !closed {
+			coordinator.close(true)
+		}
+	}()
+	coordinator.mu.Lock()
+	coordinator.pending = append([]*groupRequest(nil), requests...)
+	coordinator.count = len(requests)
+	coordinator.signal()
+	coordinator.mu.Unlock()
+	for _, req := range requests {
+		select {
+		case err := <-req.done:
+			if !isMassChangeCode(err, MassChangeCodeStale) {
+				t.Fatalf("group result for %q = %v; want stale rejection", req.apply.original.Name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("group did not finish")
+		}
+	}
+	coordinator.close(false)
+	closed = true
+	f.SetPersistenceProbe(PersistenceProbe{})
+	if !edited {
+		t.Fatal("G1 mutation barrier was not reached")
+	}
+	for _, stage := range stages {
+		stage.close(f)
+	}
+	stages = nil
+	for _, receipt := range receipts {
+		if receipt == nil || receipt.reservation == nil {
+			t.Fatal("replacement history reservation was not created")
+		}
+		budget := receipt.reservation.budget
+		budget.mu.Lock()
+		released := receipt.reservation.released
+		reservedBytes := budget.reservedLogicalBytes + budget.reservedUnmaterializedDownloadBytes
+		reservedPaths := len(budget.reservedVersionsByPath)
+		budget.mu.Unlock()
+		if !released || reservedBytes != 0 || reservedPaths != 0 {
+			t.Fatalf("pre-intent failure leaked history reservation: released=%v bytes=%d paths=%d", released, reservedBytes, reservedPaths)
+		}
+	}
+
+	edit, err := os.ReadFile(filepath.Join(f.Root, "edit"))
+	if err != nil || string(edit) != "external local edit" {
+		t.Fatalf("stale local bytes = %q, %v; want preserved external edit", edit, err)
+	}
+	untouched, err := os.ReadFile(filepath.Join(f.Root, "untouched"))
+	if err != nil || string(untouched) != "original:untouched" {
+		t.Fatalf("other group member = %q, %v; want no publication", untouched, err)
+	}
+	after, _ := f.Snapshot()
+	for _, name := range []string{"edit", "untouched"} {
+		if !sameMassRecord(inboundRecord(t, baseline, name), inboundRecord(t, after, name)) {
+			t.Fatalf("group published vector/content change for %q", name)
+		}
+	}
+	f.mu.Lock()
+	generationAfter := f.durableGeneration
+	orphanStages := len(f.historyStages)
+	orphanSettlements := len(f.pendingHistorySettlements)
+	f.mu.Unlock()
+	if generationAfter != generationBefore {
+		t.Fatalf("stale mixed group advanced durable generation %d -> %d", generationBefore, generationAfter)
+	}
+	if orphanStages != 0 || orphanSettlements != 0 {
+		t.Fatalf("stale group left history resources: stages=%d settlements=%d", orphanStages, orphanSettlements)
+	}
+	if err := filepath.WalkDir(f.Root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if strings.HasPrefix(entry.Name(), tmpPrefix) {
+			return fmt.Errorf("orphan temporary stage %q", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("stale group stage cleanup: %v", err)
+	}
+	if _, err := os.Stat(f.intentPath()); !os.IsNotExist(err) {
+		t.Fatalf("stale mixed group left durable intent: %v", err)
 	}
 }
 
@@ -337,11 +559,50 @@ func TestMassInboundSnapshotRejectsMalformedTombstonesBeforeGateTransitions(t *t
 	assertInterrupted("empty-vector no-work candidate")
 }
 
+func TestMassInboundSnapshotBindsFullMembershipEpoch(t *testing.T) {
+	f := newMassGateTestFolder(t, t.TempDir())
+	defer f.Close()
+	peerID := testMassPeerID()
+	decisionPeer := identity.ShortID(peerID)
+	remote := []FileInfo{{Name: "remote", Size: 1, Hash: strings.Repeat("a", 64), Version: Vector{decisionPeer: 1}}}
+	if _, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 0, true, true, false, remote); !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("empty membership assessment error = %v; want stale rejection", err)
+	}
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
+	admission, evidence, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 0, true, true, false, remote)
+	if err != nil || admission.State != MassChangeAllowed {
+		t.Fatalf("member assessment = %+v, %v", admission, err)
+	}
+	if err := f.ValidateInboundSnapshotEvidenceBatch(evidence, peerID, decisionPeer, massGateTestEpoch, 0, remote); err != nil {
+		t.Fatalf("current membership rejected evidence: %v", err)
+	}
+	if err := f.ValidateInboundSnapshotMembership(evidence); err != nil {
+		t.Fatalf("current membership rejected ACK evidence: %v", err)
+	}
+	if err := f.SetPeers([]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ValidateInboundSnapshotEvidenceBatch(evidence, peerID, decisionPeer, massGateTestEpoch, 0, remote); !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("removed membership prefetch validation = %v; want stale", err)
+	}
+	if err := f.ValidateInboundSnapshotMembership(evidence); !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("removed membership ACK validation = %v; want stale", err)
+	}
+	if completed, err := f.CompleteInboundSnapshot(evidence, true, true, false, remote); completed || !isMassChangeCode(err, MassChangeCodeStale) {
+		t.Fatalf("removed membership completion = %v, %v; want stale", completed, err)
+	}
+}
+
 func TestMassInboundSnapshotAcceptsAckBoundaryVectors(t *testing.T) {
 	f := newMassGateTestFolder(t, t.TempDir())
 	defer f.Close()
 	peerID := testMassPeerID()
 	decisionPeer := identity.ShortID(peerID)
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
 	boundaryID := strings.Repeat("x", 256)
 	deletionVector := make(Vector, 64)
 	deletionVector[boundaryID] = 1
@@ -427,6 +688,9 @@ func TestMassInboundSnapshotUsesFullResetBeyondQueueWindow(t *testing.T) {
 	installVirtualInboundBaseline(t, f, 10001)
 	peerID := testMassPeerID()
 	decisionPeer := identity.ShortID(peerID)
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
 	candidate := make([]FileInfo, 10001)
 	localVersion := Vector{"local": 1}
 	for i := range candidate {
@@ -502,6 +766,9 @@ func TestMassInboundSnapshotCompletionRevalidatesAfterRestart(t *testing.T) {
 	f := newMassGateTestFolder(t, home)
 	peerID := testMassPeerID()
 	decisionPeer := identity.ShortID(peerID)
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 10 {
 		addMassGateTestFile(t, f, fmt.Sprintf("files/item-%02d", i))
 	}
@@ -522,7 +789,7 @@ func TestMassInboundSnapshotCompletionRevalidatesAfterRestart(t *testing.T) {
 	if result, err := f.MassChangeDecisionResult(request.RequestID); err != nil || result.State != "pending" {
 		t.Fatalf("approval request result = %+v, %v", result, err)
 	}
-	applyInboundDeletes(t, f, decisionPeer, candidate, "files/item-00", "files/item-01")
+	applyInboundDeletes(t, f, decisionPeer, candidate, firstEvidence, "files/item-00", "files/item-01")
 	if completed, err := f.CompleteInboundSnapshot(firstEvidence, true, true, false, candidate); err != nil || completed {
 		t.Fatalf("partial completion = %v, %v; want still pending", completed, err)
 	}
@@ -591,7 +858,7 @@ func TestMassInboundSnapshotCompletionRevalidatesAfterRestart(t *testing.T) {
 	if completed, err := f.CompleteInboundSnapshot(finalEvidence, true, true, false, candidate); err != nil || completed {
 		t.Fatalf("before-final-operation completion = %v, %v; want incomplete", completed, err)
 	}
-	applyInboundDeletes(t, f, decisionPeer, candidate, "files/item-09")
+	applyInboundDeletes(t, f, decisionPeer, candidate, finalEvidence, "files/item-09")
 	if completed, err := f.CompleteInboundSnapshot(finalEvidence, true, true, false, candidate); err != nil || !completed {
 		t.Fatalf("final completion = %v, %v; want complete", completed, err)
 	}
@@ -600,6 +867,50 @@ func TestMassInboundSnapshotCompletionRevalidatesAfterRestart(t *testing.T) {
 	}
 	if result, err := f.MassChangeDecisionResult(request.RequestID); err != nil || result.State != "approved" {
 		t.Fatalf("final request result = %+v, %v", result, err)
+	}
+}
+
+func TestMassInboundHistoryWaitRequiresFreshDecisionForRemainingWork(t *testing.T) {
+	f := newMassGateTestFolder(t, t.TempDir())
+	defer f.Close()
+	peerID := testMassPeerID()
+	decisionPeer := identity.ShortID(peerID)
+	if err := f.SetPeers([]string{peerID}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		addMassGateTestFile(t, f, fmt.Sprintf("files/history-%02d", i))
+	}
+	candidate := inboundSnapshotWithDeletes(t, f, "files/history-00", "files/history-01", "files/history-02")
+	admission, _, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 11, true, true, false, candidate)
+	if err != nil || admission.State != MassChangeDecisionRequired || admission.Counts.DeleteCount != 3 {
+		t.Fatalf("initial candidate = %+v, %v; want approval for three deletes", admission, err)
+	}
+	status := f.MassChangeStatus()
+	_, err = f.RequestMassChangeDecision(MassChangeInbound, peerID, status.Token, MassChangeApprove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, evidence, err := f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 11, true, true, false, candidate)
+	if err != nil || admission.State != MassChangePermitGranted || evidence.Permit() == nil {
+		t.Fatalf("approved candidate = %+v, %v", admission, err)
+	}
+	applyInboundDeletes(t, f, decisionPeer, candidate, evidence, "files/history-00", "files/history-01")
+	if err := f.MarkMassChangeWaitingForHistory(evidence.Permit()); err != nil {
+		t.Fatal(err)
+	}
+	blocked := f.MassChangeStatus()
+	if blocked == nil || blocked.State != "waiting_for_history" {
+		t.Fatalf("history wait status = %+v; want actionable blocked state", blocked)
+	}
+	admission, _, err = f.AssessInboundSnapshot(peerID, "test peer", decisionPeer, massGateTestEpoch, 11, true, true, false, candidate)
+	if err != nil || admission.State != MassChangeDecisionRequired || admission.Counts.DeleteCount != 1 {
+		t.Fatalf("remaining work assessment = %+v, %v; want fresh review below threshold", admission, err)
+	}
+	pending := f.MassChangeStatus()
+	if pending == nil || pending.State != "awaiting_decision" || pending.Token == "" ||
+		pending.Token == status.Token {
+		t.Fatalf("remaining work did not receive a fresh decision: %+v", pending)
 	}
 }
 
@@ -645,7 +956,7 @@ func inboundSnapshotWithDeletes(t *testing.T, f *Folder, deleted ...string) []Fi
 	return records
 }
 
-func applyInboundDeletes(t *testing.T, f *Folder, decisionPeer string, records []FileInfo, names ...string) {
+func applyInboundDeletes(t *testing.T, f *Folder, decisionPeer string, records []FileInfo, evidence *InboundSnapshotEvidence, names ...string) {
 	t.Helper()
 	wanted := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -661,7 +972,8 @@ func applyInboundDeletes(t *testing.T, f *Folder, decisionPeer string, records [
 	if len(wanted) != 0 {
 		t.Fatalf("snapshot missing requested operations: %v", wanted)
 	}
-	applied, failed := f.ApplyRemoteResults(context.Background(), decisionPeer, due, nil, nil, nil)
+	ctx := WithInboundSnapshot(context.Background(), evidence)
+	applied, failed := f.ApplyRemoteResults(ctx, decisionPeer, due, nil, nil, nil)
 	if applied != len(due) || failed != 0 {
 		t.Fatalf("applied=%d failed=%d, want %d applied", applied, failed, len(due))
 	}

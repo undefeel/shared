@@ -13,11 +13,11 @@ import (
 )
 
 func (d *Daemon) applyPeerDue(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress) (int, int) {
-	applied, failed, _ := d.applyPeerDueWithEvidence(ctx, client, addr, peerID, short, epoch, cursor, due, queue, progress, nil)
+	applied, failed, _, _ := d.applyPeerDueWithEvidence(ctx, client, addr, peerID, short, epoch, cursor, due, queue, progress, nil)
 	return applied, failed
 }
 
-func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress, evidence *folder.InboundSnapshotEvidence) (int, int, bool) {
+func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport.Client, addr, peerID, short, epoch string, cursor uint64, due []folder.FileInfo, queue *peerQueue, progress folder.Progress, evidence *folder.InboundSnapshotEvidence) (int, int, bool, bool) {
 	applyCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if evidence != nil {
@@ -34,7 +34,32 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 		}
 	}
 	applied, failed := 0, 0
-	var invalidated atomic.Bool
+	var invalidated, historyBlocked, historyHandled atomic.Bool
+	handleHistoryFailure := func(err error) bool {
+		if evidence == nil {
+			return false
+		}
+		var historyErr *folder.HistoryOperationError
+		if !errors.As(err, &historyErr) {
+			return false
+		}
+		invalidated.Store(true)
+		cancel()
+		if historyHandled.CompareAndSwap(false, true) && historyErr.Code == folder.HistoryCapacity {
+			if permit := evidence.Permit(); permit != nil {
+				if markErr := d.folder.MarkMassChangeWaitingForHistory(permit); markErr != nil {
+					if d.Log != nil {
+						d.Log.Printf("mass-change history wait: %v", markErr)
+					}
+				} else {
+					historyBlocked.Store(true)
+				}
+			} else {
+				historyBlocked.Store(true)
+			}
+		}
+		return true
+	}
 	if len(small) > 0 {
 		items := make([]transport.BatchItem, 0, len(small))
 		byID := make(map[string]folder.FileInfo, len(small))
@@ -97,6 +122,9 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 		}, progress, func(fi folder.FileInfo, err error) {
 			qe := queue.activeEpoch(peerID)
 			if err != nil {
+				if handleHistoryFailure(err) {
+					return
+				}
 				if evidence != nil && (invalidated.Load() || isMassGateError(err)) {
 					invalidated.Store(true)
 					cancel()
@@ -115,7 +143,7 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 			}
 		}
 		if invalidated.Load() {
-			return applied, failed, true
+			return applied, failed, true, historyBlocked.Load()
 		}
 	}
 	if len(singles) > 0 {
@@ -141,11 +169,11 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 			for _, old := range changed {
 				refreshPeerName(ctx, client, addr, peerID, epoch, cursor, old, queue)
 			}
-			return applied, failed, false
+			return applied, failed, false, false
 		}
 
 		if err := d.folder.ValidateInboundSnapshotEvidenceBatch(evidence, peerID, short, epoch, cursor, singles); err != nil {
-			return applied, failed, true
+			return applied, failed, true, false
 		}
 		byName := make(map[string]folder.FileInfo, len(singles))
 		for _, fi := range singles {
@@ -208,6 +236,9 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 		a, f := d.folder.ApplyRemoteResults(folder.WithDeltaFetcher(applyCtx, guardedDelta), short, singles, guardedFetch, progress, func(item folder.FileInfo, err error) {
 			qe := queue.activeEpoch(peerID)
 			if err != nil {
+				if handleHistoryFailure(err) {
+					return
+				}
 				if invalidated.Load() || isMassGateError(err) {
 					invalidated.Store(true)
 					cancel()
@@ -221,7 +252,7 @@ func (d *Daemon) applyPeerDueWithEvidence(ctx context.Context, client *transport
 		applied += a
 		failed += f
 	}
-	return applied, failed, invalidated.Load()
+	return applied, failed, invalidated.Load(), historyBlocked.Load()
 }
 
 func refreshPeerName(ctx context.Context, client *transport.Client, addr, peerID, epoch string, cursor uint64, old folder.FileInfo, queue *peerQueue) {
