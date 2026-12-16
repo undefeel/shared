@@ -6,11 +6,23 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"sharedir/internal/identity"
+)
+
+// The renumbering fixtures present complete inbound evidence to the mass gate,
+// so a protected replacement runs through admission, G1-G5 and history handoff.
+const (
+	renumberPeer  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	renumberEpoch = "0123456789abcdef0123456789abcdef"
 )
 
 // renumberVolume implements the contract rootVolumeUUID promises: "" with nil
@@ -32,16 +44,46 @@ func simulateRenumber(t *testing.T, f *Folder) uint64 {
 	previous := f.binding.Device + 4096
 	f.mu.Lock()
 	f.binding.Device = previous
+	volume := f.volume
 	f.mu.Unlock()
-	f.root.devices.pin(f.root.devices.kernel, previous)
+	if volume != "" {
+		f.root.devices.pin(f.root.devices.kernel, previous)
+	}
 	if err := f.save(); err != nil {
 		t.Fatal(err)
 	}
 	return previous
 }
 
-// addRenumberHistoryRecord writes one fully owned history entry that predates a
-// renumbering restart, through the same validation production uses.
+// nativeVolumeUUID reports the volume identity the platform reports natively for
+// this root, without the reader seam. Empty means the filesystem has none.
+func nativeVolumeUUID(t *testing.T, path string) string {
+	t.Helper()
+	r, err := openRootFS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	volume, err := rootVolumeUUID(r.root)
+	if err != nil {
+		t.Fatalf("native volume identity of %q: %v", path, err)
+	}
+	return volume
+}
+
+// storeLogSize reports the durable log bytes, so a restart that writes nothing
+// is distinguishable from one that appends a control frame.
+func storeLogSize(t *testing.T, f *Folder) int64 {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(filepath.Dir(f.statePath), "index.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+// addRenumberHistoryRecord writes one fully owned history entry in the recorded
+// units, through the same validation production uses.
 func addRenumberHistoryRecord(t *testing.T, f *Folder) historyManifest {
 	t.Helper()
 	dir, err := f.openHistoryDir(true)
@@ -104,23 +146,133 @@ func openRenumbered(t *testing.T, f *Folder) *Folder {
 	return fastFolder(g)
 }
 
-// A renumbered mount device is the same volume: the recorded path, inode and
-// volume UUID still match, so the root stays trusted, a real scan and the
-// history written before the restart stay usable, and repeated restarts agree.
-func TestRenumberVolumeKeepsRootIdentityAndHistory(t *testing.T) {
-	f := rootStateFixture(t)
-	volume := renumberVolume(t, f)
-	if err := os.MkdirAll(filepath.Join(f.Root, "docs"), 0o755); err != nil {
+// renumberProtectedReplacement performs one real inbound replacement through the
+// mass-change gate with complete evidence, so history handoff, G1-G5 and the
+// durable index all run for real. It returns the history entry that retains the
+// replaced bytes.
+func renumberProtectedReplacement(t *testing.T, f *Folder, target, newBody, replacedHash string) historyManifest {
+	t.Helper()
+	local, _, ok := f.Lookup(target)
+	if !ok || local.Deleted {
+		t.Fatalf("%q is missing from the index", target)
+	}
+	records, _ := f.Snapshot()
+	sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
+	candidate := make([]FileInfo, len(records))
+	at := -1
+	for i := range records {
+		candidate[i] = records[i]
+		candidate[i].Version = records[i].Version.Copy()
+		if candidate[i].Name == target {
+			at = i
+		}
+	}
+	if at < 0 {
+		t.Fatalf("%q is missing from the snapshot", target)
+	}
+	sum := sha256.Sum256([]byte(newBody))
+	candidate[at].Hash = hex.EncodeToString(sum[:])
+	candidate[at].Size = int64(len(newBody))
+	candidate[at].Version = local.Version.Copy()
+	candidate[at].Version["remote"]++
+	decisionPeer := identity.ShortID(renumberPeer)
+	admission, evidence, err := f.AssessInboundSnapshot(renumberPeer, "renumber peer", decisionPeer, renumberEpoch, 0, true, true, false, candidate)
+	if err != nil {
+		t.Fatalf("inbound assessment for %q: %v", target, err)
+	}
+	if admission.State != MassChangeAllowed || evidence == nil || evidence.Permit() != nil {
+		t.Fatalf("inbound admission for %q = %+v, evidence=%v", target, admission, evidence != nil)
+	}
+	if admission.Counts.ReplaceCount != 1 || admission.Counts.DeleteCount != 0 {
+		t.Fatalf("inbound admission counts for %q = %+v", target, admission.Counts)
+	}
+	applied, failed := f.ApplyRemoteResults(WithInboundSnapshot(context.Background(), evidence), decisionPeer, candidate,
+		func(_ context.Context, fi FileInfo, w io.Writer) error {
+			if fi.Name != target {
+				return fmt.Errorf("unexpected fetch for %q", fi.Name)
+			}
+			_, writeErr := io.WriteString(w, newBody)
+			return writeErr
+		}, nil, nil)
+	if applied != 1 || failed != 0 {
+		t.Fatalf("protected replacement of %q = %d/%d", target, applied, failed)
+	}
+	if got, err := os.ReadFile(filepath.Join(f.Root, filepath.FromSlash(target))); err != nil || string(got) != newBody {
+		t.Fatalf("target %q after apply = %q err=%v", target, got, err)
+	}
+	if !f.MassProtectionEnabled() {
+		t.Fatal("the apply disabled mass protection")
+	}
+	for _, manifest := range historyManifests(t, f) {
+		if manifest.Before.Name == target && manifest.Before.Hash == replacedHash && manifest.Event == "replaced" {
+			return manifest
+		}
+	}
+	t.Fatalf("no history entry retains the replaced bytes of %q", target)
+	return historyManifest{}
+}
+
+// prepareRenumberProtected is the fixture for a root whose volume UUID is known
+// and whose replacement history must survive a renumbering restart.
+func prepareRenumberProtected(t *testing.T, target, oldBody string, supports int) (*Folder, string, FileInfo) {
+	t.Helper()
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(f.Root, "docs", "report.txt"), []byte("local body"), 0o644); err != nil {
+	f, err := Open(root, filepath.Join(base, "index.json"), "A", nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	fastFolder(f)
+	volume := renumberVolume(t, f)
+	if native := nativeVolumeUUID(t, root); volume != native {
+		t.Fatalf("new binding recorded volume %q, want the native %q", volume, native)
+	}
+	if err := f.EnableMassProtection(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetPeers([]string{renumberPeer}); err != nil {
+		t.Fatal(err)
+	}
+	setHistoryPolicyVolume(f, 1<<40, 2<<40)
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(target)), []byte(oldBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range supports {
+		name := fmt.Sprintf("support-%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte(fmt.Sprintf("support body %02d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := f.Scan(); err != nil {
 		t.Fatal(err)
 	}
+	before, _, ok := f.Lookup(target)
+	if !ok || before.Deleted {
+		t.Fatalf("seed target missing: %+v", before)
+	}
+	return f, volume, before
+}
+
+// A renumbered mount device is the same volume: a protected replacement made
+// before the restart keeps its bytes and its retained history, a replacement
+// made after the restart captures history on the renumbered root, the retained
+// bytes restore, and repeated restarts agree without writing anything.
+func TestRenumberVolumeKeepsRootIdentityAndHistory(t *testing.T) {
+	const (
+		target  = "report.txt"
+		oldBody = "protected body from before the restart"
+		first   = "replacement body before the restart"
+		second  = "replacement body after the restart"
+	)
+	f, volume, before := prepareRenumberProtected(t, target, oldBody, 9)
+	// The binding records the device number of this boot; the restart below is
+	// the renumbering, so everything written now is in the recorded units.
 	previous := simulateRenumber(t, f)
-	m := addRenumberHistoryRecord(t, f)
+	retained := renumberProtectedReplacement(t, f, target, first, before.Hash)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -138,22 +290,68 @@ func TestRenumberVolumeKeepsRootIdentityAndHistory(t *testing.T) {
 	if err := g.Scan(); err != nil {
 		t.Fatalf("scan after renumbering: %v", err)
 	}
+	if err := g.EnableMassProtection(); err != nil {
+		t.Fatal(err)
+	}
+	setHistoryPolicyVolume(g, 1<<40, 2<<40)
+	if got, err := os.ReadFile(filepath.Join(g.Root, target)); err != nil || string(got) != first {
+		t.Fatalf("target after renumbering = %q err=%v", got, err)
+	}
 	page := listRenumberHistory(t, g)
-	if len(page.Entries) != 1 || page.Entries[0].ID != m.ID.String() {
+	if len(page.Entries) != 1 || page.Entries[0].ID != retained.ID.String() {
 		t.Fatalf("history from before the renumbering: %+v", page.Entries)
 	}
-	if _, _, ok := g.Lookup("docs/report.txt"); !ok {
-		t.Fatal("indexed file lost after renumbering")
+
+	// A protected replacement on the renumbered root must capture history in the
+	// recorded units, not in the recycled kernel ones.
+	replaced := sha256.Sum256([]byte(first))
+	after := renumberProtectedReplacement(t, g, target, second, hex.EncodeToString(replaced[:]))
+	page = listRenumberHistory(t, g)
+	if len(page.Entries) != 2 || page.Entries[0].ID != after.ID.String() {
+		t.Fatalf("history after the renumbered replacement: %+v", page.Entries)
+	}
+	if err := g.MaintainHistory(context.Background()); err != nil {
+		t.Fatalf("history maintenance after renumbering: %v", err)
 	}
 
+	restored, err := g.RestoreHistory(context.Background(), g.ConfirmedGeneration(), retained.ID.String(), "original")
+	if err != nil {
+		t.Fatalf("restore retained bytes after renumbering: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(g.Root, filepath.FromSlash(restored))); err != nil || string(got) != oldBody {
+		t.Fatalf("restored bytes = %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(g.Root, target)); err != nil || string(got) != second {
+		t.Fatalf("restore changed the live target: %q err=%v", got, err)
+	}
+	// An explicit deletion on the renumbered root must resolve the same durable
+	// identities and leave the other retained entry alone.
+	if err := g.DeleteHistory(context.Background(), g.ConfirmedGeneration(), after.ID.String(), true); err != nil {
+		t.Fatalf("explicit history deletion after renumbering: %v", err)
+	}
+	page = listRenumberHistory(t, g)
+	if len(page.Entries) != 1 || page.Entries[0].ID != retained.ID.String() {
+		t.Fatalf("history after explicit deletion: %+v", page.Entries)
+	}
+
+	generation, logSize := g.durableGeneration, storeLogSize(t, g)
 	if err := g.Close(); err != nil {
 		t.Fatal(err)
 	}
 	h := openRenumbered(t, f)
-	if blocked := h.Blocked(); blocked != nil || h.binding.Device != previous {
-		t.Fatalf("second restart: latch=%+v device=%d", blocked, h.binding.Device)
+	if blocked := h.Blocked(); blocked != nil || h.binding.Device != previous || h.volume != volume {
+		t.Fatalf("second restart: latch=%+v device=%d volume=%q", blocked, h.binding.Device, h.volume)
 	}
-	if page = listRenumberHistory(t, h); len(page.Entries) != 1 {
+	if h.durableGeneration != generation || storeLogSize(t, h) != logSize {
+		t.Fatalf("trusted restart wrote: generation %d->%d, log %d->%d", generation, h.durableGeneration, logSize, storeLogSize(t, h))
+	}
+	if err := h.Scan(); err != nil {
+		t.Fatalf("scan after the second restart: %v", err)
+	}
+	if err := h.MaintainHistory(context.Background()); err != nil {
+		t.Fatalf("history maintenance after the second restart: %v", err)
+	}
+	if page = listRenumberHistory(t, h); len(page.Entries) != 1 || page.Entries[0].ID != retained.ID.String() {
 		t.Fatalf("history after the second restart: %+v", page.Entries)
 	}
 }
@@ -304,6 +502,7 @@ func TestRenumberVolumeRejectsForeignOrUnreadableVolume(t *testing.T) {
 		if g.volume != "" {
 			t.Fatalf("latched legacy binding silently adopted volume %q", g.volume)
 		}
+		native := nativeVolumeUUID(t, f.Root)
 		token := g.Blocked().Token
 		if err := g.Close(); err != nil {
 			t.Fatal(err)
@@ -315,12 +514,117 @@ func TestRenumberVolumeRejectsForeignOrUnreadableVolume(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(h.Root, "keep.txt")); err != nil || string(got) != "kept" {
 			t.Fatalf("latched legacy binding changed user data: %q err=%v", got, err)
 		}
-		// Only an explicit confirmation rebinds a legacy binding.
+		// Only an explicit confirmation rebinds a legacy binding, and it enrolls
+		// exactly the volume identity this filesystem reports, or none at all.
 		if err := h.Confirm(token, "rebind", h.Root); err != nil {
 			t.Fatalf("explicit confirmation after a legacy mismatch: %v", err)
 		}
-		if h.Blocked() != nil || h.volume == "" || h.binding.Device == previous {
-			t.Fatalf("confirmation left latch=%+v device=%d volume=%q", h.Blocked(), h.binding.Device, h.volume)
+		if h.Blocked() != nil || h.binding.Device == previous {
+			t.Fatalf("confirmation left latch=%+v device=%d", h.Blocked(), h.binding.Device)
+		}
+		if h.volume != native {
+			t.Fatalf("confirmed volume %q, want the native %q", h.volume, native)
+		}
+		confirmedDevice, confirmedVolume := h.binding.Device, h.volume
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+		i := openRenumbered(t, f)
+		if i.Blocked() != nil || i.binding.Device != confirmedDevice || i.volume != confirmedVolume {
+			t.Fatalf("confirmed binding did not persist: latch=%+v device=%d volume=%q", i.Blocked(), i.binding.Device, i.volume)
+		}
+	})
+
+	t.Run("legacy strict upgrade", func(t *testing.T) {
+		f := rootStateFixture(t)
+		native := nativeVolumeUUID(t, f.Root)
+		device := f.binding.Device
+		if err := os.WriteFile(filepath.Join(f.Root, "keep.txt"), []byte("kept"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Scan(); err != nil {
+			t.Fatal(err)
+		}
+		// A binding persisted before UUID evidence: same path, device and inode.
+		f.mu.Lock()
+		f.volume = ""
+		f.mu.Unlock()
+		if err := f.save(); err != nil {
+			t.Fatal(err)
+		}
+		generation, logSize := f.durableGeneration, storeLogSize(t, f)
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		g := openRenumbered(t, f)
+		if blocked := g.Blocked(); blocked != nil {
+			t.Fatalf("matching legacy binding latched: %+v", blocked)
+		}
+		if g.binding.Device != device {
+			t.Fatalf("strict upgrade changed the device to %d", g.binding.Device)
+		}
+		if native == "" {
+			if g.volume != "" {
+				t.Fatalf("unsupported filesystem recorded volume %q", g.volume)
+			}
+			if g.durableGeneration != generation || storeLogSize(t, g) != logSize {
+				t.Fatal("unsupported filesystem appended an upgrade frame")
+			}
+		} else {
+			if g.volume != native {
+				t.Fatalf("legacy binding upgraded to %q, want the native %q", g.volume, native)
+			}
+			if g.durableGeneration != generation+1 {
+				t.Fatalf("upgrade appended %d frames, want one", g.durableGeneration-generation)
+			}
+		}
+		upgraded, upgradedLog := g.durableGeneration, storeLogSize(t, g)
+		if err := g.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h := openRenumbered(t, f)
+		if blocked := h.Blocked(); blocked != nil || h.volume != g.volume || h.binding.Device != device {
+			t.Fatalf("restart after upgrade: latch=%+v device=%d volume=%q", blocked, h.binding.Device, h.volume)
+		}
+		if h.durableGeneration != upgraded || storeLogSize(t, h) != upgradedLog {
+			t.Fatalf("restart after upgrade wrote: generation %d->%d, log %d->%d", upgraded, h.durableGeneration, upgradedLog, storeLogSize(t, h))
+		}
+	})
+
+	t.Run("unsupported volume identity", func(t *testing.T) {
+		volumeUUIDReader = func(*os.File) (string, error) { return "", nil }
+		t.Cleanup(func() { volumeUUIDReader = rootVolumeUUID })
+		f := rootStateFixture(t)
+		if f.volume != "" {
+			t.Fatalf("a filesystem without a volume UUID recorded %q", f.volume)
+		}
+		if err := os.WriteFile(filepath.Join(f.Root, "keep.txt"), []byte("kept"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Scan(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		g := openRenumbered(t, f)
+		if blocked := g.Blocked(); blocked != nil || g.volume != "" {
+			t.Fatalf("strict restart without a volume UUID: latch=%+v volume=%q", blocked, g.volume)
+		}
+		// Without a UUID a renumbered device is indistinguishable from another
+		// volume, so the recorded device must still match.
+		previous := simulateRenumber(t, g)
+		if err := g.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h := openRenumbered(t, f)
+		blocked := h.Blocked()
+		if blocked == nil || blocked.Code != "root_changed" {
+			t.Fatalf("renumbered device without a volume UUID was accepted: %+v (recorded %d)", blocked, previous)
+		}
+		if got, err := os.ReadFile(filepath.Join(h.Root, "keep.txt")); err != nil || string(got) != "kept" {
+			t.Fatalf("unsupported-volume latch changed user data: %q err=%v", got, err)
 		}
 	})
 }
