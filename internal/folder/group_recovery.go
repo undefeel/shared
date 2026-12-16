@@ -176,7 +176,7 @@ func (f *Folder) recoverGroupUnlocked(g groupIntent, state storeSnapshot, commit
 				file.Close()
 				return statErr
 			}
-			if e.Identity != (captureIdentity{dev, ino}) {
+			if e.Identity != (captureIdentity{f.deviceMap().device(dev), ino}) {
 				file.Close()
 				return ambiguous()
 			}
@@ -239,7 +239,7 @@ func (f *Folder) checkRecoveryIdentity(name string, identity captureIdentity) er
 		return err
 	}
 	defer file.Close()
-	actual, err := historyFileIdentity(file)
+	actual, err := historyFileIdentity(file, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func (f *Folder) checkRecoveryFile(name string, want *FileInfo, identity *captur
 	if err = unix.Fstat(int(file.Fd()), &st); err != nil {
 		return err
 	}
-	if want == nil || hash != want.Hash || info.Size() != want.Size || (info.Mode().Perm()&0111 != 0) != want.Exec || (identity != nil && *identity != (captureIdentity{uint64(st.Dev), uint64(st.Ino)})) {
+	if want == nil || hash != want.Hash || info.Size() != want.Size || (info.Mode().Perm()&0111 != 0) != want.Exec || (identity != nil && *identity != (captureIdentity{f.deviceMap().device(uint64(st.Dev)), uint64(st.Ino)})) {
 		return &RootError{Code: "recovery_ambiguous", Message: "recovery file differs", Token: captureToken()}
 	}
 	return nil

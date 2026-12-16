@@ -69,7 +69,7 @@ func TestGroupRecovery(t *testing.T) {
 					t.Fatal(dirErr)
 				}
 				manifest, manifestErr := f.readHistoryManifest(dir, ticket.ID)
-				carrier, carrierErr := openHistoryIdentity(dir, ticket.ID.carrierLeaf(), j.Identity)
+				carrier, carrierErr := openHistoryIdentity(dir, ticket.ID.carrierLeaf(), j.Identity, deviceMap{})
 				if carrierErr == nil {
 					carrier.Close()
 				}

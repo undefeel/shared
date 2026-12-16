@@ -34,7 +34,7 @@ func copyApplyFiles(files map[string]*FileInfo) map[string]*FileInfo {
 	}
 	return next
 }
-func validateGroupIncoming(g groupIntent, trees []*commitTree) error {
+func validateGroupIncoming(g groupIntent, trees []*commitTree, devices deviceMap) error {
 	if len(g.Entries) != len(trees) {
 		return errors.New("group incoming preparation count differs")
 	}
@@ -56,7 +56,7 @@ func validateGroupIncoming(g groupIntent, trees []*commitTree) error {
 		if err != nil {
 			return err
 		}
-		if (captureIdentity{Device: dev, Inode: ino}) != entry.IncomingIdentity {
+		if (captureIdentity{Device: devices.device(dev), Inode: ino}) != entry.IncomingIdentity {
 			return errLocalChanged
 		}
 		info, err := verifyIncomingFile(tree.incoming, entry.After.Hash, entry.After.Size, entry.After.Exec)
@@ -194,7 +194,7 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 				if err != nil {
 					return err
 				}
-				entry.IncomingIdentity = captureIdentity{dev, ino}
+				entry.IncomingIdentity = captureIdentity{f.deviceMap().device(dev), ino}
 			}
 			// Conflict promotion must use the name reserved by the durable intent.
 			if req.apply.step.act == takeWithConflict {
@@ -242,7 +242,7 @@ func (f *Folder) applyGroup(requests []*groupRequest) error {
 		if err := f.revalidateHistoryGroupLocked(context.Background(), g, requests); err != nil {
 			return err
 		}
-		return validateGroupIncoming(g, trees)
+		return validateGroupIncoming(g, trees, f.deviceMap())
 	}); err != nil {
 		return err
 	}

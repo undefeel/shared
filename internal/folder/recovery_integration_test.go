@@ -141,12 +141,12 @@ func crashIntegration(t *testing.T, phase string) {
 					historyFD.Close()
 					t.Fatalf("invalid committed history manifest: %+v", manifest)
 				}
-				carrier, carrierErr := openHistoryIdentity(historyFD, manifest.ID.carrierLeaf(), manifest.Carrier)
+				carrier, carrierErr := openHistoryIdentity(historyFD, manifest.ID.carrierLeaf(), manifest.Carrier, deviceMap{})
 				if carrierErr != nil {
 					historyFD.Close()
 					t.Fatal(carrierErr)
 				}
-				carrierID, identityErr := historyFileIdentity(carrier)
+				carrierID, identityErr := historyFileIdentity(carrier, deviceMap{})
 				_ = carrier.Close()
 				carrierBody, bodyErr := os.ReadFile(filepath.Join(fullPath, manifest.ID.carrierLeaf()))
 				if identityErr != nil || bodyErr != nil || carrierID != manifest.Carrier || string(carrierBody) != "old" {

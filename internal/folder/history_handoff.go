@@ -37,6 +37,7 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 	if err != nil {
 		return nil, err
 	}
+	dev = f.deviceMap().device(dev)
 	current, err := local.Stat()
 	if err != nil {
 		return nil, err
@@ -102,7 +103,7 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 		}
 	}()
 	for _, leaf := range []string{id.stageLeaf(), id.snapshotLeaf(), id.carrierLeaf(), id.manifestLeaf()} {
-		if err = historyLeafAbsent(dir, leaf); err != nil {
+		if err = historyLeafAbsent(dir, leaf, f.deviceMap()); err != nil {
 			return nil, fmt.Errorf("history ID collision: %w", err)
 		}
 	}
@@ -140,16 +141,18 @@ func (f *Folder) stageHistorySnapshot(st step, disk, hash string, local *os.File
 	return ticket, nil
 }
 
-func historyFileIdentity(file *os.File) (captureIdentity, error) {
+// historyFileIdentity reports a descriptor's identity in the durable units of
+// the root volume, so it stays comparable across a macOS device renumbering.
+func historyFileIdentity(file *os.File, devices deviceMap) (captureIdentity, error) {
 	dev, ino, err := fileDevice(file)
 	if err != nil {
 		return captureIdentity{}, err
 	}
-	return captureIdentity{Device: dev, Inode: ino}, nil
+	return captureIdentity{Device: devices.device(dev), Inode: ino}, nil
 }
 
-func historyLeafAbsent(dir *os.File, leaf string) error {
-	_, exists, err := historyLeafIdentity(dir, leaf)
+func historyLeafAbsent(dir *os.File, leaf string, devices deviceMap) error {
+	_, exists, err := historyLeafIdentity(dir, leaf, devices)
 	if err != nil {
 		return err
 	}
@@ -160,7 +163,7 @@ func historyLeafAbsent(dir *os.File, leaf string) error {
 }
 
 // historyLeafIdentity uses lstat semantics and accepts only regular files.
-func historyLeafIdentity(dir *os.File, leaf string) (captureIdentity, bool, error) {
+func historyLeafIdentity(dir *os.File, leaf string, devices deviceMap) (captureIdentity, bool, error) {
 	var st unix.Stat_t
 	err := unix.Fstatat(int(dir.Fd()), leaf, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
@@ -172,15 +175,15 @@ func historyLeafIdentity(dir *os.File, leaf string) (captureIdentity, bool, erro
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return captureIdentity{}, true, fmt.Errorf("history leaf %q is not regular", leaf)
 	}
-	return captureIdentity{Device: uint64(st.Dev), Inode: uint64(st.Ino)}, true, nil
+	return captureIdentity{Device: devices.device(uint64(st.Dev)), Inode: uint64(st.Ino)}, true, nil
 }
 
-func openHistoryIdentity(dir *os.File, leaf string, expected captureIdentity) (*os.File, error) {
+func openHistoryIdentity(dir *os.File, leaf string, expected captureIdentity, devices deviceMap) (*os.File, error) {
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
-	actual, err := historyFileIdentity(file)
+	actual, err := historyFileIdentity(file, devices)
 	if err != nil {
 		file.Close()
 		return nil, err
@@ -282,7 +285,7 @@ func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, be
 			}
 			return nil, captureIdentity{}, errors.Join(err, cleanupErr, closeErr)
 		}
-		_, exists, leafErr := historyLeafIdentity(dir, id.stageLeaf())
+		_, exists, leafErr := historyLeafIdentity(dir, id.stageLeaf(), f.deviceMap())
 		if leafErr == nil && !exists {
 			f.unregisterCreatingHistoryStage(id, binding)
 		} else {
@@ -290,7 +293,7 @@ func (f *Folder) cloneTrackedHistorySnapshot(src, dir *os.File, id historyID, be
 		}
 		return nil, captureIdentity{}, errors.Join(err, leafErr)
 	}
-	identity, identityErr := historyFileIdentity(stage)
+	identity, identityErr := historyFileIdentity(stage, f.deviceMap())
 	if identityErr == nil && (identity.Device != binding.Device || identity.Inode == 0) {
 		identityErr = errCloneChanged
 	}
@@ -473,7 +476,7 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 	}
 	if sourceExists {
 		defer sourceFile.Close()
-		identity, err := historyFileIdentity(sourceFile)
+		identity, err := historyFileIdentity(sourceFile, f.deviceMap())
 		if err != nil {
 			return err
 		}
@@ -497,6 +500,7 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 	if err != nil {
 		return err
 	}
+	dirDev = f.deviceMap().device(dirDev)
 	if dirDev != g.Binding.Device {
 		return historyEvidenceError("history directory is on a different device")
 	}
@@ -530,7 +534,7 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 	}
 
 	carrierLeaf := t.ID.carrierLeaf()
-	carrierIdentity, carrierExists, err := historyLeafIdentity(historyDir, carrierLeaf)
+	carrierIdentity, carrierExists, err := historyLeafIdentity(historyDir, carrierLeaf, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -556,7 +560,7 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 		}
 	}
 
-	carrier, err := openHistoryIdentity(historyDir, carrierLeaf, e.Identity)
+	carrier, err := openHistoryIdentity(historyDir, carrierLeaf, e.Identity, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -567,7 +571,7 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 	if err = carrier.Close(); err != nil {
 		return err
 	}
-	carrierIdentity, carrierExists, err = historyLeafIdentity(historyDir, carrierLeaf)
+	carrierIdentity, carrierExists, err = historyLeafIdentity(historyDir, carrierLeaf, f.deviceMap())
 	if err != nil || !carrierExists || carrierIdentity != e.Identity {
 		if err == nil {
 			err = historyEvidenceError("history carrier changed before manifest installation")
@@ -599,19 +603,19 @@ func (f *Folder) handoffHistoryCapture(g groupIntent, ordinal int, e groupIntent
 func (f *Folder) finalizeHistorySnapshot(dir *os.File, e groupIntentEntry, t *historyTicket) error {
 	stageLeaf, snapshotLeaf := t.ID.stageLeaf(), t.ID.snapshotLeaf()
 	if t.Snapshot == (captureIdentity{}) {
-		if err := historyLeafAbsent(dir, stageLeaf); err != nil {
+		if err := historyLeafAbsent(dir, stageLeaf, f.deviceMap()); err != nil {
 			return historyEvidenceError("unexpected unpromised history stage")
 		}
-		if err := historyLeafAbsent(dir, snapshotLeaf); err != nil {
+		if err := historyLeafAbsent(dir, snapshotLeaf, f.deviceMap()); err != nil {
 			return historyEvidenceError("unexpected unpromised history snapshot")
 		}
 		return nil
 	}
-	stageIdentity, stageExists, err := historyLeafIdentity(dir, stageLeaf)
+	stageIdentity, stageExists, err := historyLeafIdentity(dir, stageLeaf, f.deviceMap())
 	if err != nil {
 		return err
 	}
-	snapshotIdentity, snapshotExists, err := historyLeafIdentity(dir, snapshotLeaf)
+	snapshotIdentity, snapshotExists, err := historyLeafIdentity(dir, snapshotLeaf, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -628,11 +632,11 @@ func (f *Folder) finalizeHistorySnapshot(dir *os.File, e groupIntentEntry, t *hi
 		return historyEvidenceError("promised history snapshot is missing")
 	}
 	if stageExists {
-		stage, err := openHistoryIdentity(dir, stageLeaf, t.Snapshot)
+		stage, err := openHistoryIdentity(dir, stageLeaf, t.Snapshot, f.deviceMap())
 		if err != nil {
 			return err
 		}
-		if err = verifyHistorySnapshotFile(dir, stageLeaf, stage, e.Before); err != nil {
+		if err = verifyHistorySnapshotFile(dir, stageLeaf, stage, e.Before, f.deviceMap()); err != nil {
 			stage.Close()
 			return err
 		}
@@ -648,12 +652,12 @@ func (f *Folder) finalizeHistorySnapshot(dir *os.File, e groupIntentEntry, t *hi
 			return err
 		}
 	}
-	snapshot, err := openHistoryIdentity(dir, snapshotLeaf, t.Snapshot)
+	snapshot, err := openHistoryIdentity(dir, snapshotLeaf, t.Snapshot, f.deviceMap())
 	if err != nil {
 		return err
 	}
 	defer snapshot.Close()
-	if err = verifyHistorySnapshotFile(dir, snapshotLeaf, snapshot, e.Before); err != nil {
+	if err = verifyHistorySnapshotFile(dir, snapshotLeaf, snapshot, e.Before, f.deviceMap()); err != nil {
 		return err
 	}
 	return f.persistHooks.durableFile(snapshot, "history-snapshot")
@@ -663,7 +667,7 @@ func cRenameNoReplace(dir *os.File, from, to string) error {
 	return renameNoReplace(dir, from, dir, to)
 }
 
-func verifyHistorySnapshotFile(dir *os.File, leaf string, file *os.File, before *FileInfo) error {
+func verifyHistorySnapshotFile(dir *os.File, leaf string, file *os.File, before *FileInfo, devices deviceMap) error {
 	if before == nil {
 		return historyEvidenceError("history snapshot has no Before metadata")
 	}
@@ -674,7 +678,7 @@ func verifyHistorySnapshotFile(dir *os.File, leaf string, file *os.File, before 
 	if !info.Mode().IsRegular() || info.Size() != before.Size || info.Mode().Perm() != 0o600 {
 		return historyEvidenceError("history snapshot metadata differs")
 	}
-	identity, err := historyFileIdentity(file)
+	identity, err := historyFileIdentity(file, devices)
 	if err != nil {
 		return err
 	}
@@ -692,7 +696,7 @@ func verifyHistorySnapshotFile(dir *os.File, leaf string, file *os.File, before 
 	if !strings.EqualFold(hash, before.Hash) || scanStatFromInfo(info) != scanStatFromInfo(after) {
 		return historyEvidenceError("promised history snapshot contents differ")
 	}
-	actual, exists, err := historyLeafIdentity(dir, leaf)
+	actual, exists, err := historyLeafIdentity(dir, leaf, devices)
 	if err != nil || !exists || actual != identity {
 		if err == nil {
 			err = historyEvidenceError("history snapshot leaf changed during verification")
@@ -711,7 +715,7 @@ func (f *Folder) verifyHistorySourceBeforeG2(g groupIntent, e groupIntentEntry, 
 		return err
 	}
 	defer file.Close()
-	identity, err := historyFileIdentity(file)
+	identity, err := historyFileIdentity(file, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -766,26 +770,26 @@ func (f *Folder) validateGroupHistoryStages(g groupIntent) error {
 			if t.stage != nil {
 				return historyEvidenceError("unpromised history stage descriptor")
 			}
-			if err = historyLeafAbsent(dir, t.ID.stageLeaf()); err != nil {
+			if err = historyLeafAbsent(dir, t.ID.stageLeaf(), f.deviceMap()); err != nil {
 				return historyEvidenceError("unpromised history stage exists")
 			}
 		} else {
 			if t.stage == nil {
 				return historyEvidenceError("promised history stage descriptor is absent")
 			}
-			identity, e2 := historyFileIdentity(t.stage)
+			identity, e2 := historyFileIdentity(t.stage, f.deviceMap())
 			if e2 != nil || identity != t.Snapshot {
 				if e2 == nil {
 					e2 = errCloneChanged
 				}
 				return e2
 			}
-			if err = verifyHistorySnapshotFile(dir, t.ID.stageLeaf(), t.stage, e.Before); err != nil {
+			if err = verifyHistorySnapshotFile(dir, t.ID.stageLeaf(), t.stage, e.Before, f.deviceMap()); err != nil {
 				return err
 			}
 		}
 		for _, leaf := range []string{t.ID.carrierLeaf(), t.ID.snapshotLeaf(), t.ID.manifestLeaf()} {
-			if err = historyLeafAbsent(dir, leaf); err != nil {
+			if err = historyLeafAbsent(dir, leaf, f.deviceMap()); err != nil {
 				return fmt.Errorf("history identity collision: %w", err)
 			}
 		}
@@ -811,12 +815,12 @@ func (f *Folder) discardRolledBackHistory(g groupIntent, e groupIntentEntry) err
 	}
 	defer dir.Close()
 	for _, leaf := range []string{t.ID.carrierLeaf(), t.ID.snapshotLeaf(), t.ID.manifestLeaf()} {
-		if err = historyLeafAbsent(dir, leaf); err != nil {
+		if err = historyLeafAbsent(dir, leaf, f.deviceMap()); err != nil {
 			return historyEvidenceError("uncommitted history has a finalized object")
 		}
 	}
 	stageLeaf := t.ID.stageLeaf()
-	stageIdentity, stageExists, err := historyLeafIdentity(dir, stageLeaf)
+	stageIdentity, stageExists, err := historyLeafIdentity(dir, stageLeaf, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -828,11 +832,11 @@ func (f *Folder) discardRolledBackHistory(g groupIntent, e groupIntentEntry) err
 		if stageIdentity != t.Snapshot {
 			return historyEvidenceError("rollback stage identity differs from ticket")
 		}
-		stage, openErr := openHistoryIdentity(dir, stageLeaf, t.Snapshot)
+		stage, openErr := openHistoryIdentity(dir, stageLeaf, t.Snapshot, f.deviceMap())
 		if openErr != nil {
 			return openErr
 		}
-		if err = verifyHistorySnapshotFile(dir, stageLeaf, stage, e.Before); err != nil {
+		if err = verifyHistorySnapshotFile(dir, stageLeaf, stage, e.Before, f.deviceMap()); err != nil {
 			stage.Close()
 			return err
 		}
@@ -847,7 +851,7 @@ func (f *Folder) discardRolledBackHistory(g groupIntent, e groupIntentEntry) err
 	if err = f.syncHistoryDirectory(dir); err != nil {
 		return err
 	}
-	return historyLeafAbsent(dir, stageLeaf)
+	return historyLeafAbsent(dir, stageLeaf, f.deviceMap())
 }
 
 func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) error {
@@ -862,7 +866,7 @@ func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) e
 	}
 	if sourceExists {
 		defer source.Close()
-		identity, err := historyFileIdentity(source)
+		identity, err := historyFileIdentity(source, f.deviceMap())
 		if err != nil {
 			return err
 		}
@@ -877,7 +881,7 @@ func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) e
 	}
 	if destinationExists {
 		defer destination.Close()
-		identity, err := historyFileIdentity(destination)
+		identity, err := historyFileIdentity(destination, f.deviceMap())
 		if err != nil {
 			return err
 		}
@@ -900,7 +904,7 @@ func (f *Folder) handoffVisibleHistoryConflict(c *capture, e groupIntentEntry) e
 	if err != nil {
 		return err
 	}
-	identity, err := historyFileIdentity(installed)
+	identity, err := historyFileIdentity(installed, f.deviceMap())
 	closeErr := installed.Close()
 	if err != nil {
 		return err

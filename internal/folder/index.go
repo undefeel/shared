@@ -147,6 +147,7 @@ type Folder struct {
 
 	root                *rootFS
 	binding             rootBinding // mu
+	volume              string      // mu; volume UUID verified with the binding, "" when unsupported or legacy
 	blocked             *RootError  // mu
 	confirmedGeneration uint64      // mu; invalidates work across explicit confirmation
 
@@ -213,6 +214,7 @@ type persistHooks struct {
 type persisted struct {
 	Schema              int         `json:"schema"`
 	Binding             rootBinding `json:"binding"`
+	VolumeUUID          string      `json:"volume_uuid,omitempty"`
 	Blocked             *RootError  `json:"blocked,omitempty"`
 	ConfirmedGeneration uint64      `json:"confirmed_generation,omitempty"`
 	Generation          uint64      `json:"generation,omitempty"`
@@ -260,7 +262,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 	f.files, f.hashCache = map[string]*FileInfo{}, map[string]scanHashCache{}
 	f.seq, f.changed = uint64(time.Now().UnixNano()), make(chan struct{})
 	p := storePersisted(store.state)
-	f.binding, f.blocked, f.confirmedGeneration = p.Binding, p.Blocked, p.ConfirmedGeneration
+	f.binding, f.volume, f.blocked, f.confirmedGeneration = p.Binding, p.VolumeUUID, p.Blocked, p.ConfirmedGeneration
 	f.clock, f.generation, f.durableGeneration = p.Clock, p.Generation, p.Generation
 	for _, fi := range p.Files {
 		f.files[fi.Name] = fi
@@ -279,6 +281,11 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 		f.scanMu.Lock()
 		err = f.latchHistoryStageAmbiguous(f.recoverApplyIntent())
 		f.scanMu.Unlock()
+	}
+	// Only a verified, recovered, unlatched root upgrades a legacy binding: the
+	// control append must not overtake a pending intent's generation.
+	if err == nil && f.rootTrusted() {
+		err = f.upgradeRootVolume()
 	}
 	if err == nil && f.rootTrusted() && !f.historyBlocked() {
 		// Восстановление интентов закончено: оставшиеся после краха
@@ -302,7 +309,7 @@ func Open(root, statePath, me string, logger *log.Logger) (*Folder, error) {
 
 func storePersisted(s storeSnapshot) persisted {
 	p := persisted{Schema: 2, Generation: s.Generation, Clock: s.Clock, Binding: s.Control.Binding,
-		Blocked: s.Control.Blocked, ConfirmedGeneration: s.Control.ConfirmedGeneration}
+		VolumeUUID: s.Control.VolumeUUID, Blocked: s.Control.Blocked, ConfirmedGeneration: s.Control.ConfirmedGeneration}
 	for _, v := range s.Files {
 		fi := &FileInfo{Name: v.Name, Disk: v.Disk, Hash: v.Hash, Size: v.Size, ModTime: v.ModTime, Exec: v.Exec, Deleted: v.Deleted, Version: Vector{}}
 		for _, pair := range v.Version {
@@ -350,7 +357,7 @@ func openLegacy(root, statePath, me string, logger *log.Logger, hooks persistHoo
 		if p.Schema != 0 && p.Schema != 2 {
 			return nil, errors.New("unsupported index schema")
 		}
-		f.binding, f.blocked, f.confirmedGeneration = p.Binding, p.Blocked, p.ConfirmedGeneration
+		f.binding, f.volume, f.blocked, f.confirmedGeneration = p.Binding, p.VolumeUUID, p.Blocked, p.ConfirmedGeneration
 		f.clock = p.Clock
 		f.generation, f.durableGeneration = p.Generation, p.Generation
 		seen := make(map[string]bool, len(p.Files))
@@ -435,7 +442,7 @@ func (f *Folder) saveLocked() error {
 // persistLocked appends one durable delta (JSON only while migrating); caller holds saveMu.
 func (f *Folder) persistLocked(p persisted) error {
 	f.mu.Lock()
-	p.Schema, p.Binding, p.ConfirmedGeneration = 2, f.binding, f.confirmedGeneration
+	p.Schema, p.Binding, p.VolumeUUID, p.ConfirmedGeneration = 2, f.binding, f.volume, f.confirmedGeneration
 	if f.blocked != nil {
 		c := *f.blocked
 		p.Blocked = &c
@@ -498,7 +505,7 @@ func (f *Folder) persistStore(p persisted) error {
 		}
 	}
 	c := s.state.Control
-	c.Binding, c.Blocked, c.ConfirmedGeneration = p.Binding, p.Blocked, p.ConfirmedGeneration
+	c.Binding, c.VolumeUUID, c.Blocked, c.ConfirmedGeneration = p.Binding, p.VolumeUUID, p.Blocked, p.ConfirmedGeneration
 	frame := storeFrame{Kind: "Control", PreviousGeneration: s.state.Generation, Generation: s.state.Generation + 1, Clock: p.Clock, Control: &c}
 	old := make(map[string]storeFile, len(s.state.Files))
 	for _, v := range s.state.Files {

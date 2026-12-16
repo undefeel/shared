@@ -121,7 +121,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		return "", historyError(HistoryUnavailable, "history object is unavailable", err)
 	}
 	defer source.Close()
-	observation, err := observeHistoryFile(ctx, source, expectedIdentity)
+	observation, err := observeHistoryFile(ctx, source, expectedIdentity, f.deviceMap())
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "history object failed identity, stability, or hash validation", err)
 	}
@@ -185,7 +185,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		}
 	}()
 
-	stageObservation, err := observeHistoryFile(ctx, stage, captureIdentity{})
+	stageObservation, err := observeHistoryFile(ctx, stage, captureIdentity{}, f.deviceMap())
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "restore stage failed stability validation", err)
 	}
@@ -195,7 +195,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if err = stage.Chmod(incomingMode(0, false, outputExec)); err != nil {
 		return "", historyError(HistoryUnavailable, "restore executable mode could not be applied", err)
 	}
-	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, scanStat{})
+	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, scanStat{}, f.deviceMap())
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "restore stage failed post-mode verification", err)
 	}
@@ -205,7 +205,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	if err = f.persistHooks.durableFile(stage, "history-restore"); err != nil {
 		return "", historyError(HistoryUnavailable, "restore stage could not be durably flushed", err)
 	}
-	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence)
+	stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence, f.deviceMap())
 	if err != nil {
 		return "", historyError(HistoryUnavailable, "restore stage changed during durable flush", err)
 	}
@@ -235,14 +235,14 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if err = verifyHistoryLeaf(historyDir, sourceLeaf, source); err != nil {
 			return "", historyError(HistoryUnavailable, "retained source identity changed before restore verification", err)
 		}
-		sourceAfter, sourceErr := observeHistoryFile(ctx, source, expectedIdentity)
+		sourceAfter, sourceErr := observeHistoryFile(ctx, source, expectedIdentity, f.deviceMap())
 		if sourceErr != nil || sourceAfter.hash != observation.hash || sourceAfter.state != observation.state {
 			return "", historyError(HistoryUnavailable, "retained source changed during restore", sourceErr)
 		}
 		if err = verifyHistoryLeaf(historyDir, sourceLeaf, source); err != nil {
 			return "", historyError(HistoryUnavailable, "retained source identity changed during final verification", err)
 		}
-		stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence)
+		stageFence, err = verifyHistoryRestoreStage(ctx, parent, stageLeaf, stage, stageObservation.identity, observation.info.Size(), expectedHash, outputExec, stageFence, f.deviceMap())
 		if err != nil {
 			return "", historyError(HistoryUnavailable, "restore stage changed during final source verification", err)
 		}
@@ -250,7 +250,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 		if manifestErr != nil || !sameHistoryManifest(currentManifest, manifest) {
 			return "", historyError(HistoryStale, "history entry changed before restore publish", manifestErr)
 		}
-		if err = verifyHistoryRestoreParent(f.root, parents, f.binding); err != nil {
+		if err = verifyHistoryRestoreParent(f.root, parents, f.rootIdentity()); err != nil {
 			return "", historyError(HistoryUnavailable, "restore parent changed before publish", err)
 		}
 		if err = verifyHistoryDirStillActive(f, historyDir); err != nil {
@@ -321,7 +321,7 @@ func (f *Folder) RestoreHistory(ctx context.Context, generation uint64, id, vari
 	return "", historyErrorf(HistoryUnavailable, "no collision-free restore name was available")
 }
 
-func verifyHistoryRestoreStage(ctx context.Context, parent *os.File, leaf string, stage *os.File, expectedIdentity captureIdentity, expectedSize int64, expectedHash string, exec bool, previous scanStat) (scanStat, error) {
+func verifyHistoryRestoreStage(ctx context.Context, parent *os.File, leaf string, stage *os.File, expectedIdentity captureIdentity, expectedSize int64, expectedHash string, exec bool, previous scanStat, devices deviceMap) (scanStat, error) {
 	if err := ctx.Err(); err != nil {
 		return scanStat{}, err
 	}
@@ -333,7 +333,7 @@ func verifyHistoryRestoreStage(ctx context.Context, parent *os.File, leaf string
 		return scanStat{}, err
 	}
 	state := scanStatFromInfo(info)
-	identity := captureIdentity{Device: state.dev, Inode: state.ino}
+	identity := captureIdentity{Device: devices.device(state.dev), Inode: state.ino}
 	wantMode := incomingMode(0, false, exec)
 	if !info.Mode().IsRegular() || identity != expectedIdentity || info.Size() != expectedSize ||
 		info.Mode().Perm() != wantMode || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
@@ -342,7 +342,7 @@ func verifyHistoryRestoreStage(ctx context.Context, parent *os.File, leaf string
 	if previous != (scanStat{}) && state == previous {
 		return state, nil
 	}
-	observation, err := observeHistoryFile(ctx, stage, expectedIdentity)
+	observation, err := observeHistoryFile(ctx, stage, expectedIdentity, devices)
 	if err != nil {
 		return scanStat{}, err
 	}
@@ -395,7 +395,7 @@ func (f *Folder) historyRestorePreflight(ctx context.Context, generation uint64,
 	var actual captureIdentity
 	if statErr == nil {
 		state := scanStatFromInfo(info)
-		actual = captureIdentity{Device: state.dev, Inode: state.ino}
+		actual = captureIdentity{Device: f.deviceMap().device(state.dev), Inode: state.ino}
 	}
 	closeErr := file.Close()
 	if statErr != nil {
@@ -421,7 +421,7 @@ func sameHistoryManifest(a, b historyManifest) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func observeHistoryFile(ctx context.Context, file *os.File, expected captureIdentity) (historyFileObservation, error) {
+func observeHistoryFile(ctx context.Context, file *os.File, expected captureIdentity, devices deviceMap) (historyFileObservation, error) {
 	before, err := file.Stat()
 	if err != nil {
 		return historyFileObservation{}, err
@@ -430,7 +430,7 @@ func observeHistoryFile(ctx context.Context, file *os.File, expected captureIden
 		return historyFileObservation{}, fmt.Errorf("history source is not a regular file")
 	}
 	stateBefore := scanStatFromInfo(before)
-	identity := captureIdentity{Device: stateBefore.dev, Inode: stateBefore.ino}
+	identity := captureIdentity{Device: devices.device(stateBefore.dev), Inode: stateBefore.ino}
 	if expected != (captureIdentity{}) && identity != expected {
 		return historyFileObservation{}, fmt.Errorf("history object identity differs from its manifest")
 	}
@@ -557,11 +557,11 @@ func openHistoryRestoreParent(root *rootFS, relative string, device uint64) ([]h
 		return nil, err
 	}
 	rootState := scanStatFromInfo(rootInfo)
-	if rootState.dev != device {
+	if root.device(rootState.dev) != device {
 		rootDir.Close()
 		return nil, errors.New("restore root device changed")
 	}
-	parents := []historyRestoreParent{{path: ".", dir: rootDir, identity: captureIdentity{Device: rootState.dev, Inode: rootState.ino}}}
+	parents := []historyRestoreParent{{path: ".", dir: rootDir, identity: captureIdentity{Device: root.device(rootState.dev), Inode: rootState.ino}}}
 	if relative == "." {
 		return parents, nil
 	}
@@ -597,13 +597,13 @@ func openHistoryRestoreParent(root *rootFS, relative string, device uint64) ([]h
 			return nil, err
 		}
 		state := scanStatFromInfo(info)
-		if !info.IsDir() || state.dev != device {
+		if !info.IsDir() || root.device(state.dev) != device {
 			dir.Close()
 			closeHistoryRestoreParents(parents)
 			return nil, errors.New("restore parent crosses a mount or is not a directory")
 		}
-		parentIdentity, err := historyDirEntryIdentity(current, actualComponent)
-		if err != nil || parentIdentity != (captureIdentity{Device: state.dev, Inode: state.ino}) {
+		parentIdentity, err := historyDirEntryIdentity(current, actualComponent, root.devices)
+		if err != nil || parentIdentity != (captureIdentity{Device: root.device(state.dev), Inode: state.ino}) {
 			dir.Close()
 			closeHistoryRestoreParents(parents)
 			if err != nil {
@@ -650,7 +650,7 @@ func restoreDirectoryComponent(parent *os.File, requested string) (string, error
 	return requested, nil
 }
 
-func historyDirEntryIdentity(parent *os.File, leaf string) (captureIdentity, error) {
+func historyDirEntryIdentity(parent *os.File, leaf string, devices deviceMap) (captureIdentity, error) {
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(parent.Fd()), leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return captureIdentity{}, err
@@ -658,18 +658,18 @@ func historyDirEntryIdentity(parent *os.File, leaf string) (captureIdentity, err
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return captureIdentity{}, errors.New("restore parent component is not a directory")
 	}
-	return captureIdentity{Device: uint64(st.Dev), Inode: uint64(st.Ino)}, nil
+	return captureIdentity{Device: devices.device(uint64(st.Dev)), Inode: uint64(st.Ino)}, nil
 }
 
-func verifyHistoryRestoreParent(root *rootFS, parents []historyRestoreParent, binding rootBinding) error {
+func verifyHistoryRestoreParent(root *rootFS, parents []historyRestoreParent, identity rootIdentity) error {
 	if len(parents) == 0 || root == nil || root.root == nil {
 		return errors.New("restore parent is unavailable")
 	}
-	currentBinding, err := bindingOf(root, binding.Path)
-	if err != nil || currentBinding != binding {
-		if err != nil {
-			return err
-		}
+	same, err := confirmRoot(root, identity)
+	if err != nil {
+		return err
+	}
+	if !same {
 		return errors.New("restore root identity changed")
 	}
 	for _, expected := range parents {
@@ -686,7 +686,7 @@ func verifyHistoryRestoreParent(root *rootFS, parents []historyRestoreParent, bi
 			return closeErr
 		}
 		state := scanStatFromInfo(info)
-		if !info.IsDir() || (captureIdentity{Device: state.dev, Inode: state.ino}) != expected.identity {
+		if !info.IsDir() || (captureIdentity{Device: root.device(state.dev), Inode: state.ino}) != expected.identity {
 			return errors.New("restore parent identity changed")
 		}
 	}

@@ -24,8 +24,10 @@ type capture struct {
 	parent             *os.File
 	Original, Recovery string // relative Disk paths; may be NFD
 	ops                platformFSOps
-	savedIdentity      *captureIdentity
-	identity           os.FileInfo // dev/ino from the descriptor opened by take
+	// devices keeps captured identities in the durable units of the root.
+	devices       deviceMap
+	savedIdentity *captureIdentity
+	identity      os.FileInfo // dev/ino from the descriptor opened by take
 }
 
 func captureToken() string {
@@ -50,7 +52,7 @@ func (r *rootFS) openCapture(original, recovery string, identity ...captureIdent
 	if err != nil {
 		return nil, err
 	}
-	c := &capture{parent: p, Original: original, Recovery: recovery, ops: platformOps()}
+	c := &capture{parent: p, Original: original, Recovery: recovery, ops: platformOps(), devices: r.devices}
 	if len(identity) == 1 {
 		c.savedIdentity = &identity[0]
 	}
@@ -70,7 +72,7 @@ func (c *capture) take() error {
 		return err
 	}
 	if c.savedIdentity != nil {
-		identity, identityErr := historyFileIdentity(f)
+		identity, identityErr := historyFileIdentity(f, c.devices)
 		if identityErr != nil {
 			return identityErr
 		}
@@ -86,7 +88,7 @@ func (c *capture) take() error {
 		if identityErr != nil {
 			return identityErr
 		}
-		identity, identityErr := historyFileIdentity(captured)
+		identity, identityErr := historyFileIdentity(captured, c.devices)
 		captured.Close()
 		if identityErr != nil {
 			return identityErr
@@ -136,7 +138,7 @@ func (c *capture) discard() error {
 		if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 			return err
 		}
-		same = *c.savedIdentity == (captureIdentity{uint64(st.Dev), uint64(st.Ino)})
+		same = *c.savedIdentity == (captureIdentity{c.devices.device(uint64(st.Dev)), uint64(st.Ino)})
 	}
 	if !same {
 		return fmt.Errorf("%w: %s", errCaptureIdentity, c.Recovery)

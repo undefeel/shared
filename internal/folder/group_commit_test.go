@@ -314,7 +314,7 @@ func TestGroupCommitCaptureCleanup(t *testing.T) {
 	if err != nil || manifest.State != "protected-conflict" {
 		t.Fatalf("legacy manifest: %+v %v", manifest, err)
 	}
-	carrier, err := openHistoryIdentity(historyFD, ticket.ID.carrierLeaf(), j.Identity)
+	carrier, err := openHistoryIdentity(historyFD, ticket.ID.carrierLeaf(), j.Identity, deviceMap{})
 	if err != nil {
 		t.Fatal(err)
 	}

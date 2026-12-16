@@ -94,7 +94,7 @@ func legacySnapshot(data []byte, now time.Time) (storeSnapshot, error) {
 		return s, fmt.Errorf("unsupported legacy index schema")
 	}
 	s.Generation, s.Clock = p.Generation, p.Clock
-	s.Control = storeControl{Binding: p.Binding, Blocked: p.Blocked, ConfirmedGeneration: p.ConfirmedGeneration}
+	s.Control = storeControl{Binding: p.Binding, VolumeUUID: p.VolumeUUID, Blocked: p.Blocked, ConfirmedGeneration: p.ConfirmedGeneration}
 	for _, f := range p.Files {
 		if f == nil {
 			return s, codecError()
