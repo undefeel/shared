@@ -11,7 +11,7 @@ import (
 
 // The volume UUID must come from the pinned descriptor alone: the same
 // filesystem seen through two independent descriptors, an unrelated directory
-// on that volumes, and the same descriptors after the root directory was
+// on that volume, and the same descriptors after the root directory was
 // renamed all have to agree.
 func TestRootVolumeUUIDStableAcrossDescriptorsAndRename(t *testing.T) {
 	base := t.TempDir()
@@ -43,9 +43,6 @@ func TestRootVolumeUUIDStableAcrossDescriptorsAndRename(t *testing.T) {
 	if uuid == strings.Repeat("0", 32) {
 		t.Fatalf("uuid = %q, want a nonzero volume UUID", uuid)
 	}
-	// One-off evidence: compare this value with
-	// diskutil info <temporary directory volume> while reviewing.
-	t.Logf("temporary volume uuid %s", uuid)
 
 	duplicate, err := rootVolumeUUID(second.root)
 	if err != nil {

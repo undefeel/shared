@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -53,6 +54,7 @@ func rootVolumeUUID(file *os.File) (string, error) {
 		uintptr(len(buf)),
 		0, // options
 		0)
+	runtime.KeepAlive(file)
 	if errno != 0 {
 		if errors.Is(errno, unix.ENOTSUP) {
 			return "", nil
