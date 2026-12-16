@@ -51,7 +51,7 @@ func (f *Folder) inspectHistoryItem(dir *os.File, m historyManifest) (historyIte
 		return historyItem{}, fmt.Errorf("history manifest %s has an incomplete deletion", m.ID)
 	}
 
-	carrierSize, carrierHash, carrierExec, _, err := inspectHistoryObject(dir, m.ID.carrierLeaf(), m.Carrier)
+	carrierSize, carrierHash, carrierExec, _, err := inspectHistoryObject(dir, m.ID.carrierLeaf(), m.Carrier, f.deviceMap())
 	if err != nil {
 		return historyItem{}, fmt.Errorf("inspect history carrier %s: %w", m.ID, err)
 	}
@@ -70,7 +70,7 @@ func (f *Folder) inspectHistoryItem(dir *os.File, m historyManifest) (historyIte
 	var snapshotHash string
 	if hasSnapshot {
 		var snapshotMode os.FileMode
-		snapshotSize, snapshotHash, _, snapshotMode, err = inspectHistoryObject(dir, m.ID.snapshotLeaf(), m.Snapshot)
+		snapshotSize, snapshotHash, _, snapshotMode, err = inspectHistoryObject(dir, m.ID.snapshotLeaf(), m.Snapshot, f.deviceMap())
 		if err != nil {
 			return historyItem{}, fmt.Errorf("inspect history snapshot %s: %w", m.ID, err)
 		}
@@ -172,7 +172,7 @@ func sortHistoryItems(items []historyItem) {
 // inspectHistoryObject reads and hashes one no-follow regular-file descriptor.
 // stableHash rejects changes during the read; the post-read fstat binds the
 // observed bytes to the identity recorded by the manifest.
-func inspectHistoryObject(dir *os.File, leaf string, expected captureIdentity) (size int64, hash string, executable bool, mode os.FileMode, err error) {
+func inspectHistoryObject(dir *os.File, leaf string, expected captureIdentity, devices deviceMap) (size int64, hash string, executable bool, mode os.FileMode, err error) {
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if err != nil {
 		return 0, "", false, 0, err
@@ -190,7 +190,7 @@ func inspectHistoryObject(dir *os.File, leaf string, expected captureIdentity) (
 	if closeErr != nil {
 		return 0, "", false, 0, closeErr
 	}
-	actual := captureIdentity{Device: uint64(st.Dev), Inode: uint64(st.Ino)}
+	actual := captureIdentity{Device: devices.device(uint64(st.Dev)), Inode: uint64(st.Ino)}
 	if actual != expected {
 		return 0, "", false, 0, fmt.Errorf("object identity differs from manifest")
 	}

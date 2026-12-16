@@ -71,7 +71,7 @@ func (s *stagedPayload) pendingTransferIntent(f *Folder) bool {
 	if err != nil {
 		return true
 	}
-	want := captureIdentity{Device: dev, Inode: ino}
+	want := captureIdentity{Device: f.deviceMap().device(dev), Inode: ino}
 	for _, entry := range intent.Entries {
 		if entry.Tmp == s.name && entry.IncomingIdentity == want {
 			return true

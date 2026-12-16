@@ -86,7 +86,13 @@ func TestRootIdentityChange(t *testing.T) {
 			case "path":
 				f.Root = t.TempDir()
 			case "device":
-				f.binding.Device++
+				// A recorded volume UUID decides the volume, so a renumbered
+				// device alone no longer latches; without one it still must.
+				if f.volume != "" {
+					f.volume = "00112233445566778899aabbccddeeff"
+				} else {
+					f.binding.Device++
+				}
 			}
 			requireRootBlocked(t, f)
 		})

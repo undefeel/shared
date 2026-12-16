@@ -676,7 +676,7 @@ func (f *Folder) refreshHistoryPolicyLocked(ctx context.Context, allowedMissing 
 		policy.fail(key, err)
 		return nil, nil, err
 	}
-	directory := captureIdentity{Device: uint64(dirStat.Dev), Inode: uint64(dirStat.Ino)}
+	directory := captureIdentity{Device: f.deviceMap().device(uint64(dirStat.Dev)), Inode: uint64(dirStat.Ino)}
 	if !historyPolicyDirectoryMatches(previous, key, directory) {
 		err = errors.New("owned history directory identity changed for the current binding")
 		policy.fail(key, err)
@@ -817,17 +817,17 @@ func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.F
 			return nil, nil, fmt.Errorf("history manifest %s does not match the current store, root, and generation", id)
 		}
 		leaf := manifestLeaves[id]
-		manifestStamp, statErr := statHistoryPolicyLeaf(dir, leaf, captureIdentity{})
+		manifestStamp, statErr := statHistoryPolicyLeaf(dir, leaf, captureIdentity{}, f.deviceMap())
 		if statErr != nil {
 			return nil, nil, fmt.Errorf("stat history manifest %s: %w", id, statErr)
 		}
 		var carrierStamp, snapshotStamp scanStat
-		carrierStamp, statErr = statHistoryPolicyLeaf(dir, id.carrierLeaf(), m.Carrier)
+		carrierStamp, statErr = statHistoryPolicyLeaf(dir, id.carrierLeaf(), m.Carrier, f.deviceMap())
 		if statErr != nil {
 			return nil, nil, fmt.Errorf("stat history carrier %s: %w", id, statErr)
 		}
 		if m.Snapshot != (captureIdentity{}) {
-			snapshotStamp, statErr = statHistoryPolicyLeaf(dir, id.snapshotLeaf(), m.Snapshot)
+			snapshotStamp, statErr = statHistoryPolicyLeaf(dir, id.snapshotLeaf(), m.Snapshot, f.deviceMap())
 			if statErr != nil {
 				return nil, nil, fmt.Errorf("stat history snapshot %s: %w", id, statErr)
 			}
@@ -845,17 +845,17 @@ func (f *Folder) readHistoryPolicyInventoryLocked(ctx context.Context, dir *os.F
 			if inspectErr != nil {
 				return nil, nil, inspectErr
 			}
-			afterManifest, afterErr := statHistoryPolicyLeaf(dir, leaf, captureIdentity{})
+			afterManifest, afterErr := statHistoryPolicyLeaf(dir, leaf, captureIdentity{}, f.deviceMap())
 			if afterErr != nil || afterManifest != manifestStamp {
 				return nil, nil, errors.New("history manifest changed while inventory was refreshed")
 			}
-			afterCarrier, afterErr := statHistoryPolicyLeaf(dir, id.carrierLeaf(), m.Carrier)
+			afterCarrier, afterErr := statHistoryPolicyLeaf(dir, id.carrierLeaf(), m.Carrier, f.deviceMap())
 			if afterErr != nil || afterCarrier != carrierStamp {
 				return nil, nil, errors.New("history carrier changed while inventory was refreshed")
 			}
 			var afterSnapshot scanStat
 			if m.Snapshot != (captureIdentity{}) {
-				afterSnapshot, afterErr = statHistoryPolicyLeaf(dir, id.snapshotLeaf(), m.Snapshot)
+				afterSnapshot, afterErr = statHistoryPolicyLeaf(dir, id.snapshotLeaf(), m.Snapshot, f.deviceMap())
 				if afterErr != nil || afterSnapshot != snapshotStamp {
 					return nil, nil, errors.New("history snapshot changed while inventory was refreshed")
 				}
@@ -907,7 +907,7 @@ func historyPolicyObjectID(leaf, prefix string) (historyID, error) {
 	return id, nil
 }
 
-func statHistoryPolicyLeaf(dir *os.File, leaf string, expected captureIdentity) (scanStat, error) {
+func statHistoryPolicyLeaf(dir *os.File, leaf string, expected captureIdentity, devices deviceMap) (scanStat, error) {
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if err != nil {
 		return scanStat{}, err
@@ -918,7 +918,7 @@ func statHistoryPolicyLeaf(dir *os.File, leaf string, expected captureIdentity) 
 		return scanStat{}, statErr
 	}
 	state := scanStatFromInfo(info)
-	identity := captureIdentity{Device: state.dev, Inode: state.ino}
+	identity := captureIdentity{Device: devices.device(state.dev), Inode: state.ino}
 	if !info.Mode().IsRegular() || (expected != (captureIdentity{}) && identity != expected) {
 		_ = file.Close()
 		return scanStat{}, errors.New("history object identity or type differs from its manifest")

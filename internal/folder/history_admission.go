@@ -821,7 +821,7 @@ func (f *Folder) historyInventoryEntriesLocked(ctx context.Context, dir *os.File
 				waitFor = append(waitFor, registration.settled)
 				continue
 			}
-			actual, exists, err := historyLeafIdentity(dir, leaf)
+			actual, exists, err := historyLeafIdentity(dir, leaf, f.deviceMap())
 			if err != nil {
 				return nil, err
 			}

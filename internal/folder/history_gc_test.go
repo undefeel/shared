@@ -530,7 +530,7 @@ func TestHistoryDeleteReplayRejectsChangedAuthority(t *testing.T) {
 func TestHistoryDeleteSnapshotRevalidation(t *testing.T) {
 	fx := newHistoryGCFixture(t)
 	m, _, snapshot := addHistoryGCTestRecord(t, fx, historyID{42}, "replaced", 7, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).UnixNano(), "snapshot", "carrier", true, "retained")
-	expected, err := inspectHistoryDeleteObject(fx.dir, m.ID.snapshotLeaf(), m.Snapshot)
+	expected, err := inspectHistoryDeleteObject(fx.dir, m.ID.snapshotLeaf(), m.Snapshot, fx.folder.deviceMap())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +554,7 @@ func TestHistoryDeleteSnapshotRevalidation(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := unlinkVerifiedHistorySnapshot(fx.dir, expected); err == nil {
+	if err := unlinkVerifiedHistorySnapshot(fx.dir, expected, fx.folder.deviceMap()); err == nil {
 		t.Fatal("snapshot edit after the earlier observation was unlinked")
 	}
 	if got, err := os.ReadFile(snapshot); err != nil || string(got) != "Xnapshot" {

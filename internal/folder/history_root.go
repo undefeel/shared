@@ -25,6 +25,10 @@ type historyOwner struct {
 	Binding rootBinding `json:"binding"`
 	Device  uint64      `json:"device"`
 	Inode   uint64      `json:"inode"`
+	// Volume records the verified volume UUID of the epoch that created the
+	// history. Empty means the marker predates UUID evidence; such history can
+	// only be gated by the binding itself.
+	Volume string `json:"volume,omitempty"`
 }
 
 func historyCollision(format string, args ...any) error {
@@ -146,10 +150,10 @@ func (f *Folder) writeHistoryOwner(dir *os.File, binding rootBinding) error {
 	if err := unix.Fstat(int(dir.Fd()), &st); err != nil {
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o7777 != 0o700 || uint64(st.Dev) != binding.Device {
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o7777 != 0o700 || f.root.device(uint64(st.Dev)) != binding.Device {
 		return historyCollision("new %s directory has unsafe mode or device", historyDir)
 	}
-	owner := historyOwner{Version: historyOwnerVersion, Binding: binding, Device: uint64(st.Dev), Inode: uint64(st.Ino)}
+	owner := historyOwner{Version: historyOwnerVersion, Binding: binding, Device: f.root.device(uint64(st.Dev)), Inode: uint64(st.Ino), Volume: f.rootIdentity().volume}
 	data, err := json.Marshal(owner)
 	if err != nil {
 		return err
@@ -169,7 +173,7 @@ func (f *Folder) writeHistoryOwner(dir *os.File, binding rootBinding) error {
 		var ownerStat unix.Stat_t
 		if err = unix.Fstat(int(file.Fd()), &ownerStat); err != nil {
 			writeErr = err
-		} else if ownerStat.Mode&unix.S_IFMT != unix.S_IFREG || ownerStat.Mode&0o7777 != 0o600 || uint64(ownerStat.Dev) != binding.Device {
+		} else if ownerStat.Mode&unix.S_IFMT != unix.S_IFREG || ownerStat.Mode&0o7777 != 0o600 || f.root.device(uint64(ownerStat.Dev)) != binding.Device {
 			writeErr = historyCollision("new %s owner marker has unsafe mode or device", historyDir)
 		}
 	}
@@ -233,8 +237,13 @@ func (f *Folder) validateHistoryDir(dir *os.File, binding rootBinding) (*os.File
 	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, historyCollision("%s owner marker has trailing or malformed data", historyDir)
 	}
-	if owner.Version != historyOwnerVersion || owner.Binding != binding || owner.Device != uint64(dirStat.Dev) || owner.Inode != uint64(dirStat.Ino) {
+	if owner.Version != historyOwnerVersion || owner.Binding != binding || owner.Device != f.root.device(uint64(dirStat.Dev)) || owner.Inode != uint64(dirStat.Ino) {
 		return nil, historyCollision("%s owner marker does not bind this root and directory", historyDir)
+	}
+	// A different volume can reuse the recorded device number and the root
+	// inode; the marker's volume keeps its history from being inherited.
+	if owner.Volume != "" && owner.Volume != f.rootIdentity().volume {
+		return nil, historyCollision("%s owner marker belongs to another volume", historyDir)
 	}
 	if err = unix.Fstatat(int(dir.Fd()), historyOwnerFile, &namedOwner, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
 		namedOwner.Mode&unix.S_IFMT != unix.S_IFREG || namedOwner.Dev != ownerStat.Dev || namedOwner.Ino != ownerStat.Ino {
@@ -301,15 +310,15 @@ func (f *Folder) observeInitialNoHistoryDirectory() {
 	}
 }
 
-func (f *Folder) validateHistoryCandidate(binding rootBinding) error {
+func (f *Folder) validateHistoryCandidate(identity rootIdentity) error {
 	current, err := openRootFS(f.Root)
 	if err != nil {
 		return ErrScanPending
 	}
-	now, err := bindingOf(current, f.Root)
+	_, now, err := verifyRoot(current, identity)
 	closeErr := current.Close()
-	held, heldErr := bindingOf(f.root, f.Root)
-	if err != nil || closeErr != nil || heldErr != nil || now != binding || held != binding {
+	held, heldErr := confirmRoot(f.root, identity)
+	if err != nil || closeErr != nil || heldErr != nil || !now || !held {
 		return ErrScanPending
 	}
 	return f.validateHistoryRoot()

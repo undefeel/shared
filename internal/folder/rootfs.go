@@ -18,10 +18,55 @@ type rootFS struct {
 	root                *os.File
 	cloneOpsOverride    *cloneFileOps                                  // immutable per-root test seam; nil uses platform clone operations
 	transferOpsOverride func(*os.File, string, *os.File, string) error // immutable per-root rename test seam
-	leaseMu             sync.Mutex
-	leaseCond           *sync.Cond
-	leases              int
-	closing             bool
+	// devices is immutable once the root is verified; it is zero for an
+	// unverified descriptor and then reports kernel units unchanged.
+	devices   deviceMap
+	leaseMu   sync.Mutex
+	leaseCond *sync.Cond
+	leases    int
+	closing   bool
+}
+
+// deviceMap translates kernel device numbers observed on one root volume into
+// the durable logical device recorded in that root's binding. macOS renumbers
+// mount devices across restarts, so the two numbers can denote the same volume;
+// every identity captured on the volume is stored in the recorded units. It is
+// scoped to one root descriptor and never consults a global table.
+type deviceMap struct{ kernel, logical uint64 }
+
+// foreignDevice marks a descriptor on another volume. It can never equal an
+// identity recorded for this root, and it is never zero, which would read as an
+// absent identity elsewhere.
+const foreignDevice = ^uint64(0)
+
+func (m deviceMap) device(dev uint64) uint64 {
+	if m.logical == 0 || m.kernel == 0 {
+		return dev
+	}
+	switch dev {
+	case m.kernel:
+		return m.logical
+	case m.logical:
+		// Another volume whose kernel number was recycled to the number this
+		// root still records. Projecting it onto the root's units would let a
+		// foreign object match recorded identities, so it stays distinct.
+		return foreignDevice
+	}
+	return dev
+}
+
+// pin fixes the observed kernel device and the logical device to report. A zero
+// logical device keeps kernel units, which is what an unsupported filesystem
+// (no volume UUID) and a legacy binding require.
+func (m *deviceMap) pin(kernel, logical uint64) { *m = deviceMap{kernel: kernel, logical: logical} }
+
+// device projects a kernel device number of this root volume. A nil descriptor
+// reports kernel units unchanged.
+func (r *rootFS) device(dev uint64) uint64 {
+	if r == nil {
+		return dev
+	}
+	return r.devices.device(dev)
 }
 
 const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -38,7 +83,7 @@ func (r *rootFS) duplicate() (*rootFS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rootFS{root: file, cloneOpsOverride: r.cloneOpsOverride, transferOpsOverride: r.transferOpsOverride}, nil
+	return &rootFS{root: file, cloneOpsOverride: r.cloneOpsOverride, transferOpsOverride: r.transferOpsOverride, devices: r.devices}, nil
 }
 
 // acquireLease prevents Close from releasing the descriptor while a staged scan uses it.

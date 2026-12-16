@@ -46,7 +46,11 @@ type storeRetired struct {
 	Version []storePair
 }
 type storeControl struct {
-	Binding                           rootBinding
+	Binding rootBinding
+	// VolumeUUID is the volume UUID verified with Binding. Empty means the
+	// binding predates UUID evidence or the filesystem reports none; both keep
+	// the strict device comparison.
+	VolumeUUID                        string
 	Blocked                           *RootError
 	ConfirmedGeneration, PeerSetEpoch uint64
 	ACK                               []storeAck
@@ -98,6 +102,9 @@ func validateStoreFile(f storeFile) error {
 	return validatePairs(f.Version)
 }
 func validateControl(c storeControl) error {
+	if c.VolumeUUID != "" && !validVolumeUUID(c.VolumeUUID) {
+		return codecError()
+	}
 	for i, m := range c.Members {
 		if m.ID == "" || (i > 0 && c.Members[i-1].ID >= m.ID) || (m.Baseline && (m.RemoteEpoch == "" || m.Challenge == "")) {
 			return codecError()

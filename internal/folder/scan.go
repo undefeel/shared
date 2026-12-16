@@ -584,10 +584,11 @@ func (f *Folder) commitScanWithAdmission(found map[string]*FileInfo, patterns []
 		if err != nil {
 			return ErrScanPending
 		}
-		now, err := bindingOf(current, f.Root)
+		identity := f.rootIdentity()
+		_, now, err := verifyRoot(current, identity)
 		closeErr := current.Close()
-		held, heldErr := bindingOf(f.root, f.Root)
-		if err != nil || closeErr != nil || heldErr != nil || now != f.binding || held != f.binding {
+		held, heldErr := confirmRoot(f.root, identity)
+		if err != nil || closeErr != nil || heldErr != nil || !now || !held {
 			return ErrScanPending
 		}
 	} else if err := f.guardRoot(); err != nil {

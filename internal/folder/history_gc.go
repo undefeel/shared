@@ -271,7 +271,7 @@ func (f *Folder) historyDeleteEntry(dir *os.File) error {
 	if err := unix.Fstat(int(dir.Fd()), &st); err != nil {
 		return err
 	}
-	if uint64(st.Dev) != f.binding.Device {
+	if f.deviceMap().device(uint64(st.Dev)) != f.binding.Device {
 		return fmt.Errorf("history directory is not on the bound root device")
 	}
 	if _, err := os.Lstat(f.intentPath()); err == nil {
@@ -315,7 +315,7 @@ func (f *Folder) startHistoryDeletion(dir *os.File, source historyManifest, kind
 		}
 		return false, nil
 	}
-	objects, err := historyDeleteObjects(dir, current)
+	objects, err := historyDeleteObjects(dir, current, f.deviceMap())
 	if err != nil {
 		return false, err
 	}
@@ -330,7 +330,7 @@ func (f *Folder) startHistoryDeletion(dir *os.File, source historyManifest, kind
 			return false, nil
 		}
 	}
-	manifestIdentity, err := historyManifestFileIdentity(dir, current.ID)
+	manifestIdentity, err := historyManifestFileIdentity(dir, current.ID, f.deviceMap())
 	if err != nil {
 		return false, err
 	}
@@ -350,7 +350,7 @@ func (f *Folder) startHistoryDeletion(dir *os.File, source historyManifest, kind
 	if err := f.replaceHistoryManifest(dir, current, deleting); err != nil {
 		return false, err
 	}
-	deletingIdentity, err := historyManifestFileIdentity(dir, current.ID)
+	deletingIdentity, err := historyManifestFileIdentity(dir, current.ID, f.deviceMap())
 	if err != nil {
 		return false, err
 	}
@@ -369,10 +369,10 @@ func (f *Folder) startHistoryDeletion(dir *os.File, source historyManifest, kind
 	return true, nil
 }
 
-func historyDeleteObjects(dir *os.File, m historyManifest) ([]historyDeleteObject, error) {
+func historyDeleteObjects(dir *os.File, m historyManifest, devices deviceMap) ([]historyDeleteObject, error) {
 	objects := make([]historyDeleteObject, 0, 2)
 	if m.Snapshot != (captureIdentity{}) {
-		object, err := inspectHistoryDeleteObject(dir, m.ID.snapshotLeaf(), m.Snapshot)
+		object, err := inspectHistoryDeleteObject(dir, m.ID.snapshotLeaf(), m.Snapshot, devices)
 		if err != nil {
 			return nil, fmt.Errorf("inspect history snapshot before deletion: %w", err)
 		}
@@ -384,7 +384,7 @@ func historyDeleteObjects(dir *os.File, m historyManifest) ([]historyDeleteObjec
 			return nil, err
 		}
 		info, statErr := file.Stat()
-		identity, identityErr := identityOfHistoryFile(file)
+		identity, identityErr := identityOfHistoryFile(file, devices)
 		leafErr := verifyHistoryLeaf(dir, object.Leaf, file)
 		closeErr := file.Close()
 		if statErr != nil {
@@ -407,7 +407,7 @@ func historyDeleteObjects(dir *os.File, m historyManifest) ([]historyDeleteObjec
 		}
 		objects = append(objects, object)
 	}
-	carrier, err := inspectHistoryDeleteObject(dir, m.ID.carrierLeaf(), m.Carrier)
+	carrier, err := inspectHistoryDeleteObject(dir, m.ID.carrierLeaf(), m.Carrier, devices)
 	if err != nil {
 		return nil, fmt.Errorf("inspect history carrier before deletion: %w", err)
 	}
@@ -520,7 +520,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 			return false, fmt.Errorf("history manifest disappeared before snapshot removal was committed")
 		}
 		for _, object := range marker.Objects {
-			present, _, checkErr := verifyHistoryDeleteObject(dir, object)
+			present, _, checkErr := verifyHistoryDeleteObject(dir, object, f.deviceMap())
 			if checkErr != nil {
 				return false, checkErr
 			}
@@ -554,7 +554,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 		if err := syncHistoryGCDirectory(f, dir); err != nil {
 			return false, err
 		}
-		if _, err := inspectHistoryDeleteObject(dir, id.carrierLeaf(), original.Carrier); err != nil {
+		if _, err := inspectHistoryDeleteObject(dir, id.carrierLeaf(), original.Carrier, f.deviceMap()); err != nil {
 			return false, fmt.Errorf("verify protected history carrier after replay: %w", err)
 		}
 		if err := f.removeHistoryDeleteMarker(dir, marker); err != nil {
@@ -569,7 +569,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 			if original.State != "protected-conflict" || marker.SnapshotRemoved {
 				return false, fmt.Errorf("committed history deletion reverted to its original manifest state")
 			}
-			identity, identityErr := historyManifestFileIdentity(dir, id)
+			identity, identityErr := historyManifestFileIdentity(dir, id, f.deviceMap())
 			if identityErr != nil {
 				return false, identityErr
 			}
@@ -581,7 +581,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 			}
 			return f.clearHistoryDeleteWithoutUnlink(dir, marker, current, true)
 		}
-		identity, identityErr := historyManifestFileIdentity(dir, id)
+		identity, identityErr := historyManifestFileIdentity(dir, id, f.deviceMap())
 		if identityErr != nil {
 			return false, identityErr
 		}
@@ -591,7 +591,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 		if err := f.verifyHistoryDeleteObjectsPresent(dir, marker, true); err != nil {
 			return false, err
 		}
-		changed, err := historyDeleteCarrierChanged(dir, marker)
+		changed, err := historyDeleteCarrierChanged(dir, marker, f.deviceMap())
 		if err != nil {
 			return false, err
 		}
@@ -611,7 +611,7 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 
 	case reflect.DeepEqual(current, deleting):
 		if marker.Committed {
-			manifestIdentity, identityErr := historyManifestFileIdentity(dir, id)
+			manifestIdentity, identityErr := historyManifestFileIdentity(dir, id, f.deviceMap())
 			if identityErr != nil {
 				return false, identityErr
 			}
@@ -622,14 +622,14 @@ func (f *Folder) replayHistoryDelete(dir *os.File, marker historyDeleteMarker) (
 			if err := f.verifyHistoryDeleteObjectsPresent(dir, marker, true); err != nil {
 				return false, err
 			}
-			changed, changeErr := historyDeleteCarrierChanged(dir, marker)
+			changed, changeErr := historyDeleteCarrierChanged(dir, marker, f.deviceMap())
 			if changeErr != nil {
 				return false, changeErr
 			}
 			if changed {
 				return f.clearHistoryDeleteWithoutUnlink(dir, marker, current, true)
 			}
-			manifestIdentity, identityErr := historyManifestFileIdentity(dir, id)
+			manifestIdentity, identityErr := historyManifestFileIdentity(dir, id, f.deviceMap())
 			if identityErr != nil {
 				return false, identityErr
 			}
@@ -683,7 +683,7 @@ func (f *Folder) clearHistoryDeleteWithoutUnlink(dir *os.File, marker historyDel
 	return false, nil
 }
 
-func historyDeleteCarrierChanged(dir *os.File, marker historyDeleteMarker) (bool, error) {
+func historyDeleteCarrierChanged(dir *os.File, marker historyDeleteMarker, devices deviceMap) (bool, error) {
 	id, err := parseHistoryID(marker.ID)
 	if err != nil {
 		return false, err
@@ -692,7 +692,7 @@ func historyDeleteCarrierChanged(dir *os.File, marker historyDeleteMarker) (bool
 	if err != nil {
 		return false, err
 	}
-	present, actual, err := verifyHistoryDeleteObject(dir, expected)
+	present, actual, err := verifyHistoryDeleteObject(dir, expected, devices)
 	if err != nil {
 		return false, err
 	}
@@ -724,7 +724,7 @@ func (f *Folder) replayCommittedHistoryDelete(dir *os.File, marker historyDelete
 				return false, err
 			}
 		} else {
-			snapshotFile, snapshotNow, snapshotExists, verifyErr := pinHistoryDeleteObject(dir, snapshot)
+			snapshotFile, snapshotNow, snapshotExists, verifyErr := pinHistoryDeleteObject(dir, snapshot, f.deviceMap())
 			if verifyErr != nil {
 				return false, verifyErr
 			}
@@ -740,7 +740,7 @@ func (f *Folder) replayCommittedHistoryDelete(dir *os.File, marker historyDelete
 				if carrierErr != nil {
 					return false, carrierErr
 				}
-				carrierFile, carrierNow, carrierExists, carrierErr := pinHistoryDeleteObject(dir, carrier)
+				carrierFile, carrierNow, carrierExists, carrierErr := pinHistoryDeleteObject(dir, carrier, f.deviceMap())
 				if carrierErr != nil {
 					return false, carrierErr
 				}
@@ -757,7 +757,7 @@ func (f *Folder) replayCommittedHistoryDelete(dir *os.File, marker historyDelete
 				if err := carrierFile.Close(); err != nil {
 					return false, err
 				}
-				if err := unlinkVerifiedHistorySnapshot(dir, snapshot); err != nil {
+				if err := unlinkVerifiedHistorySnapshot(dir, snapshot, f.deviceMap()); err != nil {
 					return false, err
 				}
 				if err := syncHistoryGCDirectory(f, dir); err != nil {
@@ -785,7 +785,7 @@ func (f *Folder) replayCommittedHistoryDelete(dir *os.File, marker historyDelete
 	if err != nil {
 		return false, err
 	}
-	carrierFile, carrierNow, carrierExists, err := pinHistoryDeleteObject(dir, carrier)
+	carrierFile, carrierNow, carrierExists, err := pinHistoryDeleteObject(dir, carrier, f.deviceMap())
 	if err != nil {
 		return false, err
 	}
@@ -829,7 +829,7 @@ func (f *Folder) protectChangedDeletingHistory(dir *os.File, marker historyDelet
 	if err != nil {
 		return err
 	}
-	present, _, err := verifyHistoryDeleteObject(dir, carrier)
+	present, _, err := verifyHistoryDeleteObject(dir, carrier, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -871,7 +871,7 @@ func (f *Folder) protectChangedDeletingHistory(dir *os.File, marker historyDelet
 
 func (f *Folder) verifyHistoryDeleteObjectsPresent(dir *os.File, marker historyDeleteMarker, allowCarrierChange bool) error {
 	for _, object := range marker.Objects {
-		present, got, err := verifyHistoryDeleteObject(dir, object)
+		present, got, err := verifyHistoryDeleteObject(dir, object, f.deviceMap())
 		if err != nil {
 			return err
 		}
@@ -902,8 +902,8 @@ func historyDeleteObjectFor(marker historyDeleteMarker, leaf string) (historyDel
 	return historyDeleteObject{}, fmt.Errorf("history deletion marker does not authorize %q", leaf)
 }
 
-func verifyHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (bool, historyDeleteObject, error) {
-	file, got, exists, err := pinHistoryDeleteObject(dir, expected)
+func verifyHistoryDeleteObject(dir *os.File, expected historyDeleteObject, devices deviceMap) (bool, historyDeleteObject, error) {
+	file, got, exists, err := pinHistoryDeleteObject(dir, expected, devices)
 	if err != nil || !exists {
 		return exists, got, err
 	}
@@ -914,7 +914,7 @@ func verifyHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (bool
 	return true, got, nil
 }
 
-func inspectHistoryDeleteObject(dir *os.File, leaf string, identity captureIdentity) (historyDeleteObject, error) {
+func inspectHistoryDeleteObject(dir *os.File, leaf string, identity captureIdentity, devices deviceMap) (historyDeleteObject, error) {
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if err != nil {
 		return historyDeleteObject{}, err
@@ -924,7 +924,7 @@ func inspectHistoryDeleteObject(dir *os.File, leaf string, identity captureIdent
 	if err != nil {
 		return historyDeleteObject{}, err
 	}
-	actual, err := identityOfHistoryFile(file)
+	actual, err := identityOfHistoryFile(file, devices)
 	if err != nil {
 		return historyDeleteObject{}, err
 	}
@@ -940,8 +940,8 @@ func inspectHistoryDeleteObject(dir *os.File, leaf string, identity captureIdent
 	}, nil
 }
 
-func unlinkVerifiedHistorySnapshot(dir *os.File, expected historyDeleteObject) error {
-	file, actual, exists, err := pinHistoryDeleteObject(dir, expected)
+func unlinkVerifiedHistorySnapshot(dir *os.File, expected historyDeleteObject, devices deviceMap) error {
+	file, actual, exists, err := pinHistoryDeleteObject(dir, expected, devices)
 	if err != nil {
 		return err
 	}
@@ -960,7 +960,7 @@ func unlinkVerifiedHistorySnapshot(dir *os.File, expected historyDeleteObject) e
 	return file.Close()
 }
 
-func pinHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (*os.File, historyDeleteObject, bool, error) {
+func pinHistoryDeleteObject(dir *os.File, expected historyDeleteObject, devices deviceMap) (*os.File, historyDeleteObject, bool, error) {
 	file, err := openRegularAt(dir, expected.Leaf, unix.O_RDONLY, 0)
 	if isHistoryNotExist(err) {
 		return nil, historyDeleteObject{}, false, nil
@@ -973,7 +973,7 @@ func pinHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (*os.Fil
 		_ = file.Close()
 		return nil, historyDeleteObject{}, false, err
 	}
-	identity, err := identityOfHistoryFile(file)
+	identity, err := identityOfHistoryFile(file, devices)
 	if err != nil {
 		_ = file.Close()
 		return nil, historyDeleteObject{}, false, err
@@ -1002,7 +1002,7 @@ func pinHistoryDeleteObject(dir *os.File, expected historyDeleteObject) (*os.Fil
 	return file, got, true, nil
 }
 
-func unlinkHistoryLeafIfIdentity(dir *os.File, leaf string, expected captureIdentity) error {
+func unlinkHistoryLeafIfIdentity(dir *os.File, leaf string, expected captureIdentity, devices deviceMap) error {
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if isHistoryNotExist(err) {
 		return nil
@@ -1011,7 +1011,7 @@ func unlinkHistoryLeafIfIdentity(dir *os.File, leaf string, expected captureIden
 		return err
 	}
 	defer file.Close()
-	actual, err := identityOfHistoryFile(file)
+	actual, err := identityOfHistoryFile(file, devices)
 	if err != nil {
 		return err
 	}
@@ -1041,7 +1041,7 @@ func sameHistoryDeleteObservation(a, b historyDeleteObject) bool {
 	return a.Leaf == b.Leaf && a.Identity == b.Identity && a.Size == b.Size && a.Hash == b.Hash && a.Exec == b.Exec
 }
 
-func identityOfHistoryFile(file *os.File) (captureIdentity, error) {
+func identityOfHistoryFile(file *os.File, devices deviceMap) (captureIdentity, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
 		return captureIdentity{}, err
@@ -1049,7 +1049,7 @@ func identityOfHistoryFile(file *os.File) (captureIdentity, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return captureIdentity{}, fmt.Errorf("history deletion object is not a regular file")
 	}
-	return captureIdentity{Device: uint64(st.Dev), Inode: uint64(st.Ino)}, nil
+	return captureIdentity{Device: devices.device(uint64(st.Dev)), Inode: uint64(st.Ino)}, nil
 }
 
 func requireAbsentHistoryObject(dir *os.File, leaf string) error {
@@ -1077,7 +1077,7 @@ func (f *Folder) removeHistoryManifestForDelete(dir *os.File, expected historyMa
 		return err
 	}
 	defer file.Close()
-	actual, err := identityOfHistoryFile(file)
+	actual, err := identityOfHistoryFile(file, f.deviceMap())
 	if err != nil {
 		return err
 	}
@@ -1297,7 +1297,7 @@ func (f *Folder) writeHistoryTempJSON(dir *os.File, prefix, phase string, value 
 	if err != nil {
 		return "", nil, captureIdentity{}, err
 	}
-	identity, err := identityOfHistoryFile(file)
+	identity, err := identityOfHistoryFile(file, f.deviceMap())
 	if err != nil {
 		_ = file.Close()
 		return "", nil, captureIdentity{}, err
@@ -1332,7 +1332,7 @@ func (f *Folder) readHistoryGCCursor(dir *os.File) (int64, captureIdentity, bool
 		return 0, captureIdentity{}, false, fmt.Errorf("open history GC cursor: %w", err)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(file, 1025))
-	identity, identityErr := identityOfHistoryFile(file)
+	identity, identityErr := identityOfHistoryFile(file, f.deviceMap())
 	closeErr := file.Close()
 	if readErr != nil || identityErr != nil || closeErr != nil {
 		return 0, captureIdentity{}, false, errors.Join(readErr, identityErr, closeErr)
@@ -1388,7 +1388,7 @@ func (f *Folder) writeHistoryGCCursor(dir *os.File, expected int64, expectedIden
 			return openErr
 		}
 		defer file.Close()
-		actual, idErr := identityOfHistoryFile(file)
+		actual, idErr := identityOfHistoryFile(file, f.deviceMap())
 		if idErr != nil {
 			return idErr
 		}
@@ -1427,14 +1427,14 @@ func syncHistoryGCDirectory(f *Folder, dir *os.File) error {
 	return f.persistHooks.fsyncOnly(dir, historyGCCursorPhase)
 }
 
-func historyManifestFileIdentity(dir *os.File, id historyID) (captureIdentity, error) {
+func historyManifestFileIdentity(dir *os.File, id historyID, devices deviceMap) (captureIdentity, error) {
 	leaf := id.manifestLeaf()
 	file, err := openRegularAt(dir, leaf, unix.O_RDONLY, 0)
 	if err != nil {
 		return captureIdentity{}, err
 	}
 	defer file.Close()
-	identity, err := identityOfHistoryFile(file)
+	identity, err := identityOfHistoryFile(file, devices)
 	if err != nil {
 		return captureIdentity{}, err
 	}

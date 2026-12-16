@@ -641,7 +641,7 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		tree.capture = c
 		tree.intent.Capture = c.Recovery
 		meta := scanStatFromInfo(info)
-		tree.intent.Identity = captureIdentity{meta.dev, meta.ino}
+		tree.intent.Identity = captureIdentity{root.device(meta.dev), meta.ino}
 		c.savedIdentity = &tree.intent.Identity
 	}
 	tree.mutate = func() error {
@@ -706,12 +706,12 @@ func (f *Folder) prepareApply(ctx context.Context, peer string, generation uint6
 		if e != nil {
 			return e
 		}
-		binding, e := bindingOf(actualRoot, f.Root)
+		_, same, e := verifyRoot(actualRoot, f.rootIdentity())
 		actualRoot.Close()
 		if e != nil {
 			return e
 		}
-		if binding != f.binding {
+		if !same {
 			return errLocalChanged
 		}
 		// Verify pinned parent still belongs to the current rooted path.

@@ -205,7 +205,7 @@ func TestHistoryApplyRetainsLateWritesOnCapturedInode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			carrierID, err := historyFileIdentity(carrier)
+			carrierID, err := historyFileIdentity(carrier, deviceMap{})
 			carrierBody, readErr := io.ReadAll(carrier)
 			carrier.Close()
 			if err != nil || readErr != nil || carrierID != original || string(carrierBody) != "late" {
@@ -216,7 +216,7 @@ func TestHistoryApplyRetainsLateWritesOnCapturedInode(t *testing.T) {
 				if dirErr != nil {
 					t.Fatal(dirErr)
 				}
-				snapshot, snapshotErr := openHistoryIdentity(dir, manifest.ID.snapshotLeaf(), manifest.Snapshot)
+				snapshot, snapshotErr := openHistoryIdentity(dir, manifest.ID.snapshotLeaf(), manifest.Snapshot, deviceMap{})
 				if snapshotErr == nil {
 					var snapshotBody []byte
 					snapshotBody, snapshotErr = io.ReadAll(snapshot)
@@ -616,7 +616,7 @@ func TestHistoryRollbackConflictRetainsTicketForReplayCleanup(t *testing.T) {
 		local.Close()
 		t.Fatal(err)
 	}
-	identity, err := historyFileIdentity(local)
+	identity, err := historyFileIdentity(local, deviceMap{})
 	local.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -795,7 +795,7 @@ func TestHistoryRollbackPartialCleanupReopensWithoutDuplicateConflicts(t *testin
 			local.Close()
 			t.Fatal(err)
 		}
-		identity, err := historyFileIdentity(local)
+		identity, err := historyFileIdentity(local, deviceMap{})
 		local.Close()
 		if err != nil {
 			t.Fatal(err)
@@ -1015,7 +1015,7 @@ func TestHistoryInventoryWaitsForRegisteredStageWithoutHoldingStageLock(t *testi
 	if err := os.WriteFile(stagePath, []byte("private stage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	identity, exists, err := historyLeafIdentity(dir, leaf)
+	identity, exists, err := historyLeafIdentity(dir, leaf, deviceMap{})
 	if err != nil || !exists {
 		t.Fatalf("stage identity = %#v, exists=%v, err=%v", identity, exists, err)
 	}

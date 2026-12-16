@@ -261,7 +261,7 @@ func (f *Folder) preserveLegacyCapture(j journalIntent, c *capture) error {
 	}
 	if sourceExists {
 		defer source.Close()
-		identity, err := historyFileIdentity(source)
+		identity, err := historyFileIdentity(source, c.devices)
 		if err != nil {
 			return err
 		}
@@ -276,7 +276,7 @@ func (f *Folder) preserveLegacyCapture(j journalIntent, c *capture) error {
 	}
 	if destinationExists {
 		defer destination.Close()
-		identity, err := historyFileIdentity(destination)
+		identity, err := historyFileIdentity(destination, c.devices)
 		if err != nil {
 			return err
 		}
